@@ -1,4 +1,5 @@
 mod statusbar;
+pub mod theme;
 mod toolbar;
 mod trace;
 mod workspace;
@@ -21,6 +22,7 @@ pub struct TraceUiState {
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
+    pub dark_mode: bool,
 }
 
 impl Default for TraceUiState {
@@ -33,10 +35,10 @@ impl Default for TraceUiState {
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
+            dark_mode: true,
         }
     }
 }
-
 
 pub struct PcanProFdApp {
     pub(crate) cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
@@ -47,6 +49,7 @@ pub struct PcanProFdApp {
     pub(crate) can1_bitrate: String,
     pub(crate) can2_bitrate: String,
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
+    pub(crate) dark_mode: bool,
 }
 
 impl PcanProFdApp {
@@ -60,12 +63,16 @@ impl PcanProFdApp {
             can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
+            dark_mode: true,
         }
     }
 }
 
 impl eframe::App for PcanProFdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply Dark or Light mode to the main window on every frame
+        theme::apply_theme(ctx, self.dark_mode);
+
         let is_running = self.stats.is_running.load(Ordering::Relaxed);
 
         if is_running {

@@ -2,9 +2,10 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 
+use super::theme::AppColors;
 use super::PcanProFdApp;
-use crate::state::WorkerCommand;
 use crate::session::SessionConfig;
+use crate::state::WorkerCommand;
 
 pub fn render_toolbar(app: &mut PcanProFdApp, ctx: &egui::Context, is_running: bool) {
     egui::TopBottomPanel::top("canoe_analysis_ribbon").show(ctx, |ui| {
@@ -22,7 +23,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         ui.heading(RichText::new("PCAN-USB Pro FD — Analysis").strong());
         ui.separator();
 
-        // START MEASUREMENT (CANoe Lightning Bolt)
+        // START MEASUREMENT
         let can_start = !is_running && (app.can1_enabled || app.can2_enabled);
         let start_btn = egui::Button::new(
             RichText::new("⚡ Start")
@@ -30,7 +31,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
                 .color(if can_start { Color32::WHITE } else { Color32::GRAY }),
         )
         .fill(if can_start {
-            Color32::from_rgb(34, 139, 34)
+            AppColors::START_GREEN
         } else {
             Color32::from_rgb(45, 55, 48)
         });
@@ -44,14 +45,14 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
             app.start_time = Some(Instant::now());
         }
 
-        // STOP MEASUREMENT (CANoe Red Square)
+        // STOP MEASUREMENT
         let stop_btn = egui::Button::new(
             RichText::new("⏹ Stop")
                 .strong()
                 .color(if is_running { Color32::WHITE } else { Color32::GRAY }),
         )
         .fill(if is_running {
-            Color32::from_rgb(200, 40, 40)
+            AppColors::STOP_RED
         } else {
             Color32::from_rgb(65, 45, 45)
         });
@@ -63,7 +64,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         ui.separator();
 
-        // Quick Test Frame Triggers for CAN 1 & CAN 2
+        // Quick Test Frame Triggers
         if ui
             .add_enabled(
                 is_running && app.can1_enabled,
@@ -86,7 +87,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         ui.separator();
 
-        // Session Configuration Buttons (same row)
+        // Session Configuration Buttons
         if ui.button("💾 Save Config").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .set_file_name("can_session.json")
@@ -117,9 +118,23 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
                 }
             }
         }
+
+        ui.separator();
+
+        // Dark / Light Theme Toggle
+        let theme_label = if app.dark_mode {
+            "☀ Light Mode"
+        } else {
+            "🌙 Dark Mode"
+        };
+        if ui.button(theme_label).clicked() {
+            app.dark_mode = !app.dark_mode;
+            if let Ok(mut guard) = app.trace_ui.lock() {
+                guard.dark_mode = app.dark_mode;
+            }
+        }
     });
 }
-
 
 fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
     let bitrates = [
