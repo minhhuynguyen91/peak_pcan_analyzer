@@ -3,7 +3,7 @@ mod toolbar;
 mod trace;
 mod workspace;
 
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -13,6 +13,28 @@ use crate::dbc::DbcDatabase;
 use crate::filter::AnalysisFilter;
 use crate::state::{SharedStats, WorkerCommand};
 
+pub struct TraceUiState {
+    pub filter_can1: AnalysisFilter,
+    pub filter_can2: AnalysisFilter,
+    pub show_can1_window: bool,
+    pub show_can2_window: bool,
+    pub dbc: DbcDatabase,
+    pub dbc_error: Option<String>,
+}
+
+impl Default for TraceUiState {
+    fn default() -> Self {
+        Self {
+            filter_can1: AnalysisFilter::default(),
+            filter_can2: AnalysisFilter::default(),
+            show_can1_window: true,
+            show_can2_window: true,
+            dbc: DbcDatabase::default(),
+            dbc_error: None,
+        }
+    }
+}
+
 pub struct PcanProFdApp {
     pub(crate) cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
     pub(crate) stats: Arc<SharedStats>,
@@ -21,9 +43,7 @@ pub struct PcanProFdApp {
     pub(crate) can2_enabled: bool,
     pub(crate) can1_bitrate: String,
     pub(crate) can2_bitrate: String,
-    pub(crate) filter: AnalysisFilter,
-    pub(crate) dbc: DbcDatabase,
-    pub(crate) dbc_error: Option<String>,
+    pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
 }
 
 impl PcanProFdApp {
@@ -36,9 +56,7 @@ impl PcanProFdApp {
             can2_enabled: true,
             can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
-            filter: AnalysisFilter::default(),
-            dbc: DbcDatabase::default(),
-            dbc_error: None,
+            trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
         }
     }
 }

@@ -25,16 +25,18 @@ fn render_error_banner(app: &PcanProFdApp, ui: &mut egui::Ui) {
         }
     }
 
-    if let Some(dbc_err) = &app.dbc_error {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(90, 60, 20))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("⚠ DBC Load Error: {dbc_err}"))
-                        .color(Color32::WHITE)
-                        .strong(),
-                );
-            });
-        ui.add_space(6.0);
+    if let Ok(ui_guard) = app.trace_ui.lock() {
+        if let Some(dbc_err) = &ui_guard.dbc_error {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(90, 60, 20))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("⚠ DBC Load Error: {dbc_err}"))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    );
+                });
+            ui.add_space(6.0);
+        }
     }
 }

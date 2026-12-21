@@ -15,19 +15,26 @@ pub struct SessionConfig {
     pub can1_bitrate: String,
     pub can2_bitrate: String,
     pub dbc_path: Option<PathBuf>,
-    pub filter: AnalysisFilter,
+    pub filter_can1: AnalysisFilter,
+    pub filter_can2: AnalysisFilter,
+    pub show_can1_window: bool,
+    pub show_can2_window: bool,
 }
 
 impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
+        let ui_guard = app.trace_ui.lock().unwrap();
         Self {
             version: 1,
             can1_enabled: app.can1_enabled,
             can2_enabled: app.can2_enabled,
             can1_bitrate: app.can1_bitrate.clone(),
             can2_bitrate: app.can2_bitrate.clone(),
-            dbc_path: app.dbc.loaded_file_path.clone(),
-            filter: app.filter.clone(),
+            dbc_path: ui_guard.dbc.loaded_file_path.clone(),
+            filter_can1: ui_guard.filter_can1.clone(),
+            filter_can2: ui_guard.filter_can2.clone(),
+            show_can1_window: ui_guard.show_can1_window,
+            show_can2_window: ui_guard.show_can2_window,
         }
     }
 
@@ -49,17 +56,21 @@ impl SessionConfig {
         app.can2_enabled = self.can2_enabled;
         app.can1_bitrate = self.can1_bitrate;
         app.can2_bitrate = self.can2_bitrate;
-        app.filter = self.filter;
 
-        // Automatically reload the linked .dbc file if it still exists
+        let mut ui_guard = app.trace_ui.lock().unwrap();
+        ui_guard.filter_can1 = self.filter_can1;
+        ui_guard.filter_can2 = self.filter_can2;
+        ui_guard.show_can1_window = self.show_can1_window;
+        ui_guard.show_can2_window = self.show_can2_window;
+
         if let Some(dbc_path) = self.dbc_path {
             match DbcDatabase::load_from_path(&dbc_path) {
                 Ok(db) => {
-                    app.dbc = db;
-                    app.dbc_error = None;
+                    ui_guard.dbc = db;
+                    ui_guard.dbc_error = None;
                 }
                 Err(e) => {
-                    app.dbc_error = Some(format!("Saved DBC could not be reloaded: {e}"));
+                    ui_guard.dbc_error = Some(format!("Saved DBC could not be reloaded: {e}"));
                 }
             }
         }
