@@ -2,6 +2,7 @@ mod statusbar;
 pub mod theme;
 mod toolbar;
 mod trace;
+mod tx_panel;
 mod workspace;
 
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -70,7 +71,6 @@ impl PcanProFdApp {
 
 impl eframe::App for PcanProFdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Apply Dark or Light mode to the main window on every frame
         theme::apply_theme(ctx, self.dark_mode);
 
         let is_running = self.stats.is_running.load(Ordering::Relaxed);
@@ -82,5 +82,6 @@ impl eframe::App for PcanProFdApp {
         toolbar::render_toolbar(self, ctx, is_running);
         statusbar::render_statusbar(self, ctx, is_running);
         workspace::render_workspace(self, ctx);
+        tx_panel::render_tx_generator_window(self, ctx);
     }
 }

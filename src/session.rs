@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dbc::DbcDatabase;
 use crate::filter::AnalysisFilter;
+use crate::tx_generator::ChannelTxList;
 use crate::ui::PcanProFdApp;
 
 #[derive(Serialize, Deserialize)]
@@ -20,11 +21,15 @@ pub struct SessionConfig {
     pub filter_can2: AnalysisFilter,
     pub show_can1_window: bool,
     pub show_can2_window: bool,
+    #[serde(default)]
+    pub tx_list: ChannelTxList,
 }
 
 impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
+        let tx_list = app.stats.tx_list.lock().unwrap().clone();
+
         Self {
             version: 1,
             can1_enabled: app.can1_enabled,
@@ -37,6 +42,7 @@ impl SessionConfig {
             filter_can2: ui_guard.filter_can2.clone(),
             show_can1_window: ui_guard.show_can1_window,
             show_can2_window: ui_guard.show_can2_window,
+            tx_list,
         }
     }
 
@@ -58,6 +64,10 @@ impl SessionConfig {
         app.can2_enabled = self.can2_enabled;
         app.can1_bitrate = self.can1_bitrate;
         app.can2_bitrate = self.can2_bitrate;
+
+        if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
+            *tx_guard = self.tx_list;
+        }
 
         let mut ui_guard = app.trace_ui.lock().unwrap();
         ui_guard.filter_can1 = self.filter_can1;

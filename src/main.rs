@@ -15,6 +15,7 @@ mod export;
 mod filter;
 mod session;
 mod state;
+mod tx_generator;
 mod ui;
 mod worker;
 

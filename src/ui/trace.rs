@@ -45,6 +45,13 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         {
             app.trace_ui.lock().unwrap().show_can2_window = show_can2;
         }
+
+        ui.separator();
+
+        if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
+            ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
+        }
+        
         if let Some(name) = dbc2_name {
             ui.label(RichText::new(format!("[{name}]")).color(AppColors::DBC_NAME));
         }

@@ -5,6 +5,7 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::filter::TraceFrame;
+use crate::tx_generator::ChannelTxList;
 
 pub enum WorkerCommand {
     StartMeasurement {
@@ -14,6 +15,13 @@ pub enum WorkerCommand {
     StopMeasurement,
     SendTestFrame {
         channel: u8,
+    },
+    SendCustomFrame {
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        is_fd: bool,
+        data: Vec<u8>,
     },
 }
 
@@ -27,6 +35,7 @@ pub struct SharedStats {
     pub last_error: Mutex<Option<String>>,
     pub trace_frames: Mutex<Vec<TraceFrame>>,
     pub measurement_start: Mutex<Option<Instant>>,
+    pub tx_list: Mutex<ChannelTxList>,
 }
 
 impl SharedStats {

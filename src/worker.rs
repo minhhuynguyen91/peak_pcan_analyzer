@@ -23,13 +23,12 @@ stats: Arc<SharedStats>,
 }
 
 // =========================================================================
-// 1. WINDOWS BACKEND: Uses PEAK's official PCANBasic.rs + PCANBasic.dll
-//    (Allows running alongside PCAN-View / PCAN-Explorer 7 on Windows 11)
+// 1. WINDOWS BACKEND: PEAK PCANBasic.dll + Cyclic/Event TX Scheduler
 // =========================================================================
 #[cfg(target_os = "windows")]
 mod windows_pcan {
     use std::sync::{atomic::Ordering, Arc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc;
 
@@ -52,6 +51,7 @@ mod windows_pcan {
 
         loop {
             if ch1_open || ch2_open {
+                // 1. Drain RX queues
                 if ch1_open {
                     poll_channel_fd(CH1_HANDLE, 1, &stats);
                 }
@@ -59,28 +59,46 @@ mod windows_pcan {
                     poll_channel_fd(CH2_HANDLE, 2, &stats);
                 }
 
+                // 2. Transmit any due cyclic messages from the Interactive Generator
+                let due_frames = stats
+                .tx_list
+                .lock()
+                .map(|mut g| g.collect_due_cyclic(Instant::now()))
+                .unwrap_or_default();
+
+                for (ch, id, is_ext, is_fd, data) in due_frames {
+                    if ch == 1 && ch1_open {
+                        send_fd_frame(CH1_HANDLE, 1, id, is_ext, is_fd, &data, &stats);
+                    } else if ch == 2 && ch2_open {
+                        send_fd_frame(CH2_HANDLE, 2, id, is_ext, is_fd, &data, &stats);
+                    }
+                }
+
+                // 3. Handle commands or sleep 1 ms for cyclic timer resolution
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             WorkerCommand::StopMeasurement => {
-                                if ch1_open {
-                                    let _ = pcan::Uninitialize(CH1_HANDLE);
-                                }
-                                if ch2_open {
-                                    let _ = pcan::Uninitialize(CH2_HANDLE);
-                                }
+                                if ch1_open { let _ = pcan::Uninitialize(CH1_HANDLE); }
+                                if ch2_open { let _ = pcan::Uninitialize(CH2_HANDLE); }
                                 ch1_open = false;
                                 ch2_open = false;
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
                                 let handle = if channel == 1 { CH1_HANDLE } else { CH2_HANDLE };
-                                send_fd_test_frame(handle, channel, &stats);
+                                let raw_id = if channel == 1 { 0x101 } else { 0x102 };
+                                let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+                                send_fd_frame(handle, channel, raw_id, false, true, &payload, &stats);
+                            }
+                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
+                                let handle = if channel == 1 { CH1_HANDLE } else { CH2_HANDLE };
+                                send_fd_frame(handle, channel, id, is_extended, is_fd, &data, &stats);
                             }
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
                 }
             } else if let Some(cmd) = cmd_rx.recv().await {
                 if let WorkerCommand::StartMeasurement {
@@ -150,15 +168,30 @@ mod windows_pcan {
         }
     }
 
-    fn send_fd_test_frame(handle: u16, channel: u8, stats: &SharedStats) {
-        let raw_id = if channel == 1 { 0x101 } else { 0x102 };
-        let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-
+    fn send_fd_frame(
+    handle: u16,
+    channel: u8,
+    id: u32,
+    is_extended: bool,
+    is_fd: bool,
+    data: &[u8],
+    stats: &SharedStats,
+    ) {
         let mut msg: pcan::TPCANMsgFD = unsafe { std::mem::zeroed() };
-        msg.ID = raw_id;
-        msg.DLC = 8;
-        msg.MSGTYPE = (pcan::PCAN_MESSAGE_FD | pcan::PCAN_MESSAGE_BRS) as u8;
-        msg.DATA[..8].copy_from_slice(&payload);
+        msg.ID = id;
+        msg.DLC = len_to_dlc(data.len());
+
+        let mut msg_type = 0u8;
+        if is_extended {
+            msg_type |= pcan::PCAN_MESSAGE_EXTENDED as u8;
+        }
+        if is_fd {
+            msg_type |= (pcan::PCAN_MESSAGE_FD | pcan::PCAN_MESSAGE_BRS) as u8;
+        }
+        msg.MSGTYPE = msg_type;
+
+        let copy_len = data.len().min(64);
+        msg.DATA[..copy_len].copy_from_slice(&data[..copy_len]);
 
         if pcan::WriteFD(handle, &mut msg).is_ok() {
             if channel == 1 {
@@ -169,10 +202,10 @@ mod windows_pcan {
             stats.push_trace(TraceFrame {
                 timestamp_sec: stats.elapsed_sec(),
                 channel,
-                id: raw_id,
-                is_extended: false,
+                id,
+                is_extended,
                 is_rx: false,
-                data: payload.to_vec(),
+                data: data[..copy_len].to_vec(),
             });
         }
     }
@@ -190,15 +223,28 @@ mod windows_pcan {
             _ => 8,
         }
     }
+
+    fn len_to_dlc(len: usize) -> u8 {
+        match len {
+            0..=8 => len as u8,
+            9..=12 => 9,
+            13..=16 => 10,
+            17..=20 => 11,
+            21..=24 => 12,
+            25..=32 => 13,
+            33..=48 => 14,
+            _ => 15,
+        }
+    }
 }
 
 // =========================================================================
-// 2. MACOS / LINUX BACKEND: Uses `automotive` crate for local dev/testing
+// 2. MACOS / LINUX BACKEND: Uses `automotive` crate
 // =========================================================================
 #[cfg(not(target_os = "windows"))]
 mod unix_automotive {
     use std::sync::{atomic::Ordering, Arc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use automotive::{
         adapters::get_adapter,
@@ -217,6 +263,17 @@ mod unix_automotive {
 
         loop {
             if let Some(adapter) = active_adapter.as_mut() {
+                let due_frames = stats
+                .tx_list
+                .lock()
+                .map(|mut g| g.collect_due_cyclic(Instant::now()))
+                .unwrap_or_default();
+
+                for (ch, id, is_ext, is_fd, data) in due_frames {
+                    send_unix_frame(adapter, ch, id, is_ext, is_fd, &data, &stats).await;
+                }
+
+
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
@@ -225,18 +282,27 @@ mod unix_automotive {
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
-                                send_test_frame(adapter, channel, &stats).await;
+                                let raw_id = if channel == 1 { 0x101 } else { 0x102 };
+                                let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+                                send_unix_frame(adapter, channel, raw_id, false, true, &payload, &stats).await;
                             }
+                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
+                                send_unix_frame(adapter, channel, id, is_extended, is_fd, &data, &stats).await;
+                            }
+
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
                     }
-                    frames = adapter.recv_for(Duration::from_millis(20)) => {
+                    frames = adapter.recv_for(Duration::from_millis(5)) => {
                         if !frames.is_empty() {
                             stats.can1_rx.fetch_add(frames.len() as u64, Ordering::Relaxed);
                             let ts = stats.elapsed_sec();
                             for frame in frames {
                                 if let Some(ident) = frame.id() {
-                                    let (id, is_extended) = extract_id(&ident);
+                                    let (id, is_extended) = match ident {
+                                        Identifier::Standard(std_id) => (std_id.as_raw() as u32, false),
+                                        Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
+                                    };
                                     stats.push_trace(TraceFrame {
                                         timestamp_sec: ts,
                                         channel: 1,
@@ -277,21 +343,25 @@ mod unix_automotive {
             }
         }
     }
-    fn extract_id(id: &Identifier) -> (u32, bool) {
-        match *id {
-            Identifier::Standard(std_id) => (std_id.as_raw() as u32, false),
-            Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
-        }
-    }
-    async fn send_test_frame(adapter: &mut AsyncCanAdapter, channel: u8, stats: &SharedStats) {
-        let raw_id: u32 = if channel == 1 { 0x101 } else { 0x102 };
-        let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-        let Ok(id) = Identifier::standard(raw_id) else {
+    async fn send_unix_frame(
+        adapter: &mut AsyncCanAdapter,
+        channel: u8,
+        raw_id: u32,
+        is_extended: bool,
+        is_fd: bool,
+        payload: &[u8],
+        stats: &SharedStats,
+    ) {
+        let ident = if is_extended {
+            Identifier::extended(raw_id)
+        } else {
+            Identifier::standard(raw_id)
+        };
+        let Ok(id) = ident else { return };
+        let Ok(frame) = Frame::builder(id).fd(is_fd).data(payload).build() else {
             return;
         };
-        let Ok(frame) = Frame::builder(id).data(&payload).build() else {
-            return;
-        };
+
         if adapter.send(&frame).await.is_ok() {
             if channel == 1 {
                 stats.can1_tx.fetch_add(1, Ordering::Relaxed);
@@ -302,10 +372,11 @@ mod unix_automotive {
                 timestamp_sec: stats.elapsed_sec(),
                 channel,
                 id: raw_id,
-                is_extended: false,
+                is_extended,
                 is_rx: false,
                 data: payload.to_vec(),
             });
         }
     }
+
 }
