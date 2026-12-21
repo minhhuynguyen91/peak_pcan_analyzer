@@ -1,8 +1,10 @@
 mod dbc;
 mod filter;
+mod session;
 mod state;
 mod ui;
 mod worker;
+
 
 use std::sync::Arc;
 

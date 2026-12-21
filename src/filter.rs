@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
+
 use crate::dbc::DbcDatabase;
 
 #[derive(Clone, Debug)]
@@ -30,6 +32,7 @@ impl TraceFrame {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FilterGroup {
     pub name: String,
     pub enabled: bool,
@@ -37,7 +40,9 @@ pub struct FilterGroup {
     pub pass_filter_enabled: bool,
     pub stop_ids: BTreeSet<u32>,
     pub pass_ids: BTreeSet<u32>,
+    #[serde(skip)]
     pub stop_id_input: String,
+    #[serde(skip)]
     pub pass_id_input: String,
 }
 
@@ -55,7 +60,6 @@ impl FilterGroup {
         }
     }
 
-    /// Returns true if this group allows the frame through
     pub fn allows(&self, id: u32) -> bool {
         if !self.enabled {
             return true;
@@ -70,6 +74,7 @@ impl FilterGroup {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnalysisFilter {
     pub sidebar_open: bool,
     pub groups: Vec<FilterGroup>,
@@ -106,7 +111,6 @@ impl AnalysisFilter {
         frames
             .iter()
             .filter(|f| {
-                // 1. Check "Show changed events only"
                 if self.show_changed_only {
                     let key = (f.channel, f.id);
                     if let Some(prev) = last_payload_by_key.get(&key) {
@@ -117,12 +121,10 @@ impl AnalysisFilter {
                     last_payload_by_key.insert(key, f.data.as_slice());
                 }
 
-                // 2. Evaluate all active Filter Groups
                 if !self.groups.iter().all(|g| g.allows(f.id)) {
                     return false;
                 }
 
-                // 3. Quick <Search> bar filter
                 if !query.is_empty() {
                     let id_str = format!("{:x}", f.id);
                     let id_prefixed = format!("0x{:x}", f.id);

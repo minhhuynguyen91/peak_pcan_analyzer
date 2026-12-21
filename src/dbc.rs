@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use can_dbc::{Dbc, MessageId};
 
 #[derive(Default)]
 pub struct DbcDatabase {
     pub loaded_file_name: Option<String>,
+    pub loaded_file_path: Option<PathBuf>,
     /// Maps (raw_can_id, is_extended) -> Message Name (e.g., "EngineStatus")
     pub message_names: HashMap<(u32, bool), String>,
 }
 
 impl DbcDatabase {
-    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read DBC file: {e}"))?;
         let content = String::from_utf8_lossy(&bytes);
 
@@ -35,6 +36,7 @@ impl DbcDatabase {
 
         Ok(Self {
             loaded_file_name: file_name,
+            loaded_file_path: Some(path.to_path_buf()),
             message_names,
         })
     }

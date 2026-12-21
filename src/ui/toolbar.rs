@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::PcanProFdApp;
 use crate::state::WorkerCommand;
+use crate::session::SessionConfig;
 
 pub fn render_toolbar(app: &mut PcanProFdApp, ctx: &egui::Context, is_running: bool) {
     egui::TopBottomPanel::top("canoe_analysis_ribbon").show(ctx, |ui| {
@@ -82,8 +83,43 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         {
             let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 2 });
         }
+
+        ui.separator();
+
+        // Session Configuration Buttons (same row)
+        if ui.button("💾 Save Config").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("can_session.json")
+                .add_filter("CAN Session Config", &["json"])
+                .save_file()
+            {
+                let cfg = SessionConfig::from_app(app);
+                if let Err(err) = cfg.save_to_path(&path) {
+                    app.stats.set_error(Some(err));
+                }
+            }
+        }
+
+        if ui
+            .add_enabled(!is_running, egui::Button::new("📂 Load Config"))
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("CAN Session Config", &["json"])
+                .pick_file()
+            {
+                match SessionConfig::load_from_path(&path) {
+                    Ok(cfg) => {
+                        cfg.apply_to_app(app);
+                        app.stats.set_error(None);
+                    }
+                    Err(err) => app.stats.set_error(Some(err)),
+                }
+            }
+        }
     });
 }
+
 
 fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
     let bitrates = [
