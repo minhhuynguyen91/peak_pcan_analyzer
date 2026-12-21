@@ -8,6 +8,7 @@ use super::{PcanProFdApp, TraceUiState};
 use crate::dbc::DbcDatabase;
 use crate::filter::AnalysisFilter;
 use crate::state::SharedStats;
+use crate::export::{export_trace_frames, ExportFormat};
 
 
 pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
@@ -192,6 +193,37 @@ fn render_popup_contents(
                     trace.retain(|f| f.channel != channel);
                 }
             }
+
+            if ui.button("💾 Export").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("can{channel}_trace.asc"))
+                    .add_filter("Vector ASC Log", &["asc"])
+                    .add_filter("CSV Spreadsheet", &["csv"])
+                    .save_file()
+                {
+                    let format = match path.extension().and_then(|e| e.to_str()) {
+                        Some(ext) if ext.eq_ignore_ascii_case("csv") => ExportFormat::Csv,
+                        _ => ExportFormat::Asc,
+                    };
+
+                    let ch_frames: Vec<_> = stats
+                        .trace_frames
+                        .lock()
+                        .map(|guard| {
+                            guard
+                                .iter()
+                                .filter(|f| f.channel == channel)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if let Err(err) = export_trace_frames(&path, format, &ch_frames, &*dbc, &*dbc) {
+                        stats.set_error(Some(err));
+                    }
+                }
+            }
+
         });
         ui.add_space(4.0);
     });
