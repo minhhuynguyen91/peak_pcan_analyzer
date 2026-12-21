@@ -1,5 +1,6 @@
 mod statusbar;
 mod toolbar;
+mod trace;
 mod workspace;
 
 use std::sync::{atomic::Ordering, Arc};
@@ -8,6 +9,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::mpsc;
 
+use crate::dbc::DbcDatabase;
+use crate::filter::AnalysisFilter;
 use crate::state::{SharedStats, WorkerCommand};
 
 pub struct PcanProFdApp {
@@ -18,6 +21,9 @@ pub struct PcanProFdApp {
     pub(crate) can2_enabled: bool,
     pub(crate) can1_bitrate: String,
     pub(crate) can2_bitrate: String,
+    pub(crate) filter: AnalysisFilter,
+    pub(crate) dbc: DbcDatabase,
+    pub(crate) dbc_error: Option<String>,
 }
 
 impl PcanProFdApp {
@@ -30,6 +36,9 @@ impl PcanProFdApp {
             can2_enabled: true,
             can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
+            filter: AnalysisFilter::default(),
+            dbc: DbcDatabase::default(),
+            dbc_error: None,
         }
     }
 }
@@ -44,6 +53,6 @@ impl eframe::App for PcanProFdApp {
 
         toolbar::render_toolbar(self, ctx, is_running);
         statusbar::render_statusbar(self, ctx, is_running);
-        workspace::render_workspace(self, ctx, is_running);
+        workspace::render_workspace(self, ctx);
     }
 }

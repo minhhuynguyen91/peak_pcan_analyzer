@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+
 use crate::dbc::DbcDatabase;
 
 #[derive(Clone, Debug)]
@@ -29,54 +30,75 @@ impl TraceFrame {
     }
 }
 
-pub struct AnalysisFilter {
-    pub sidebar_open: bool,
-    pub group_enabled: bool,
+pub struct FilterGroup {
+    pub name: String,
+    pub enabled: bool,
     pub stop_filter_enabled: bool,
     pub pass_filter_enabled: bool,
     pub stop_ids: BTreeSet<u32>,
     pub pass_ids: BTreeSet<u32>,
-    pub search_query: String,
-    pub show_changed_only: bool,
-    // UI input buffers for adding new IDs
     pub stop_id_input: String,
     pub pass_id_input: String,
 }
 
+impl FilterGroup {
+    pub fn new(index: usize) -> Self {
+        Self {
+            name: format!("Filter Group {index}"),
+            enabled: true,
+            stop_filter_enabled: true,
+            pass_filter_enabled: false,
+            stop_ids: BTreeSet::new(),
+            pass_ids: BTreeSet::new(),
+            stop_id_input: String::new(),
+            pass_id_input: String::new(),
+        }
+    }
+
+    /// Returns true if this group allows the frame through
+    pub fn allows(&self, id: u32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if self.stop_filter_enabled && self.stop_ids.contains(&id) {
+            return false;
+        }
+        if self.pass_filter_enabled && !self.pass_ids.is_empty() && !self.pass_ids.contains(&id) {
+            return false;
+        }
+        true
+    }
+}
+
+pub struct AnalysisFilter {
+    pub sidebar_open: bool,
+    pub groups: Vec<FilterGroup>,
+    pub next_group_idx: usize,
+    pub search_query: String,
+    pub show_changed_only: bool,
+}
+
 impl Default for AnalysisFilter {
     fn default() -> Self {
-        let mut pass_ids = BTreeSet::new();
-        pass_ids.insert(0x404); // Pre-populated like your CANoe screenshot
+        let mut group0 = FilterGroup::new(0);
+        group0.pass_ids.insert(0x404);
 
         Self {
             sidebar_open: true,
-            group_enabled: true,
-            stop_filter_enabled: true,
-            pass_filter_enabled: false, // Disabled until user checks Pass Filter
-            stop_ids: BTreeSet::new(),
-            pass_ids,
+            groups: vec![group0],
+            next_group_idx: 1,
             search_query: String::new(),
             show_changed_only: false,
-            stop_id_input: String::new(),
-            pass_id_input: String::new(),
         }
     }
 }
 
 impl AnalysisFilter {
-    /// Parses hex ("404", "0x404") or decimal ID strings entered by the engineer
-    pub fn parse_can_id(input: &str) -> Option<u32> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let hex_str = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-            .unwrap_or(trimmed);
-        u32::from_str_radix(hex_str, 16).ok()
+    pub fn add_group(&mut self) {
+        self.groups.push(FilterGroup::new(self.next_group_idx));
+        self.next_group_idx += 1;
     }
-    
+
     pub fn apply<'a>(&self, frames: &'a [TraceFrame], dbc: &DbcDatabase) -> Vec<&'a TraceFrame> {
         let mut last_payload_by_key: HashMap<(u8, u32), &[u8]> = HashMap::new();
         let query = self.search_query.trim().to_ascii_lowercase();
@@ -84,6 +106,7 @@ impl AnalysisFilter {
         frames
             .iter()
             .filter(|f| {
+                // 1. Check "Show changed events only"
                 if self.show_changed_only {
                     let key = (f.channel, f.id);
                     if let Some(prev) = last_payload_by_key.get(&key) {
@@ -94,18 +117,12 @@ impl AnalysisFilter {
                     last_payload_by_key.insert(key, f.data.as_slice());
                 }
 
-                if self.group_enabled {
-                    if self.stop_filter_enabled && self.stop_ids.contains(&f.id) {
-                        return false;
-                    }
-                    if self.pass_filter_enabled
-                        && !self.pass_ids.is_empty()
-                        && !self.pass_ids.contains(&f.id)
-                    {
-                        return false;
-                    }
+                // 2. Evaluate all active Filter Groups
+                if !self.groups.iter().all(|g| g.allows(f.id)) {
+                    return false;
                 }
 
+                // 3. Quick <Search> bar filter
                 if !query.is_empty() {
                     let id_str = format!("{:x}", f.id);
                     let id_prefixed = format!("0x{:x}", f.id);
@@ -128,5 +145,4 @@ impl AnalysisFilter {
             })
             .collect()
     }
-
 }

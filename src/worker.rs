@@ -7,9 +7,9 @@ use automotive::{
 };
 use tokio::sync::mpsc;
 
+use crate::filter::TraceFrame;
 use crate::state::{SharedStats, WorkerCommand};
 
-/// Spawns the dedicated OS thread running the multi-threaded Tokio CAN runtime
 pub fn spawn_can_worker(
     cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
     stats: Arc<SharedStats>,
@@ -44,10 +44,23 @@ async fn pcan_worker_loop(
                         WorkerCommand::StartMeasurement { .. } => {}
                     }
                 }
-                frames = adapter.recv_for(Duration::from_millis(20)) => {
+                    frames = adapter.recv_for(Duration::from_millis(20)) => {
                     if !frames.is_empty() {
                         stats.can1_rx.fetch_add(frames.len() as u64, Ordering::Relaxed);
-                        // TODO: Push `frames` into your CAN Trace ring buffer
+                        let ts = stats.elapsed_sec();
+                        for frame in frames {
+                            if let Some(ident) = frame.id() {
+                                let (id, is_extended) = extract_id(&ident);
+                                stats.push_trace(TraceFrame {
+                                    timestamp_sec: ts,
+                                    channel: 1,
+                                    id,
+                                    is_extended,
+                                    is_rx: true,
+                                    data: frame.data().to_vec(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -60,7 +73,6 @@ async fn pcan_worker_loop(
                 if !can1_enabled && !can2_enabled {
                     continue;
                 }
-
                 match get_adapter() {
                     Ok(adapter) => {
                         stats.reset_counters();
@@ -80,15 +92,21 @@ async fn pcan_worker_loop(
     }
 }
 
+fn extract_id(id: &Identifier) -> (u32, bool) {
+    match *id {
+        Identifier::Standard(std_id) => (std_id.as_raw() as u32, false),
+        Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
+    }
+}
+
 async fn send_test_frame(adapter: &mut AsyncCanAdapter, channel: u8, stats: &SharedStats) {
-    let raw_id = if channel == 1 { 0x101 } else { 0x102 };
+    let raw_id: u32 = if channel == 1 { 0x101 } else { 0x102 };
+    let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+
     let Ok(id) = Identifier::standard(raw_id) else {
         return;
     };
-    let Ok(frame) = Frame::builder(id)
-        .data(&[channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00])
-        .build()
-    else {
+    let Ok(frame) = Frame::builder(id).data(&payload).build() else {
         return;
     };
 
@@ -98,5 +116,13 @@ async fn send_test_frame(adapter: &mut AsyncCanAdapter, channel: u8, stats: &Sha
         } else {
             stats.can2_tx.fetch_add(1, Ordering::Relaxed);
         }
+        stats.push_trace(TraceFrame {
+            timestamp_sec: stats.elapsed_sec(),
+            channel,
+            id: raw_id,
+            is_extended: false,
+            is_rx: false,
+            data: payload.to_vec(),
+        });
     }
 }

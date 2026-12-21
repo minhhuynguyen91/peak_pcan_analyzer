@@ -1,3 +1,5 @@
+mod dbc;
+mod filter;
 mod state;
 mod ui;
 mod worker;
@@ -18,7 +20,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
+            .with_inner_size([1150.0, 720.0])
             .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
         ..Default::default()
     };
