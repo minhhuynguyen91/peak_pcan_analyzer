@@ -1,3 +1,15 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(target_os = "windows")]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    non_upper_case_globals,
+    dead_code,
+    unused_parens
+)]
+mod PCANBasic;
+
 mod dbc;
 mod export;
 mod filter;
@@ -22,7 +34,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 720.0])
+            .with_inner_size([1150.0, 230.0])
             .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
         ..Default::default()
     };
