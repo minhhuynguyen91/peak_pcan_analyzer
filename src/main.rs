@@ -1,0 +1,31 @@
+mod state;
+mod ui;
+mod worker;
+
+use std::sync::Arc;
+
+use eframe::egui;
+use tokio::sync::mpsc;
+
+use state::SharedStats;
+use ui::PcanProFdApp;
+
+fn main() -> eframe::Result<()> {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let stats = Arc::new(SharedStats::default());
+
+    worker::spawn_can_worker(cmd_rx, Arc::clone(&stats));
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 720.0])
+            .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PCAN-USB Pro FD Analysis",
+        native_options,
+        Box::new(|_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats)))),
+    )
+}

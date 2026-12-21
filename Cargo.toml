@@ -1,0 +1,11 @@
+[package]
+name = "pcan_pro_fd_analysis"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+# Supports PEAK PCAN-USB Pro FD across Windows, Linux, and macOS
+automotive = { version = "0.5", features = ["peak"] }

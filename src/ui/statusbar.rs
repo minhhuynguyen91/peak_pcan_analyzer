@@ -1,0 +1,36 @@
+use std::sync::atomic::Ordering;
+
+use eframe::egui::{self, Color32, RichText};
+
+use super::PcanProFdApp;
+
+pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: bool) {
+    egui::TopBottomPanel::bottom("canoe_status_bar").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            if is_running {
+                ui.label(RichText::new("🟢 Measurement Running").color(Color32::LIGHT_GREEN));
+            } else {
+                ui.label(RichText::new("🔴 Measurement Stopped").color(Color32::LIGHT_RED));
+            }
+
+            ui.separator();
+            ui.label(format!(
+                "CAN 1 — RX: {} | TX: {}",
+                app.stats.can1_rx.load(Ordering::Relaxed),
+                app.stats.can1_tx.load(Ordering::Relaxed),
+            ));
+
+            ui.separator();
+            ui.label(format!(
+                "CAN 2 — RX: {} | TX: {}",
+                app.stats.can2_rx.load(Ordering::Relaxed),
+                app.stats.can2_tx.load(Ordering::Relaxed),
+            ));
+
+            if let Some(t0) = app.start_time {
+                ui.separator();
+                ui.label(format!("Elapsed: {:.1}s", t0.elapsed().as_secs_f32()));
+            }
+        });
+    });
+}
