@@ -14,7 +14,8 @@ pub struct SessionConfig {
     pub can2_enabled: bool,
     pub can1_bitrate: String,
     pub can2_bitrate: String,
-    pub dbc_path: Option<PathBuf>,
+    pub dbc_can1_path: Option<PathBuf>,
+    pub dbc_can2_path: Option<PathBuf>,
     pub filter_can1: AnalysisFilter,
     pub filter_can2: AnalysisFilter,
     pub show_can1_window: bool,
@@ -30,7 +31,8 @@ impl SessionConfig {
             can2_enabled: app.can2_enabled,
             can1_bitrate: app.can1_bitrate.clone(),
             can2_bitrate: app.can2_bitrate.clone(),
-            dbc_path: ui_guard.dbc.loaded_file_path.clone(),
+            dbc_can1_path: ui_guard.dbc_can1.loaded_file_path.clone(),
+            dbc_can2_path: ui_guard.dbc_can2.loaded_file_path.clone(),
             filter_can1: ui_guard.filter_can1.clone(),
             filter_can2: ui_guard.filter_can2.clone(),
             show_can1_window: ui_guard.show_can1_window,
@@ -62,16 +64,19 @@ impl SessionConfig {
         ui_guard.filter_can2 = self.filter_can2;
         ui_guard.show_can1_window = self.show_can1_window;
         ui_guard.show_can2_window = self.show_can2_window;
+        ui_guard.dbc_error = None;
 
-        if let Some(dbc_path) = self.dbc_path {
-            match DbcDatabase::load_from_path(&dbc_path) {
-                Ok(db) => {
-                    ui_guard.dbc = db;
-                    ui_guard.dbc_error = None;
-                }
-                Err(e) => {
-                    ui_guard.dbc_error = Some(format!("Saved DBC could not be reloaded: {e}"));
-                }
+        if let Some(path1) = self.dbc_can1_path {
+            match DbcDatabase::load_from_path(&path1) {
+                Ok(db) => ui_guard.dbc_can1 = db,
+                Err(e) => ui_guard.dbc_error = Some(format!("CAN 1 DBC reload error: {e}")),
+            }
+        }
+
+        if let Some(path2) = self.dbc_can2_path {
+            match DbcDatabase::load_from_path(&path2) {
+                Ok(db) => ui_guard.dbc_can2 = db,
+                Err(e) => ui_guard.dbc_error = Some(format!("CAN 2 DBC reload error: {e}")),
             }
         }
     }

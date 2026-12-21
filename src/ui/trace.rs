@@ -9,53 +9,42 @@ use crate::dbc::DbcDatabase;
 use crate::filter::AnalysisFilter;
 use crate::state::SharedStats;
 
+
 pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
-    let (mut show_can1, mut show_can2, loaded_dbc_name) = {
+    let (mut show_can1, mut show_can2, dbc1_name, dbc2_name) = {
         let guard = app.trace_ui.lock().unwrap();
         (
-        guard.show_can1_window,
-        guard.show_can2_window,
-        guard.dbc.loaded_file_name.clone(),
+            guard.show_can1_window,
+            guard.show_can2_window,
+            guard.dbc_can1.loaded_file_name.clone(),
+            guard.dbc_can2.loaded_file_name.clone(),
         )
     };
 
-    // Main Window Control Bar to Load DBC & Open/Focus Popup Trace Windows
+    // Main Workspace Window Manager Bar
     ui.horizontal(|ui| {
-        if ui.button("📂 Load DBC").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Vector DBC", &["dbc"])
-            .pick_file()
-            {
-                let mut guard = app.trace_ui.lock().unwrap();
-                match DbcDatabase::load_from_path(&path) {
-                    Ok(db) => {
-                        guard.dbc = db;
-                        guard.dbc_error = None;
-                    }
-                    Err(e) => guard.dbc_error = Some(e),
-                }
-            }
-        }
-
-        if let Some(name) = loaded_dbc_name {
-            ui.label(RichText::new(format!("📄 {name}")).color(Color32::LIGHT_BLUE));
-        }
-
-        ui.separator();
-        ui.label("Popup Trace Windows:");
+        ui.label(RichText::new("Popup Trace Windows:").strong());
 
         if ui
-        .toggle_value(&mut show_can1, "🗗 Trace — CAN 1 (Ch A)")
-        .changed()
+            .toggle_value(&mut show_can1, "🗗 Trace — CAN 1 (Ch A)")
+            .changed()
         {
             app.trace_ui.lock().unwrap().show_can1_window = show_can1;
         }
+        if let Some(name) = dbc1_name {
+            ui.label(RichText::new(format!("[{name}]")).color(Color32::LIGHT_BLUE));
+        }
+
+        ui.separator();
 
         if ui
-        .toggle_value(&mut show_can2, "🗗 Trace — CAN 2 (Ch B)")
-        .changed()
+            .toggle_value(&mut show_can2, "🗗 Trace — CAN 2 (Ch B)")
+            .changed()
         {
             app.trace_ui.lock().unwrap().show_can2_window = show_can2;
+        }
+        if let Some(name) = dbc2_name {
+            ui.label(RichText::new(format!("[{name}]")).color(Color32::LIGHT_BLUE));
         }
 
         ui.separator();
@@ -71,110 +60,126 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(40.0);
         ui.label(
-        RichText::new(
-        "CAN 1 and CAN 2 Trace windows open as separate OS popup windows.\n\
-        Drag them to any monitor or toggle them using the buttons above.",
-        )
-        .color(Color32::GRAY),
+            RichText::new(
+                "CAN 1 and CAN 2 Trace windows open as separate OS popup windows.\n\
+                 Load an independent .dbc file inside each window's toolbar.",
+            )
+            .color(Color32::GRAY),
         );
     });
 
     let ctx = ui.ctx().clone();
 
-    // ---------------------------------------------------------
     // Native OS Popup Window 1: Trace — CAN 1 (Ch A)
-    // ---------------------------------------------------------
     if show_can1 {
         let stats = Arc::clone(&app.stats);
         let trace_ui = Arc::clone(&app.trace_ui);
 
         ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("popup_trace_can1"),
-        egui::ViewportBuilder::default()
-        .with_title("Trace — CAN 1 (Ch A)")
-        .with_inner_size([680.0, 520.0]),
-        move |popup_ctx, _class| {
-            if stats.is_running.load(Ordering::Relaxed) {
-                popup_ctx.request_repaint_after(Duration::from_millis(50));
-            }
-
-            // Handle OS window close button [X]
-            if popup_ctx.input(|i| i.viewport().close_requested()) {
-                trace_ui.lock().unwrap().show_can1_window = false;
-            }
-
-            render_popup_contents(1, &stats, &trace_ui, popup_ctx);
-        },
+            egui::ViewportId::from_hash_of("popup_trace_can1"),
+            egui::ViewportBuilder::default()
+                .with_title("Trace — CAN 1 (Ch A)")
+                .with_inner_size([720.0, 540.0]),
+            move |popup_ctx, _class| {
+                if stats.is_running.load(Ordering::Relaxed) {
+                    popup_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                if popup_ctx.input(|i| i.viewport().close_requested()) {
+                    trace_ui.lock().unwrap().show_can1_window = false;
+                }
+                render_popup_contents(1, &stats, &trace_ui, popup_ctx);
+            },
         );
     }
 
-    // ---------------------------------------------------------
     // Native OS Popup Window 2: Trace — CAN 2 (Ch B)
-    // ---------------------------------------------------------
     if show_can2 {
         let stats = Arc::clone(&app.stats);
         let trace_ui = Arc::clone(&app.trace_ui);
 
         ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("popup_trace_can2"),
-        egui::ViewportBuilder::default()
-        .with_title("Trace — CAN 2 (Ch B)")
-        .with_inner_size([680.0, 520.0]),
-        move |popup_ctx, _class| {
-            if stats.is_running.load(Ordering::Relaxed) {
-                popup_ctx.request_repaint_after(Duration::from_millis(50));
-            }
-
-            // Handle OS window close button [X]
-            if popup_ctx.input(|i| i.viewport().close_requested()) {
-                trace_ui.lock().unwrap().show_can2_window = false;
-            }
-
-            render_popup_contents(2, &stats, &trace_ui, popup_ctx);
-        },
+            egui::ViewportId::from_hash_of("popup_trace_can2"),
+            egui::ViewportBuilder::default()
+                .with_title("Trace — CAN 2 (Ch B)")
+                .with_inner_size([720.0, 540.0]),
+            move |popup_ctx, _class| {
+                if stats.is_running.load(Ordering::Relaxed) {
+                    popup_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                if popup_ctx.input(|i| i.viewport().close_requested()) {
+                    trace_ui.lock().unwrap().show_can2_window = false;
+                }
+                render_popup_contents(2, &stats, &trace_ui, popup_ctx);
+            },
         );
     }
 }
 
 fn render_popup_contents(
-channel: u8,
-stats: &SharedStats,
-trace_ui: &Mutex<TraceUiState>,
-ctx: &egui::Context,
+    channel: u8,
+    stats: &SharedStats,
+    trace_ui: &Mutex<TraceUiState>,
+    ctx: &egui::Context,
 ) {
     let mut ui_guard = trace_ui.lock().unwrap();
     let TraceUiState {
         filter_can1,
         filter_can2,
-        dbc,
+        dbc_can1,
+        dbc_can2,
+        dbc_error,
         ..
     } = &mut *ui_guard;
 
-    let filter = if channel == 1 {
-        filter_can1
+    let (filter, dbc) = if channel == 1 {
+        (filter_can1, dbc_can1)
     } else {
-        filter_can2
+        (filter_can2, dbc_can2)
     };
 
     egui::TopBottomPanel::top(format!("popup_toolbar_ch_{channel}")).show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let filter_btn = egui::Button::new("⧩ Analysis Filter").selected(filter.sidebar_open);
+            let filter_btn = egui::Button::new("⧩ Filter").selected(filter.sidebar_open);
             if ui
-            .add(filter_btn)
-            .on_hover_text("Show/Hide Analysis Filter Tree")
-            .clicked()
+                .add(filter_btn)
+                .on_hover_text("Show/Hide Analysis Filter Tree")
+                .clicked()
             {
                 filter.sidebar_open = !filter.sidebar_open;
             }
 
             ui.separator();
 
+            // Per-Channel Load DBC Button
+            if ui.button(format!("📂 Load CAN {channel} DBC")).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Vector DBC", &["dbc"])
+                    .pick_file()
+                {
+                    match DbcDatabase::load_from_path(&path) {
+                        Ok(db) => {
+                            *dbc = db;
+                            *dbc_error = None;
+                        }
+                        Err(e) => *dbc_error = Some(format!("CAN {channel} DBC: {e}")),
+                    }
+                }
+            }
+
+            if let Some(name) = &dbc.loaded_file_name {
+                ui.label(RichText::new(format!("📄 {name}")).color(Color32::LIGHT_BLUE));
+            } else {
+                ui.label(RichText::new("No DBC").weak().italics());
+            }
+
+            ui.separator();
+
             ui.label("🔍");
             ui.add(
-            egui::TextEdit::singleline(&mut filter.search_query)
-            .hint_text("<Search Name, ID, Data>")
-            .desired_width(200.0),
+                egui::TextEdit::singleline(&mut filter.search_query)
+                    .hint_text("<Search Name, ID, Data>")
+                    .desired_width(170.0),
             );
             if !filter.search_query.is_empty() && ui.small_button("✖").clicked() {
                 filter.search_query.clear();
@@ -193,12 +198,12 @@ ctx: &egui::Context,
 
     if filter.sidebar_open {
         egui::SidePanel::left(format!("popup_filter_sidebar_ch_{channel}"))
-        .resizable(true)
-        .default_width(220.0)
-        .min_width(180.0)
-        .show(ctx, |ui| {
-            render_filter_sidebar(filter, dbc, channel, ui);
-        });
+            .resizable(true)
+            .default_width(220.0)
+            .min_width(180.0)
+            .show(ctx, |ui| {
+                render_filter_sidebar(filter, dbc, channel, ui);
+            });
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {

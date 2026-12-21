@@ -18,7 +18,8 @@ pub struct TraceUiState {
     pub filter_can2: AnalysisFilter,
     pub show_can1_window: bool,
     pub show_can2_window: bool,
-    pub dbc: DbcDatabase,
+    pub dbc_can1: DbcDatabase,
+    pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
 }
 
@@ -29,11 +30,13 @@ impl Default for TraceUiState {
             filter_can2: AnalysisFilter::default(),
             show_can1_window: true,
             show_can2_window: true,
-            dbc: DbcDatabase::default(),
+            dbc_can1: DbcDatabase::default(),
+            dbc_can2: DbcDatabase::default(),
             dbc_error: None,
         }
     }
 }
+
 
 pub struct PcanProFdApp {
     pub(crate) cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
