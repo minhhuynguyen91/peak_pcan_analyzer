@@ -53,16 +53,37 @@ impl TxMessageEntry {
 
     /// Parses space-separated hex payload ("11 22 33 44" -> [0x11, 0x22, 0x33, 0x44])
     pub fn sync_data_from_input(&mut self) {
-        let bytes: Vec<u8> = self
-            .data_input
-            .split_whitespace()
-            .filter_map(|tok| u8::from_str_radix(tok, 16).ok())
-            .take(64)
-            .collect();
-        if !bytes.is_empty() {
+        if let Some(bytes) = parse_data_input(&self.data_input) {
             self.data = bytes;
         }
     }
+
+    pub fn normalize_data_input(&mut self) {
+        if let Some(bytes) = parse_data_input(&self.data_input) {
+            self.data_input = bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.data = bytes;
+        }
+    }
+}
+
+fn parse_data_input(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .split_whitespace()
+        .take(64)
+        .map(|token| {
+            let hex = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+                .unwrap_or(token);
+            u8::from_str_radix(hex, 16).ok()
+        })
+        .collect::<Option<_>>()?;
+
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,5 +139,22 @@ impl ChannelTxList {
             }
         }
         due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_prefixed_and_plain_hex_bytes_together() {
+        let mut entry = TxMessageEntry::new(1, 1);
+        entry.data_input = "0x11 22 0X00".to_string();
+
+        entry.sync_data_from_input();
+
+        assert_eq!(entry.data, vec![0x11, 0x22, 0x00]);
+        entry.normalize_data_input();
+        assert_eq!(entry.data_input, "11 22 00");
     }
 }

@@ -31,7 +31,7 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         egui::ViewportId::from_hash_of("popup_tx_generator"),
         egui::ViewportBuilder::default()
             .with_title("Interactive Generator — Cyclic & Event TX (CAN 1 & CAN 2)")
-            .with_inner_size([1060.0, 440.0]),
+            .with_inner_size([900.0, 400.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
@@ -96,21 +96,35 @@ fn render_channel_tx_table(
     TableBuilder::new(ui)
         .id_salt(format!("tx_gen_table_ch_{channel}"))
         .striped(true)
-        .column(Column::initial(68.0))                  // ID
-        .column(Column::initial(26.0))                  // FD
-        .column(Column::remainder().at_least(120.0))    // Data
-        .column(Column::initial(64.0))                  // Cycle (ms)
-        .column(Column::initial(46.0))                  // Cyclic On/Off
-        .column(Column::initial(62.0))                  // Event Send
-        .column(Column::initial(24.0))                  // Delete
+        .column(Column::initial(60.0)) // ID
+        .column(Column::initial(26.0)) // FD
+        .column(Column::remainder().at_least(105.0)) // Data
+        .column(Column::initial(68.0)) // Cycle (ms)
+        .column(Column::initial(34.0)) // Cyclic On/Off
+        .column(Column::initial(60.0)) // Event Send
+        .column(Column::initial(24.0)) // Delete
         .header(20.0, |mut header| {
-            header.col(|ui| { ui.strong("ID"); });
-            header.col(|ui| { ui.strong("FD"); });
-            header.col(|ui| { ui.strong("Data (Hex)"); });
-            header.col(|ui| { ui.strong("Cycle"); });
-            header.col(|ui| { ui.strong("Cyclic"); });
-            header.col(|ui| { ui.strong("Event"); });
-            header.col(|ui| { ui.strong(""); });
+            header.col(|ui| {
+                ui.strong("ID");
+            });
+            header.col(|ui| {
+                ui.strong("FD");
+            });
+            header.col(|ui| {
+                ui.strong("Data (Hex)");
+            });
+            header.col(|ui| {
+                ui.strong("Cycle");
+            });
+            header.col(|ui| {
+                ui.strong("On");
+            });
+            header.col(|ui| {
+                ui.strong("Event");
+            });
+            header.col(|ui| {
+                ui.strong("");
+            });
         })
         .body(|body| {
             body.rows(24.0, entries.len(), |mut row| {
@@ -118,9 +132,8 @@ fn render_channel_tx_table(
                 let entry = &mut entries[idx];
 
                 row.col(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut entry.id_input).desired_width(60.0),
-                    );
+                    let resp =
+                        ui.add(egui::TextEdit::singleline(&mut entry.id_input).desired_width(52.0));
                     if resp.changed() {
                         entry.sync_id_from_input();
                     }
@@ -132,10 +145,16 @@ fn render_channel_tx_table(
 
                 row.col(|ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(135.0),
+                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(110.0),
                     );
                     if resp.changed() {
                         entry.sync_data_from_input();
+                    }
+                    if resp.lost_focus()
+                        || (resp.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        entry.normalize_data_input();
                     }
                 });
 
@@ -148,7 +167,10 @@ fn render_channel_tx_table(
                 });
 
                 row.col(|ui| {
-                    ui.add_enabled(can_transmit, egui::Checkbox::new(&mut entry.cyclic_active, ""));
+                    ui.add_enabled(
+                        can_transmit,
+                        egui::Checkbox::new(&mut entry.cyclic_active, ""),
+                    );
                 });
 
                 row.col(|ui| {
