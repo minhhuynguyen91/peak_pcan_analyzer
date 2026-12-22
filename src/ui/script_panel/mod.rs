@@ -30,7 +30,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_script_sequencer"),
         egui::ViewportBuilder::default()
-            .with_title("Test Script Sequencer (CAPL-Style Automation)")
+            .with_title("Python Script Sequencer")
             .with_inner_size([760.0, 500.0]),
         |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
