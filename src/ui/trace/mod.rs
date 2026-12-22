@@ -111,6 +111,12 @@ fn render_launcher_bar(
             }
             if let Ok(mut guard) = app.trace_ui.lock() {
                 guard.expanded_rows.clear();
+                if guard.paused_can1 {
+                    guard.paused_frames_can1 = Some(Vec::new());
+                }
+                if guard.paused_can2 {
+                    guard.paused_frames_can2 = Some(Vec::new());
+                }
             }
         }
     });
@@ -182,17 +188,31 @@ fn render_popup_contents(
         dbc_can2,
         dbc_error,
         expanded_rows,
+        paused_can1,
+        paused_can2,
+        paused_frames_can1,
+        paused_frames_can2,
         ..
     } = &mut *ui_guard;
 
-    let (filter, dbc) = if channel == 1 {
-        (filter_can1, dbc_can1)
+    let (filter, dbc, paused, paused_frames) = if channel == 1 {
+        (filter_can1, dbc_can1, paused_can1, paused_frames_can1)
     } else {
-        (filter_can2, dbc_can2)
+        (filter_can2, dbc_can2, paused_can2, paused_frames_can2)
     };
 
     egui::TopBottomPanel::top(format!("popup_toolbar_ch_{channel}")).show(ctx, |ui| {
-        toolbar::render_popup_toolbar(channel, filter, dbc, dbc_error, expanded_rows, stats, ui);
+        toolbar::render_popup_toolbar(
+            channel,
+            filter,
+            dbc,
+            dbc_error,
+            expanded_rows,
+            paused,
+            paused_frames,
+            stats,
+            ui,
+        );
     });
 
     if filter.sidebar_open {
@@ -206,6 +226,14 @@ fn render_popup_contents(
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        table::render_channel_table(channel, filter, stats, dbc, expanded_rows, ui);
+        table::render_channel_table(
+            channel,
+            filter,
+            stats,
+            dbc,
+            paused_frames.as_deref(),
+            expanded_rows,
+            ui,
+        );
     });
 }

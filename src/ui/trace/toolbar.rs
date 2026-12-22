@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use super::table::collect_channel_frames;
 use crate::dbc::DbcDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
-use crate::filter::AnalysisFilter;
+use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 use crate::ui::TraceUiState;
@@ -18,6 +18,8 @@ pub(super) fn render_popup_toolbar(
     dbc: &mut DbcDatabase,
     dbc_error: &mut Option<String>,
     expanded_rows: &mut HashSet<(u8, usize)>,
+    paused: &mut bool,
+    paused_frames: &mut Option<Vec<TraceFrame>>,
     stats: &SharedStats,
     ui: &mut egui::Ui,
 ) {
@@ -30,6 +32,24 @@ pub(super) fn render_popup_toolbar(
             .clicked()
         {
             filter.sidebar_open = !filter.sidebar_open;
+        }
+
+        ui.separator();
+
+        let pause_label = if *paused { "▶ Resume" } else { "⏸ Pause" };
+        if ui
+            .add(egui::Button::new(pause_label).selected(*paused))
+            .on_hover_text("Pause trace updates to inspect decoded DBC signal values")
+            .clicked()
+        {
+            if *paused {
+                *paused = false;
+                *paused_frames = None;
+                expanded_rows.retain(|(ch, _)| *ch != channel);
+            } else {
+                *paused_frames = Some(collect_channel_frames(stats, channel));
+                *paused = true;
+            }
         }
 
         ui.separator();
@@ -79,6 +99,9 @@ pub(super) fn render_popup_toolbar(
         if ui.button("🗑 Clear").clicked() {
             if let Ok(mut trace) = stats.trace_frames.lock() {
                 trace.retain(|f| f.channel != channel);
+            }
+            if *paused {
+                *paused_frames = Some(Vec::new());
             }
             expanded_rows.retain(|(ch, _)| *ch != channel);
         }

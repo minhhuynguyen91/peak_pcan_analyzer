@@ -15,7 +15,7 @@ enum DisplayRow<'a> {
         expanded: bool,
     },
     Detail {
-        key: &'static str,
+        key: String,
         value: String,
     },
 }
@@ -25,12 +25,26 @@ pub(super) fn render_channel_table(
     filter: &AnalysisFilter,
     stats: &SharedStats,
     dbc: &DbcDatabase,
+    paused_frames: Option<&[TraceFrame]>,
     expanded_rows: &mut HashSet<(u8, usize)>,
     ui: &mut egui::Ui,
 ) {
-    let channel_frames = collect_channel_frames(stats, channel);
+    let live_frames = if paused_frames.is_none() {
+        Some(collect_channel_frames(stats, channel))
+    } else {
+        None
+    };
+    let channel_frames = paused_frames
+        .or_else(|| live_frames.as_deref())
+        .unwrap_or_default();
     let filtered = filter.apply(&channel_frames, dbc);
-    let rows = build_display_rows(channel, &filtered, expanded_rows);
+    let rows = build_display_rows(
+        channel,
+        &filtered,
+        dbc,
+        paused_frames.is_some(),
+        expanded_rows,
+    );
 
     TableBuilder::new(ui)
         .id_salt(format!("popup_trace_table_ch_{channel}"))
@@ -59,6 +73,7 @@ pub(super) fn render_channel_table(
                         *frame_idx,
                         frame,
                         *expanded,
+                        paused_frames.is_some(),
                         dbc,
                         expanded_rows,
                     );
@@ -87,12 +102,17 @@ pub(super) fn collect_channel_frames(stats: &SharedStats, channel: u8) -> Vec<Tr
 fn build_display_rows<'a>(
     channel: u8,
     filtered: &[&'a TraceFrame],
+    dbc: &DbcDatabase,
+    paused: bool,
     expanded_rows: &HashSet<(u8, usize)>,
 ) -> Vec<DisplayRow<'a>> {
     let mut rows = Vec::with_capacity(filtered.len());
 
     for (idx, frame) in filtered.iter().enumerate() {
-        let is_expanded = expanded_rows.contains(&(channel, idx));
+        let is_error = frame.kind == TraceEventKind::CanError;
+        let can_expand =
+            is_error || (paused && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+        let is_expanded = can_expand && expanded_rows.contains(&(channel, idx));
         rows.push(DisplayRow::Main {
             frame_idx: idx,
             frame,
@@ -103,6 +123,24 @@ fn build_display_rows<'a>(
             if let Some(err) = &frame.error_detail {
                 push_error_detail_rows(&mut rows, err);
             }
+        } else if is_expanded {
+            if let Some(signals) =
+                dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data)
+            {
+                if signals.is_empty() {
+                    rows.push(DisplayRow::Detail {
+                        key: "Signals".to_string(),
+                        value: "No decodable signals".to_string(),
+                    });
+                } else {
+                    for signal in signals {
+                        rows.push(DisplayRow::Detail {
+                            key: signal.name,
+                            value: signal.value,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -111,26 +149,26 @@ fn build_display_rows<'a>(
 
 fn push_error_detail_rows(rows: &mut Vec<DisplayRow<'_>>, err: &CanErrorDetail) {
     rows.push(DisplayRow::Detail {
-        key: "ECC",
+        key: "ECC".to_string(),
         value: err.ecc.clone(),
     });
     rows.push(DisplayRow::Detail {
-        key: "Code",
+        key: "Code".to_string(),
         value: err.code.clone(),
     });
     rows.push(DisplayRow::Detail {
-        key: "Position",
+        key: "Position".to_string(),
         value: err.position.clone(),
     });
     if let Some(rel_id) = err.related_id {
         rows.push(DisplayRow::Detail {
-            key: "ID",
+            key: "ID".to_string(),
             value: format!("{:011b}b ({:X})", rel_id & 0x7FF, rel_id),
         });
     }
     if let Some(rel_dlc) = err.related_dlc {
         rows.push(DisplayRow::Detail {
-            key: "DLC",
+            key: "DLC".to_string(),
             value: format!("{rel_dlc}"),
         });
     }
@@ -142,7 +180,7 @@ fn push_error_detail_rows(rows: &mut Vec<DisplayRow<'_>>, err: &CanErrorDetail) 
                 .collect::<Vec<_>>()
                 .join(" ");
             rows.push(DisplayRow::Detail {
-                key: "Data 00-07",
+                key: "Data 00-07".to_string(),
                 value: hex,
             });
         }
@@ -172,6 +210,7 @@ fn render_main_row(
     frame_idx: usize,
     frame: &TraceFrame,
     expanded: bool,
+    paused: bool,
     dbc: &DbcDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
 ) {
@@ -180,7 +219,9 @@ fn render_main_row(
     // Time + Expander
     row.col(|ui| {
         ui.horizontal(|ui| {
-            if is_err {
+            let can_expand =
+                is_err || (paused && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+            if can_expand {
                 let arrow = if expanded { "▼" } else { "▶" };
                 if ui.small_button(arrow).clicked() {
                     if expanded {
@@ -230,9 +271,7 @@ fn render_main_row(
     // Name
     row.col(|ui| {
         if !is_err {
-            let msg_name = dbc
-                .lookup_name(frame.id, frame.is_extended)
-                .unwrap_or("-");
+            let msg_name = dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-");
             let name_color = if msg_name == "-" {
                 AppColors::TEXT_MUTED
             } else {
@@ -258,7 +297,12 @@ fn render_main_row(
     // Dir
     row.col(|ui| {
         let (dir_text, dir_color) = direction_badge(frame, is_err);
-        ui.label(RichText::new(dir_text).monospace().strong().color(dir_color));
+        ui.label(
+            RichText::new(dir_text)
+                .monospace()
+                .strong()
+                .color(dir_color),
+        );
     });
 
     // DLC
@@ -293,21 +337,21 @@ fn render_main_row(
 fn render_detail_row(row: &mut TableRow<'_, '_>, key: &str, value: &str) {
     row.col(|ui| {
         ui.label(
-            RichText::new(format!("    └ {key} :"))
+            RichText::new("    └")
                 .monospace()
                 .color(AppColors::TEXT_MUTED),
-        );
-    });
-    row.col(|ui| {
-        ui.label(
-            RichText::new(value)
-                .monospace()
-                .color(AppColors::TEXT_PRIMARY),
         );
     });
     for _ in 0..6 {
         row.col(|_| {});
     }
+    row.col(|ui| {
+        ui.label(
+            RichText::new(format!("{key}: {value}"))
+                .monospace()
+                .color(AppColors::TEXT_PRIMARY),
+        );
+    });
 }
 
 fn direction_badge(frame: &TraceFrame, is_err: bool) -> (&'static str, Color32) {

@@ -15,7 +15,7 @@ use eframe::egui;
 use tokio::sync::mpsc;
 
 use crate::dbc::DbcDatabase;
-use crate::filter::AnalysisFilter;
+use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::script_engine::ScriptController;
 use crate::state::{SharedStats, WorkerCommand};
 
@@ -29,6 +29,10 @@ pub struct TraceUiState {
     pub dbc_error: Option<String>,
     pub dark_mode: bool,
     pub expanded_rows: HashSet<(u8, usize)>,
+    pub paused_can1: bool,
+    pub paused_can2: bool,
+    pub paused_frames_can1: Option<Vec<TraceFrame>>,
+    pub paused_frames_can2: Option<Vec<TraceFrame>>,
 }
 
 impl Default for TraceUiState {
@@ -43,6 +47,10 @@ impl Default for TraceUiState {
             dbc_error: None,
             dark_mode: true,
             expanded_rows: HashSet::new(),
+            paused_can1: false,
+            paused_can2: false,
+            paused_frames_can1: None,
+            paused_frames_can2: None,
         }
     }
 }

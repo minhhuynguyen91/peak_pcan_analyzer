@@ -2,7 +2,21 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use can_dbc::{Dbc, MessageId};
+use can_dbc::{
+    ByteOrder, Dbc, MessageId, MultiplexIndicator, Signal, SignalExtendedValueType, ValueType,
+};
+
+#[derive(Clone, Debug)]
+struct DbcSignal {
+    definition: Signal,
+    extended_value_type: Option<SignalExtendedValueType>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedSignal {
+    pub name: String,
+    pub value: String,
+}
 
 #[derive(Default)]
 pub struct DbcDatabase {
@@ -11,6 +25,7 @@ pub struct DbcDatabase {
     pub loaded_file_paths: Vec<PathBuf>,
     /// Maps (raw_can_id, is_extended) -> Message Name (e.g., "EngineStatus")
     pub message_names: HashMap<(u32, bool), String>,
+    message_signals: HashMap<(u32, bool), Vec<DbcSignal>>,
     message_order: Vec<(u32, bool)>,
 }
 
@@ -32,11 +47,21 @@ impl DbcDatabase {
                 MessageId::Standard(id) => (id as u32, false),
                 MessageId::Extended(id) => (id & 0x1FFF_FFFF, true),
             };
-            messages.push(((raw_id, is_ext), msg.name().to_string()));
+            let signals = msg
+                .signals()
+                .iter()
+                .map(|signal| DbcSignal {
+                    definition: signal.clone(),
+                    extended_value_type: dbc
+                        .extended_value_type_for_signal(*msg.id(), signal.name())
+                        .copied(),
+                })
+                .collect();
+            messages.push(((raw_id, is_ext), msg.name().to_string(), signals));
         }
 
-        for (key, name) in messages {
-            self.insert_message_name(key, name);
+        for (key, name, signals) in messages {
+            self.insert_message(key, name, signals);
         }
         self.loaded_file_paths.push(path.to_path_buf());
         self.loaded_file_path
@@ -57,10 +82,11 @@ impl DbcDatabase {
         Ok(true)
     }
 
-    fn insert_message_name(&mut self, key: (u32, bool), name: String) {
+    fn insert_message(&mut self, key: (u32, bool), name: String, signals: Vec<DbcSignal>) {
         if !self.message_names.contains_key(&key) {
             self.message_order.push(key);
             self.message_names.insert(key, name);
+            self.message_signals.insert(key, signals);
         }
     }
 
@@ -68,6 +94,44 @@ impl DbcDatabase {
         self.message_names
             .get(&(id, is_extended))
             .map(|s| s.as_str())
+    }
+
+    pub fn decode_signal_values(
+        &self,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+    ) -> Option<Vec<DecodedSignal>> {
+        let signals = self.message_signals.get(&(id, is_extended))?;
+        let multiplexer_value = signals
+            .iter()
+            .find(|signal| {
+                matches!(
+                    signal.definition.multiplexer_indicator(),
+                    MultiplexIndicator::Multiplexor
+                )
+            })
+            .and_then(|signal| decode_raw_value(data, &signal.definition));
+
+        Some(
+            signals
+                .iter()
+                .filter_map(|signal| {
+                    match *signal.definition.multiplexer_indicator() {
+                        MultiplexIndicator::Plain | MultiplexIndicator::Multiplexor => {}
+                        MultiplexIndicator::MultiplexedSignal(value)
+                        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(value)
+                            if multiplexer_value != Some(value) =>
+                        {
+                            return None;
+                        }
+                        MultiplexIndicator::MultiplexedSignal(_)
+                        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(_) => {}
+                    }
+                    decode_signal(data, signal)
+                })
+                .collect(),
+        )
     }
 
     pub fn resolve_id_or_name(&self, query: &str) -> Option<u32> {
@@ -94,6 +158,82 @@ impl DbcDatabase {
     }
 }
 
+fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
+    let raw = decode_raw_value(data, &signal.definition)?;
+    let raw_value = match signal.extended_value_type {
+        Some(SignalExtendedValueType::IEEEfloat32Bit) => f32::from_bits(raw as u32) as f64,
+        Some(SignalExtendedValueType::IEEEdouble64bit) => f64::from_bits(raw),
+        Some(SignalExtendedValueType::SignedOrUnsignedInteger) | None => {
+            if matches!(signal.definition.value_type(), ValueType::Signed) {
+                signed_value(raw, *signal.definition.size()) as f64
+            } else {
+                raw as f64
+            }
+        }
+    };
+    let value = raw_value * signal.definition.factor + signal.definition.offset;
+    let unit = signal.definition.unit();
+    let value = if unit.is_empty() {
+        format!("{value}")
+    } else {
+        format!("{value} {unit}")
+    };
+
+    Some(DecodedSignal {
+        name: signal.definition.name().clone(),
+        value,
+    })
+}
+
+fn decode_raw_value(data: &[u8], signal: &Signal) -> Option<u64> {
+    let size = signal.size;
+    if size == 0 || size > 64 {
+        return None;
+    }
+
+    let total_bits = (data.len() as u64).checked_mul(8)?;
+    let mut raw = 0u64;
+    match signal.byte_order() {
+        ByteOrder::LittleEndian => {
+            let end_bit = signal.start_bit.checked_add(size)?;
+            if end_bit > total_bits {
+                return None;
+            }
+            for bit_offset in 0..size {
+                let bit_position = signal.start_bit + bit_offset;
+                let bit = (data[(bit_position / 8) as usize] >> (bit_position % 8)) & 1;
+                raw |= u64::from(bit) << bit_offset;
+            }
+        }
+        ByteOrder::BigEndian => {
+            let mut bit_position = signal.start_bit;
+            for _ in 0..size {
+                if bit_position >= total_bits {
+                    return None;
+                }
+                let bit = (data[(bit_position / 8) as usize] >> (bit_position % 8)) & 1;
+                raw = (raw << 1) | u64::from(bit);
+                bit_position = if bit_position % 8 == 0 {
+                    bit_position.checked_add(15)?
+                } else {
+                    bit_position - 1
+                };
+            }
+        }
+    }
+    Some(raw)
+}
+
+fn signed_value(raw: u64, size: u64) -> i64 {
+    if size == 64 {
+        raw as i64
+    } else if raw & (1 << (size - 1)) != 0 {
+        (raw | (!0u64 << size)) as i64
+    } else {
+        raw as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,9 +242,45 @@ mod tests {
     fn keeps_first_definition_for_duplicate_message_ids() {
         let mut database = DbcDatabase::default();
         let message_id = (0x123, false);
-        database.insert_message_name(message_id, "FirstMessage".to_string());
-        database.insert_message_name(message_id, "LaterMessage".to_string());
+        database.insert_message(message_id, "FirstMessage".to_string(), Vec::new());
+        database.insert_message(message_id, "LaterMessage".to_string(), Vec::new());
 
         assert_eq!(database.lookup_name(0x123, false), Some("FirstMessage"));
+    }
+
+    #[test]
+    fn decodes_little_endian_scaled_and_signed_signals() {
+        let dbc = Dbc::try_from(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 2 Node
+ SG_ Speed : 0|8@1+ (0.5,1) [0|127.5] "km/h" Node
+ SG_ Temperature : 8|8@1- (1,0) [-128|127] "C" Node
+ SG_ BigEndian : 7|8@0+ (1,0) [0|255] "" Node
+"#,
+        )
+        .unwrap();
+        let message = &dbc.messages()[0];
+        let decoded: Vec<_> = message
+            .signals()
+            .iter()
+            .map(|signal| {
+                decode_signal(
+                    &[10, 0xFF],
+                    &DbcSignal {
+                        definition: signal.clone(),
+                        extended_value_type: None,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+
+        assert_eq!(decoded[0].value, "6 km/h");
+        assert_eq!(decoded[1].value, "-1 C");
+        assert_eq!(decoded[2].value, "10");
     }
 }
