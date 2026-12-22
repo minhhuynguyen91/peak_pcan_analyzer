@@ -1,4 +1,4 @@
-mod diag_panel;
+mod cdd_panel;
 mod script_panel;
 mod statusbar;
 pub mod theme;
@@ -92,6 +92,6 @@ impl eframe::App for PcanProFdApp {
         workspace::render_workspace(self, ctx);
         tx_panel::render_tx_generator_window(self, ctx);
         script_panel::render_script_window(self, ctx);
-        diag_panel::render_diag_window(self, ctx);
+        cdd_panel::render_diag_window(self, ctx);
     }
 }

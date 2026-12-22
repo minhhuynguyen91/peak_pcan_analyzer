@@ -1,0 +1,78 @@
+mod console;
+mod service_tree;
+mod toolbar;
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use eframe::egui;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::theme;
+use super::PcanProFdApp;
+use crate::state::{parse_hex_bytes, DiagnosticsState, WorkerCommand};
+
+pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
+    let show_diag = app
+        .stats
+        .diagnostics
+        .lock()
+        .map(|g| g.show_window)
+        .unwrap_or(false);
+
+    if !show_diag {
+        return;
+    }
+
+    let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let dark_mode = app.dark_mode;
+    let stats = app.stats.clone();
+    let cmd_tx = app.cmd_tx.clone();
+
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("popup_diagnostics_cdd"),
+        egui::ViewportBuilder::default()
+            .with_title("Diagnostics Console (CDD / UDS over ISO-TP)")
+            .with_inner_size([920.0, 560.0]),
+        move |popup_ctx, _class| {
+            theme::apply_theme(popup_ctx, dark_mode);
+
+            if is_running {
+                popup_ctx.request_repaint_after(Duration::from_millis(50));
+            }
+
+            if popup_ctx.input(|i| i.viewport().close_requested()) {
+                if let Ok(mut guard) = stats.diagnostics.lock() {
+                    guard.show_window = false;
+                }
+            }
+
+            let Ok(mut diag) = stats.diagnostics.lock() else {
+                return;
+            };
+
+            toolbar::render_top_bar(&mut diag, &stats, popup_ctx);
+            service_tree::render_service_tree_panel(&mut diag, is_running, &cmd_tx, popup_ctx);
+            console::render_console_panel(&mut diag, is_running, &cmd_tx, popup_ctx);
+        },
+    );
+}
+
+pub(super) fn send_current_uds_request(
+    diag: &DiagnosticsState,
+    cmd_tx: &UnboundedSender<WorkerCommand>,
+) {
+    let pdu = parse_hex_bytes(&diag.custom_pdu_input);
+    if pdu.is_empty() {
+        return;
+    }
+
+    let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
+        channel: diag.channel,
+        req_id: diag.req_id,
+        is_extended: diag.is_extended,
+        is_fd: diag.is_fd,
+        pdu,
+        transport: diag.transport.clone(),
+    });
+}
