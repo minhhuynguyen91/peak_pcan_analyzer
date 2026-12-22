@@ -319,17 +319,27 @@ fn render_main_row(
     // Data / Error Summary
     row.col(|ui| {
         if is_err {
-            ui.label(
-                RichText::new(error_summary_text(frame))
-                    .monospace()
-                    .color(AppColors::STOP_CORAL),
-            );
+            let summary = error_summary_text(frame);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(summary.clone())
+                        .monospace()
+                        .color(AppColors::STOP_CORAL),
+                )
+                .truncate(),
+            )
+            .on_hover_text(summary);
         } else {
-            ui.label(
-                RichText::new(frame.data_hex())
-                    .monospace()
-                    .color(AppColors::TEXT_PRIMARY),
-            );
+            let data = frame.data_hex();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(data.clone())
+                        .monospace()
+                        .color(AppColors::TEXT_PRIMARY),
+                )
+                .truncate(),
+            )
+            .on_hover_text(data);
         }
     });
 }
@@ -346,11 +356,16 @@ fn render_detail_row(row: &mut TableRow<'_, '_>, key: &str, value: &str) {
         row.col(|_| {});
     }
     row.col(|ui| {
-        ui.label(
-            RichText::new(format!("{key}: {value}"))
-                .monospace()
-                .color(AppColors::TEXT_PRIMARY),
-        );
+        let detail = format!("{key}: {value}");
+        ui.add(
+            egui::Label::new(
+                RichText::new(detail.clone())
+                    .monospace()
+                    .color(AppColors::TEXT_PRIMARY),
+            )
+            .truncate(),
+        )
+        .on_hover_text(detail);
     });
 }
 
