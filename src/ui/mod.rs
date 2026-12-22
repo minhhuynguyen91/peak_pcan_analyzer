@@ -1,3 +1,4 @@
+mod script_panel;
 mod statusbar;
 pub mod theme;
 mod toolbar;
@@ -5,6 +6,7 @@ mod trace;
 mod tx_panel;
 mod workspace;
 
+use std::collections::HashSet;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::dbc::DbcDatabase;
 use crate::filter::AnalysisFilter;
+use crate::script_engine::ScriptController;
 use crate::state::{SharedStats, WorkerCommand};
 
 pub struct TraceUiState {
@@ -24,6 +27,7 @@ pub struct TraceUiState {
     pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
     pub dark_mode: bool,
+    pub expanded_rows: HashSet<(u8, usize)>,
 }
 
 impl Default for TraceUiState {
@@ -37,6 +41,7 @@ impl Default for TraceUiState {
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
             dark_mode: true,
+            expanded_rows: HashSet::new(),
         }
     }
 }
@@ -51,6 +56,7 @@ pub struct PcanProFdApp {
     pub(crate) can2_bitrate: String,
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
     pub(crate) dark_mode: bool,
+    pub(crate) script: ScriptController,
 }
 
 impl PcanProFdApp {
@@ -65,6 +71,7 @@ impl PcanProFdApp {
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
             dark_mode: true,
+            script: ScriptController::default(),
         }
     }
 }
@@ -83,5 +90,6 @@ impl eframe::App for PcanProFdApp {
         statusbar::render_statusbar(self, ctx, is_running);
         workspace::render_workspace(self, ctx);
         tx_panel::render_tx_generator_window(self, ctx);
+        script_panel::render_script_window(self, ctx);
     }
 }

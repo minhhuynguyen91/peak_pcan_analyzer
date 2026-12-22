@@ -4,18 +4,77 @@ use serde::{Deserialize, Serialize};
 
 use crate::dbc::DbcDatabase;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraceEventKind {
+    CanFrame,
+    CanError,
+}
+
+#[derive(Clone, Debug)]
+pub struct CanErrorDetail {
+    pub ecc: String,
+    pub code: String,
+    pub position: String,
+    pub related_id: Option<u32>,
+    pub related_dlc: Option<usize>,
+    pub related_data: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TraceFrame {
     pub timestamp_sec: f64,
     pub channel: u8,
+    pub kind: TraceEventKind,
     pub id: u32,
     pub is_extended: bool,
     pub is_rx: bool,
     pub data: Vec<u8>,
+    pub error_detail: Option<CanErrorDetail>,
 }
 
 impl TraceFrame {
+    pub fn new_frame(
+        timestamp_sec: f64,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        is_rx: bool,
+        data: Vec<u8>,
+    ) -> Self {
+        Self {
+            timestamp_sec,
+            channel,
+            kind: TraceEventKind::CanFrame,
+            id,
+            is_extended,
+            is_rx,
+            data,
+            error_detail: None,
+        }
+    }
+
+    pub fn new_error(
+        timestamp_sec: f64,
+        channel: u8,
+        is_rx_err: bool,
+        detail: CanErrorDetail,
+    ) -> Self {
+        Self {
+            timestamp_sec,
+            channel,
+            kind: TraceEventKind::CanError,
+            id: detail.related_id.unwrap_or(0),
+            is_extended: false,
+            is_rx: is_rx_err,
+            data: detail.related_data.clone().unwrap_or_default(),
+            error_detail: Some(detail),
+        }
+    }
+
     pub fn id_hex(&self) -> String {
+        if self.kind == TraceEventKind::CanError {
+            return String::new();
+        }
         if self.is_extended {
             format!("0x{:08X}", self.id)
         } else {
@@ -111,6 +170,18 @@ impl AnalysisFilter {
         frames
             .iter()
             .filter(|f| {
+                // Always keep CAN Error events visible unless filtered out by <Search>
+                if f.kind == TraceEventKind::CanError {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    if let Some(err) = &f.error_detail {
+                        let summary = format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
+                        return summary.contains(&query);
+                    }
+                    return true;
+                }
+
                 if self.show_changed_only {
                     let key = (f.channel, f.id);
                     if let Some(prev) = last_payload_by_key.get(&key) {

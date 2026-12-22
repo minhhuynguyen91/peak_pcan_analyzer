@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
 use crate::dbc::DbcDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
-use crate::filter::AnalysisFilter;
+use crate::filter::{AnalysisFilter, TraceEventKind, TraceFrame};
 use crate::state::SharedStats;
 
 pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
@@ -23,9 +24,8 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         )
     };
 
-    // Main Workspace Window Manager Bar
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Popup Trace Windows:").strong());
+        ui.label(RichText::new("Popup Windows:").strong());
 
         if ui
         .toggle_value(&mut show_can1, "🗗 Trace — CAN 1 (Ch A)")
@@ -45,16 +45,17 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         {
             app.trace_ui.lock().unwrap().show_can2_window = show_can2;
         }
+        if let Some(name) = dbc2_name {
+            ui.label(RichText::new(format!("[{name}]")).color(AppColors::DBC_NAME));
+        }
 
         ui.separator();
 
         if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
             ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
         }
-        
-        if let Some(name) = dbc2_name {
-            ui.label(RichText::new(format!("[{name}]")).color(AppColors::DBC_NAME));
-        }
+
+        ui.toggle_value(&mut app.script.show_window, "🐍 Python Script");
 
         ui.separator();
 
@@ -94,16 +95,19 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
             if let Ok(mut trace) = app.stats.trace_frames.lock() {
                 trace.clear();
             }
+            if let Ok(mut guard) = app.trace_ui.lock() {
+                guard.expanded_rows.clear();
+            }
         }
     });
 
     ui.separator();
     ui.vertical_centered(|ui| {
-        ui.add_space(40.0);
+        ui.add_space(32.0);
         ui.label(
         RichText::new(
-        "CAN 1 and CAN 2 Trace windows open as separate OS popup windows.\n\
-        Load an independent .dbc file inside each window's toolbar.",
+        "CAN 1, CAN 2, TX Generator, and Python Sequencer open as separate OS popup windows.\n\
+        Load an independent .dbc file inside each Trace window's toolbar.",
         )
         .color(AppColors::TEXT_MUTED),
         );
@@ -111,7 +115,6 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
 
     let ctx = ui.ctx().clone();
 
-    // Native OS Popup Window 1: Trace — CAN 1 (Ch A)
     if show_can1 {
         let stats = Arc::clone(&app.stats);
         let trace_ui = Arc::clone(&app.trace_ui);
@@ -120,7 +123,7 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         egui::ViewportId::from_hash_of("popup_trace_can1"),
         egui::ViewportBuilder::default()
         .with_title("Trace — CAN 1 (Ch A)")
-        .with_inner_size([740.0, 540.0]),
+        .with_inner_size([860.0, 540.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
             if stats.is_running.load(Ordering::Relaxed) {
@@ -134,7 +137,6 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         );
     }
 
-    // Native OS Popup Window 2: Trace — CAN 2 (Ch B)
     if show_can2 {
         let stats = Arc::clone(&app.stats);
         let trace_ui = Arc::clone(&app.trace_ui);
@@ -143,7 +145,7 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         egui::ViewportId::from_hash_of("popup_trace_can2"),
         egui::ViewportBuilder::default()
         .with_title("Trace — CAN 2 (Ch B)")
-        .with_inner_size([740.0, 540.0]),
+        .with_inner_size([860.0, 540.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
             if stats.is_running.load(Ordering::Relaxed) {
@@ -171,6 +173,7 @@ ctx: &egui::Context,
         dbc_can1,
         dbc_can2,
         dbc_error,
+        expanded_rows,
         ..
     } = &mut *ui_guard;
 
@@ -264,6 +267,7 @@ ctx: &egui::Context,
                 if let Ok(mut trace) = stats.trace_frames.lock() {
                     trace.retain(|f| f.channel != channel);
                 }
+                expanded_rows.retain(|(ch, _)| *ch != channel);
             }
         });
         ui.add_space(4.0);
@@ -280,10 +284,9 @@ ctx: &egui::Context,
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        render_channel_table(channel, filter, stats, dbc, ui);
+        render_channel_table(channel, filter, stats, dbc, expanded_rows, ui);
     });
 }
-
 fn render_filter_sidebar(
 filter: &mut AnalysisFilter,
 dbc: &DbcDatabase,
@@ -297,7 +300,6 @@ ui: &mut egui::Ui,
             filter.add_group();
         }
         ui.separator();
-
         let mut group_to_remove: Option<usize> = None;
         for (idx, group) in filter.groups.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -328,7 +330,6 @@ group_idx: usize,
 ui: &mut egui::Ui,
 ) {
     ui.add_enabled_ui(group.enabled, |ui| {
-        // --- STOP FILTER ---
         ui.horizontal(|ui| {
             ui.checkbox(&mut group.stop_filter_enabled, "");
             ui.label(
@@ -372,7 +373,6 @@ ui: &mut egui::Ui,
                 group.stop_ids.remove(&id);
             }
         });
-        // --- PASS FILTER ---
         ui.horizontal(|ui| {
             ui.checkbox(&mut group.pass_filter_enabled, "");
             ui.label(
@@ -418,11 +418,23 @@ ui: &mut egui::Ui,
         });
     });
 }
+enum DisplayRow<'a> {
+    Main {
+        frame_idx: usize,
+        frame: &'a TraceFrame,
+        expanded: bool,
+    },
+    Detail {
+        key: &'static str,
+        value: String,
+    },
+}
 fn render_channel_table(
 channel: u8,
 filter: &AnalysisFilter,
 stats: &SharedStats,
 dbc: &DbcDatabase,
+expanded_rows: &mut HashSet<(u8, usize)>,
 ui: &mut egui::Ui,
 ) {
     let Ok(frames_guard) = stats.trace_frames.lock() else {
@@ -435,74 +447,227 @@ ui: &mut egui::Ui,
     .collect();
     drop(frames_guard);
     let filtered = filter.apply(&channel_frames, dbc);
+    let mut rows: Vec<DisplayRow<'_>> = Vec::with_capacity(filtered.len());
+    for (idx, frame) in filtered.iter().enumerate() {
+        let is_expanded = expanded_rows.contains(&(channel, idx));
+        rows.push(DisplayRow::Main {
+            frame_idx: idx,
+            frame,
+            expanded: is_expanded,
+        });
+        if is_expanded && frame.kind == TraceEventKind::CanError {
+            if let Some(err) = &frame.error_detail {
+                rows.push(DisplayRow::Detail {
+                    key: "ECC",
+                    value: err.ecc.clone(),
+                });
+                rows.push(DisplayRow::Detail {
+                    key: "Code",
+                    value: err.code.clone(),
+                });
+                rows.push(DisplayRow::Detail {
+                    key: "Position",
+                    value: err.position.clone(),
+                });
+                if let Some(rel_id) = err.related_id {
+                    rows.push(DisplayRow::Detail {
+                        key: "ID",
+                        value: format!("{:011b}b ({:X})", rel_id & 0x7FF, rel_id),
+                    });
+                }
+                if let Some(rel_dlc) = err.related_dlc {
+                    rows.push(DisplayRow::Detail {
+                        key: "DLC",
+                        value: format!("{rel_dlc}"),
+                    });
+                }
+                if let Some(rel_data) = &err.related_data {
+                    if !rel_data.is_empty() {
+                        let hex = rel_data
+                        .iter()
+                        .map(|b| format!("{:02X}", b))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                        rows.push(DisplayRow::Detail {
+                            key: "Data 00-07",
+                            value: hex,
+                        });
+                    }
+                }
+            }
+        }
+    }
     TableBuilder::new(ui)
     .id_salt(format!("popup_trace_table_ch_{channel}"))
     .striped(true)
     .resizable(true)
     .stick_to_bottom(true)
-    .column(Column::initial(85.0).at_least(60.0))  // Time
-    .column(Column::initial(38.0).at_least(30.0))  // Dir
-    .column(Column::initial(85.0).at_least(65.0))  // ID
-    .column(Column::initial(140.0).at_least(80.0)) // Name
-    .column(Column::initial(40.0).at_least(30.0))  // DLC
-    .column(Column::remainder().at_least(140.0))   // Data
+    .column(Column::initial(95.0).at_least(75.0))   // Time + Expander
+    .column(Column::initial(50.0).at_least(40.0))   // Chn
+    .column(Column::initial(65.0).at_least(50.0))   // ID
+    .column(Column::initial(130.0).at_least(80.0))  // Name
+    .column(Column::initial(78.0).at_least(65.0))   // Event Type
+    .column(Column::initial(48.0).at_least(36.0))   // Dir
+    .column(Column::initial(36.0).at_least(28.0))   // DLC
+    .column(Column::remainder().at_least(180.0))    // Data / Error Summary
     .header(22.0, |mut header| {
         header.col(|ui| { ui.strong("Time"); });
-        header.col(|ui| { ui.strong("Dir"); });
+        header.col(|ui| { ui.strong("Chn"); });
         header.col(|ui| { ui.strong("ID"); });
         header.col(|ui| { ui.strong("Name"); });
+        header.col(|ui| { ui.strong("Event Type"); });
+        header.col(|ui| { ui.strong("Dir"); });
         header.col(|ui| { ui.strong("DLC"); });
-        header.col(|ui| { ui.strong("Data (Hex)"); });
+        header.col(|ui| { ui.strong("Data"); });
     })
     .body(|body| {
-        body.rows(20.0, filtered.len(), |mut row| {
-            let frame = filtered[row.index()];
-            let msg_name = dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-");
-            row.col(|ui| {
-                ui.label(
-                RichText::new(format!("{:.4}", frame.timestamp_sec))
-                .monospace()
-                .color(AppColors::TIMESTAMP),
-                );
-            });
-            row.col(|ui| {
-                let (dir_text, dir_color) = if frame.is_rx {
-                    ("Rx", AppColors::RX_BADGE)
-                } else {
-                    ("Tx", AppColors::TX_BADGE)
-                };
-                ui.label(RichText::new(dir_text).monospace().strong().color(dir_color));
-            });
-            row.col(|ui| {
-                ui.label(
-                RichText::new(frame.id_hex())
-                .monospace()
-                .strong()
-                .color(AppColors::CAN_ID),
-                );
-            });
-            row.col(|ui| {
-                let name_color = if msg_name == "-" {
-                    AppColors::TEXT_MUTED
-                } else {
-                    AppColors::DBC_NAME
-                };
-                ui.label(RichText::new(msg_name).color(name_color));
-            });
-            row.col(|ui| {
-                ui.label(
-                RichText::new(format!("{}", frame.data.len()))
-                .monospace()
-                .color(AppColors::TEXT_MUTED),
-                );
-            });
-            row.col(|ui| {
-                ui.label(
-                RichText::new(frame.data_hex())
-                .monospace()
-                .color(AppColors::TEXT_PRIMARY),
-                );
-            });
+        body.rows(20.0, rows.len(), |mut row| {
+            match &rows[row.index()] {
+                DisplayRow::Main {
+                    frame_idx,
+                    frame,
+                    expanded,
+                } => {
+                    let is_err = frame.kind == TraceEventKind::CanError;
+                    row.col(|ui| {
+                        ui.horizontal(|ui| {
+                            if is_err {
+                                let arrow = if *expanded { "▼" } else { "▶" };
+                                if ui.small_button(arrow).clicked() {
+                                    if *expanded {
+                                        expanded_rows.remove(&(channel, *frame_idx));
+                                    } else {
+                                        expanded_rows.insert((channel, *frame_idx));
+                                    }
+                                }
+                            } else {
+                                ui.add_space(18.0);
+                            }
+                            let time_color = if is_err {
+                                AppColors::STOP_CORAL
+                            } else {
+                                AppColors::TIMESTAMP
+                            };
+                            ui.label(
+                            RichText::new(format!("{:.6}", frame.timestamp_sec))
+                            .monospace()
+                            .color(time_color),
+                            );
+                        });
+                    });
+                    row.col(|ui| {
+                        let ch_color = if is_err {
+                            AppColors::STOP_CORAL
+                        } else {
+                            AppColors::TEXT_MUTED
+                        };
+                        ui.label(RichText::new(format!("CAN {}", frame.channel)).color(ch_color));
+                    });
+                    row.col(|ui| {
+                        if !is_err {
+                            ui.label(
+                            RichText::new(frame.id_hex())
+                            .monospace()
+                            .strong()
+                            .color(AppColors::CAN_ID),
+                            );
+                        }
+                    });
+                    row.col(|ui| {
+                        if !is_err {
+                            let msg_name =
+                            dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-");
+                            let name_color = if msg_name == "-" {
+                                AppColors::TEXT_MUTED
+                            } else {
+                                AppColors::DBC_NAME
+                            };
+                            ui.label(RichText::new(msg_name).color(name_color));
+                        }
+                    });
+                    row.col(|ui| {
+                        if is_err {
+                            ui.label(
+                            RichText::new("CAN Error")
+                            .strong()
+                            .color(AppColors::STOP_CORAL),
+                            );
+                        } else {
+                            ui.label(
+                            RichText::new("CAN Frame").color(AppColors::TEXT_MUTED),
+                            );
+                        }
+                    });
+                    row.col(|ui| {
+                        let (dir_text, dir_color) = if is_err {
+                            if frame.is_rx {
+                                ("RxErr", AppColors::STOP_CORAL)
+                            } else {
+                                ("TxErr", AppColors::STOP_CORAL)
+                            }
+                        } else if frame.is_rx {
+                            ("Rx", AppColors::RX_BADGE)
+                        } else {
+                            ("Tx", AppColors::TX_BADGE)
+                        };
+                        ui.label(RichText::new(dir_text).monospace().strong().color(dir_color));
+                    });
+                    row.col(|ui| {
+                        if !is_err {
+                            ui.label(
+                            RichText::new(format!("{}", frame.data.len()))
+                            .monospace()
+                            .color(AppColors::TEXT_MUTED),
+                            );
+                        }
+                    });
+                    row.col(|ui| {
+                        if is_err {
+                            let summary = if let Some(err) = &frame.error_detail {
+                                format!(
+                                "ECC: {}, {}, Bit Position = {}",
+                                err.ecc, err.code, err.position
+                                )
+                            } else {
+                                "CAN Bus Error".to_string()
+                            };
+                            ui.label(
+                            RichText::new(summary)
+                            .monospace()
+                            .color(AppColors::STOP_CORAL),
+                            );
+                        } else {
+                            ui.label(
+                            RichText::new(frame.data_hex())
+                            .monospace()
+                            .color(AppColors::TEXT_PRIMARY),
+                            );
+                        }
+                    });
+                }
+                DisplayRow::Detail { key, value } => {
+                    row.col(|ui| {
+                        ui.label(
+                        RichText::new(format!("    └ {key} :"))
+                        .monospace()
+                        .color(AppColors::TEXT_MUTED),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                        RichText::new(value)
+                        .monospace()
+                        .color(AppColors::TEXT_PRIMARY),
+                        );
+                    });
+                    row.col(|_| {});
+                    row.col(|_| {});
+                    row.col(|_| {});
+                    row.col(|_| {});
+                    row.col(|_| {});
+                    row.col(|_| {});
+                }
+            }
         });
     });
 }

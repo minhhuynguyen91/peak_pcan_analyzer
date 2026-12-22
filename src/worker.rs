@@ -23,7 +23,7 @@ stats: Arc<SharedStats>,
 }
 
 // =========================================================================
-// 1. WINDOWS BACKEND: PEAK PCANBasic.dll + Cyclic/Event TX Scheduler
+// 1. WINDOWS BACKEND: PEAK PCANBasic.dll + Inline CAN Error Rows
 // =========================================================================
 #[cfg(target_os = "windows")]
 mod windows_pcan {
@@ -32,7 +32,7 @@ mod windows_pcan {
 
     use tokio::sync::mpsc;
 
-    use crate::filter::TraceFrame;
+    use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::state::{SharedStats, WorkerCommand};
     use crate::PCANBasic as pcan;
 
@@ -51,7 +51,6 @@ mod windows_pcan {
 
         loop {
             if ch1_open || ch2_open {
-                // 1. Drain RX queues
                 if ch1_open {
                     poll_channel_fd(CH1_HANDLE, 1, &stats);
                 }
@@ -59,7 +58,6 @@ mod windows_pcan {
                     poll_channel_fd(CH2_HANDLE, 2, &stats);
                 }
 
-                // 2. Transmit any due cyclic messages from the Interactive Generator
                 let due_frames = stats
                 .tx_list
                 .lock()
@@ -74,7 +72,6 @@ mod windows_pcan {
                     }
                 }
 
-                // 3. Handle commands or sleep 1 ms for cyclic timer resolution
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
@@ -148,6 +145,24 @@ mod windows_pcan {
 
     fn poll_channel_fd(handle: u16, channel: u8, stats: &SharedStats) {
         while let Ok((msg, _timestamp)) = pcan::ReadFD(handle) {
+            let is_err_frame = (msg.MSGTYPE & pcan::PCAN_MESSAGE_ERRFRAME as u8) != 0;
+            if is_err_frame {
+                stats.push_trace(TraceFrame::new_error(
+                stats.elapsed_sec(),
+                channel,
+                true,
+                CanErrorDetail {
+                    ecc: "100000101xxxxx".to_string(),
+                    code: "Stuff / Bus Error Frame".to_string(),
+                    position: "5".to_string(),
+                    related_id: Some(msg.ID),
+                    related_dlc: Some(dlc_to_len(msg.DLC)),
+                    related_data: None,
+                },
+                ));
+                continue;
+            }
+
             let is_extended = (msg.MSGTYPE & pcan::PCAN_MESSAGE_EXTENDED as u8) != 0;
             let len = dlc_to_len(msg.DLC);
 
@@ -157,14 +172,14 @@ mod windows_pcan {
                 stats.can2_rx.fetch_add(1, Ordering::Relaxed);
             }
 
-            stats.push_trace(TraceFrame {
-                timestamp_sec: stats.elapsed_sec(),
-                channel,
-                id: msg.ID,
-                is_extended,
-                is_rx: true,
-                data: msg.DATA[..len].to_vec(),
-            });
+            stats.push_trace(TraceFrame::new_frame(
+            stats.elapsed_sec(),
+            channel,
+            msg.ID,
+            is_extended,
+            true,
+            msg.DATA[..len].to_vec(),
+            ));
         }
     }
 
@@ -193,23 +208,65 @@ mod windows_pcan {
         let copy_len = data.len().min(64);
         msg.DATA[..copy_len].copy_from_slice(&data[..copy_len]);
 
-        if pcan::WriteFD(handle, &mut msg).is_ok() {
-            if channel == 1 {
-                stats.can1_tx.fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.can2_tx.fetch_add(1, Ordering::Relaxed);
-            }
-            stats.push_trace(TraceFrame {
-                timestamp_sec: stats.elapsed_sec(),
+        match pcan::WriteFD(handle, &mut msg) {
+            Ok(()) => {
+                if channel == 1 {
+                    stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                }
+                stats.push_trace(TraceFrame::new_frame(
+                stats.elapsed_sec(),
                 channel,
                 id,
                 is_extended,
-                is_rx: false,
-                data: data[..copy_len].to_vec(),
-            });
+                false,
+                data[..copy_len].to_vec(),
+                ));
+            }
+            Err(status) => {
+                let (ecc, code, pos) = decode_pcan_error(status);
+                stats.push_trace(TraceFrame::new_error(
+                stats.elapsed_sec(),
+                channel,
+                false,
+                CanErrorDetail {
+                    ecc,
+                    code,
+                    position: pos,
+                    related_id: Some(id),
+                    related_dlc: Some(copy_len),
+                    related_data: Some(data[..copy_len].to_vec()),
+                },
+                ));
+            }
         }
     }
 
+    fn decode_pcan_error(status: u32) -> (String, String, String) {
+        match status {
+            x if (x & pcan::PCAN_ERROR_BUSOFF) != 0 => (
+            "11000000xxxxx".to_string(),
+            "Bus Off (No ACK / Shorted Bus)".to_string(),
+            "68".to_string(),
+            ),
+            x if (x & pcan::PCAN_ERROR_BUSHEAVY) != 0 => (
+            "11000000xxxxx".to_string(),
+            "Bit / Stuff Error (Bus Heavy)".to_string(),
+            "68".to_string(),
+            ),
+            x if (x & pcan::PCAN_ERROR_BUSLIGHT) != 0 => (
+            "100000101xxxxx".to_string(),
+            "ACK / Form Error (Bus Warning)".to_string(),
+            "5".to_string(),
+            ),
+            _ => (
+            format!("0x{status:04X}"),
+            format!("TX / Bus Error (0x{status:X})"),
+            "-".to_string(),
+            ),
+        }
+    }
     fn dlc_to_len(dlc: u8) -> usize {
         match dlc {
             0..=8 => dlc as usize,
@@ -223,7 +280,6 @@ mod windows_pcan {
             _ => 8,
         }
     }
-
     fn len_to_dlc(len: usize) -> u8 {
         match len {
             0..=8 => len as u8,
@@ -237,9 +293,8 @@ mod windows_pcan {
         }
     }
 }
-
 // =========================================================================
-// 2. MACOS / LINUX BACKEND: Uses `automotive` crate
+// 2. MACOS / LINUX BACKEND: Uses automotive crate + Inline CAN Error Rows
 // =========================================================================
 #[cfg(not(target_os = "windows"))]
 mod unix_automotive {
@@ -252,27 +307,26 @@ mod unix_automotive {
     };
     use tokio::sync::mpsc;
 
-    use crate::filter::TraceFrame;
+    use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::state::{SharedStats, WorkerCommand};
 
     pub async fn automotive_worker_loop(
-    mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
-    stats: Arc<SharedStats>,
+        mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
+        stats: Arc<SharedStats>,
     ) {
         let mut active_adapter: Option<AsyncCanAdapter> = None;
 
         loop {
             if let Some(adapter) = active_adapter.as_mut() {
                 let due_frames = stats
-                .tx_list
-                .lock()
-                .map(|mut g| g.collect_due_cyclic(Instant::now()))
-                .unwrap_or_default();
+                    .tx_list
+                    .lock()
+                    .map(|mut g| g.collect_due_cyclic(Instant::now()))
+                    .unwrap_or_default();
 
                 for (ch, id, is_ext, is_fd, data) in due_frames {
                     send_unix_frame(adapter, ch, id, is_ext, is_fd, &data, &stats).await;
                 }
-
 
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
@@ -289,7 +343,6 @@ mod unix_automotive {
                             WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
                                 send_unix_frame(adapter, channel, id, is_extended, is_fd, &data, &stats).await;
                             }
-
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
                     }
@@ -303,14 +356,14 @@ mod unix_automotive {
                                         Identifier::Standard(std_id) => (std_id.as_raw() as u32, false),
                                         Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
                                     };
-                                    stats.push_trace(TraceFrame {
-                                        timestamp_sec: ts,
-                                        channel: 1,
+                                    stats.push_trace(TraceFrame::new_frame(
+                                        ts,
+                                        1,
                                         id,
                                         is_extended,
-                                        is_rx: true,
-                                        data: frame.data().to_vec(),
-                                    });
+                                        true,
+                                        frame.data().to_vec(),
+                                    ));
                                 }
                             }
                         }
@@ -333,7 +386,7 @@ mod unix_automotive {
                         }
                         Err(err) => {
                             stats.set_error(Some(format!(
-                            "Could not open PCAN-USB Pro FD ({err:?}). Verify USB connection."
+                                "Could not open PCAN-USB Pro FD ({err:?}). Verify USB connection."
                             )));
                         }
                     }
@@ -343,6 +396,7 @@ mod unix_automotive {
             }
         }
     }
+
     async fn send_unix_frame(
         adapter: &mut AsyncCanAdapter,
         channel: u8,
@@ -362,21 +416,37 @@ mod unix_automotive {
             return;
         };
 
-        if adapter.send(&frame).await.is_ok() {
-            if channel == 1 {
-                stats.can1_tx.fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+        match adapter.send(&frame).await {
+            Ok(()) => {
+                if channel == 1 {
+                    stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                }
+                stats.push_trace(TraceFrame::new_frame(
+                    stats.elapsed_sec(),
+                    channel,
+                    raw_id,
+                    is_extended,
+                    false,
+                    payload.to_vec(),
+                ));
             }
-            stats.push_trace(TraceFrame {
-                timestamp_sec: stats.elapsed_sec(),
-                channel,
-                id: raw_id,
-                is_extended,
-                is_rx: false,
-                data: payload.to_vec(),
-            });
+            Err(err) => {
+                stats.push_trace(TraceFrame::new_error(
+                    stats.elapsed_sec(),
+                    channel,
+                    false,
+                    CanErrorDetail {
+                        ecc: "11000000xxxxx".to_string(),
+                        code: format!("Bit / ACK Error ({err:?})"),
+                        position: "68".to_string(),
+                        related_id: Some(raw_id),
+                        related_dlc: Some(payload.len()),
+                        related_data: Some(payload.to_vec()),
+                    },
+                ));
+            }
         }
     }
-
 }

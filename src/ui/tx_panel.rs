@@ -31,7 +31,7 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         egui::ViewportId::from_hash_of("popup_tx_generator"),
         egui::ViewportBuilder::default()
             .with_title("Interactive Generator — Cyclic & Event TX (CAN 1 & CAN 2)")
-            .with_inner_size([820.0, 420.0]),
+            .with_inner_size([1060.0, 440.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
@@ -96,15 +96,15 @@ fn render_channel_tx_table(
     TableBuilder::new(ui)
         .id_salt(format!("tx_gen_table_ch_{channel}"))
         .striped(true)
-        .column(Column::initial(75.0))                  // ID
-        .column(Column::initial(30.0))                  // FD
-        .column(Column::remainder().at_least(110.0))    // Data
-        .column(Column::initial(65.0))                  // Cycle (ms)
-        .column(Column::initial(55.0))                  // Cyclic On/Off
-        .column(Column::initial(55.0))                  // Event Send
-        .column(Column::initial(26.0))                  // Delete
+        .column(Column::initial(68.0))                  // ID
+        .column(Column::initial(26.0))                  // FD
+        .column(Column::remainder().at_least(120.0))    // Data
+        .column(Column::initial(64.0))                  // Cycle (ms)
+        .column(Column::initial(46.0))                  // Cyclic On/Off
+        .column(Column::initial(62.0))                  // Event Send
+        .column(Column::initial(24.0))                  // Delete
         .header(20.0, |mut header| {
-            header.col(|ui| { ui.strong("ID (Hex)"); });
+            header.col(|ui| { ui.strong("ID"); });
             header.col(|ui| { ui.strong("FD"); });
             header.col(|ui| { ui.strong("Data (Hex)"); });
             header.col(|ui| { ui.strong("Cycle"); });
@@ -117,32 +117,28 @@ fn render_channel_tx_table(
                 let idx = row.index();
                 let entry = &mut entries[idx];
 
-                // 1. Hex ID Input
                 row.col(|ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut entry.id_input).desired_width(68.0),
+                        egui::TextEdit::singleline(&mut entry.id_input).desired_width(60.0),
                     );
                     if resp.changed() {
                         entry.sync_id_from_input();
                     }
                 });
 
-                // 2. CAN FD Flag
                 row.col(|ui| {
                     ui.checkbox(&mut entry.is_fd, "");
                 });
 
-                // 3. Payload Hex Input
                 row.col(|ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(130.0),
+                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(135.0),
                     );
                     if resp.changed() {
                         entry.sync_data_from_input();
                     }
                 });
 
-                // 4. Cycle Time (ms)
                 row.col(|ui| {
                     ui.add(
                         egui::DragValue::new(&mut entry.cycle_ms)
@@ -151,12 +147,10 @@ fn render_channel_tx_table(
                     );
                 });
 
-                // 5. Cyclic Enable Checkbox
                 row.col(|ui| {
                     ui.add_enabled(can_transmit, egui::Checkbox::new(&mut entry.cyclic_active, ""));
                 });
 
-                // 6. One-Shot Event Send Button
                 row.col(|ui| {
                     if ui
                         .add_enabled(can_transmit, egui::Button::new("⚡ Send"))
@@ -172,7 +166,6 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 7. Delete Row
                 row.col(|ui| {
                     if entries.len() > 1 && ui.small_button("✖").clicked() {
                         row_to_remove = Some(idx);

@@ -13,6 +13,7 @@ mod PCANBasic;
 mod dbc;
 mod export;
 mod filter;
+mod script_engine;
 mod session;
 mod state;
 mod tx_generator;
