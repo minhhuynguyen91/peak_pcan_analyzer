@@ -1,4 +1,5 @@
 mod editor;
+mod sidebar;
 mod toolbar;
 
 use std::sync::atomic::Ordering;
@@ -15,7 +16,11 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
 
     let hw_running = app.stats.is_running.load(Ordering::Relaxed);
-    let script_running = app.script.is_running.load(Ordering::Relaxed);
+    let any_running = app.script.any_running();
+    let active_running = app
+        .script
+        .active_script()
+        .is_some_and(|s| s.is_running.load(Ordering::Relaxed));
     let dark_mode = app.dark_mode;
 
     let mut open = app.script.show_window;
@@ -26,11 +31,11 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         egui::ViewportId::from_hash_of("popup_script_sequencer"),
         egui::ViewportBuilder::default()
             .with_title("Test Script Sequencer (CAPL-Style Automation)")
-            .with_inner_size([640.0, 480.0]),
+            .with_inner_size([760.0, 500.0]),
         |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
-            if script_running {
+            if any_running {
                 popup_ctx.request_repaint_after(Duration::from_millis(50));
             }
 
@@ -41,20 +46,28 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             toolbar::render_toolbar(
                 &mut app.script,
                 hw_running,
-                script_running,
+                active_running,
                 &mut trigger_start,
                 &mut trigger_stop,
                 popup_ctx,
             );
-            editor::render_code_editor(&mut app.script.code, popup_ctx);
+            sidebar::render_script_list(&mut app.script, popup_ctx);
+
+            if let Some(active) = app.script.active_script_mut() {
+                editor::render_code_editor(&mut active.code, popup_ctx);
+            }
         },
     );
 
     app.script.show_window = open;
     if trigger_start {
-        app.script.start(app.cmd_tx.clone());
+        if let Some(active) = app.script.active_script() {
+            active.start(app.cmd_tx.clone());
+        }
     }
     if trigger_stop {
-        app.script.stop();
+        if let Some(active) = app.script.active_script() {
+            active.stop();
+        }
     }
 }
