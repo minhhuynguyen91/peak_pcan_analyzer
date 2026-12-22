@@ -34,12 +34,22 @@ pub(super) fn render_popup_toolbar(
 
         ui.separator();
 
-        if ui.button(format!("📂 Load CAN {channel} DBC")).clicked() {
+        if ui.button(format!("➕ Add CAN {channel} DBC")).clicked() {
             load_dbc_with_dialog(channel, dbc, dbc_error);
         }
 
-        if let Some(name) = &dbc.loaded_file_name {
-            ui.label(RichText::new(format!("📄 {name}")).color(AppColors::DBC_NAME));
+        if !dbc.loaded_file_paths.is_empty() {
+            ui.label(
+                RichText::new(format!("📄 {} DBC(s)", dbc.loaded_file_paths.len()))
+                    .color(AppColors::DBC_NAME),
+            )
+            .on_hover_text(
+                dbc.loaded_file_paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
         } else {
             ui.label(
                 RichText::new("No DBC")
@@ -107,19 +117,27 @@ fn export_channel_traces(channel: u8, stats: &SharedStats, dbc: &DbcDatabase) {
 }
 
 fn load_dbc_with_dialog(channel: u8, dbc: &mut DbcDatabase, dbc_error: &mut Option<String>) {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(paths) = rfd::FileDialog::new()
         .add_filter("Vector DBC", &["dbc"])
-        .pick_file()
+        .pick_files()
     else {
         return;
     };
 
-    match DbcDatabase::load_from_path(&path) {
-        Ok(db) => {
-            *dbc = db;
-            *dbc_error = None;
+    let mut errors = Vec::new();
+    for path in paths {
+        match dbc.add_from_path(&path) {
+            Ok(_) => {}
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
         }
-        Err(e) => *dbc_error = Some(format!("CAN {channel} DBC: {e}")),
+    }
+    *dbc_error = if errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "CAN {channel} DBC load errors:\n{}",
+            errors.join("\n")
+        ))
     }
 }
 
