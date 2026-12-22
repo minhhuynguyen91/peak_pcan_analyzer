@@ -76,12 +76,6 @@ pub struct DiagnosticsState {
 
 impl Default for DiagnosticsState {
     fn default() -> Self {
-        let defaults = default_uds_services();
-        let initial_pdu = defaults
-        .first()
-        .map(|s| s.request_hex.clone())
-        .unwrap_or_else(|| "10 01".to_string());
-
         Self {
             show_window: false,
             cdd_file_name: None,
@@ -95,14 +89,14 @@ impl Default for DiagnosticsState {
             is_fd: true,
             search_query: String::new(),
             selected_idx: 0,
-            custom_pdu_input: initial_pdu,
-            services: defaults,
+            custom_pdu_input: String::new(),
+            services: Vec::new(),
             log: Vec::new(),
             transport: crate::cdd::CddTransportConfig::default(),
         }
-
     }
 }
+
 
 impl DiagnosticsState {
     pub fn sync_ids_from_inputs(&mut self) {
@@ -209,82 +203,6 @@ pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
     }
 }
 
-fn default_uds_services() -> Vec<UdsServiceEntry> {
-    vec![
-    UdsServiceEntry {
-        category: "0x10 Diagnostic Session Control".to_string(),
-        name: "Default Session (01)".to_string(),
-        request_hex: "10 01".to_string(),
-        description: "Switch ECU into Default Diagnostic Session".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x10 Diagnostic Session Control".to_string(),
-        name: "Programming Session (02)".to_string(),
-        request_hex: "10 02".to_string(),
-        description: "Switch ECU into Bootloader / Programming Session".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x10 Diagnostic Session Control".to_string(),
-        name: "Extended Diagnostic Session (03)".to_string(),
-        request_hex: "10 03".to_string(),
-        description: "Unlock extended diagnostic services".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x11 ECU Reset".to_string(),
-        name: "Hard Reset (01)".to_string(),
-        request_hex: "11 01".to_string(),
-        description: "Trigger ECU power-on reset".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x11 ECU Reset".to_string(),
-        name: "Soft Reset (03)".to_string(),
-        request_hex: "11 03".to_string(),
-        description: "Trigger ECU application software reset".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x22 Read Data By Identifier".to_string(),
-        name: "VIN — Vehicle Identification Number (F190)".to_string(),
-        request_hex: "22 F1 90".to_string(),
-        description: "Read 17-byte ASCII Vehicle Identification Number".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x22 Read Data By Identifier".to_string(),
-        name: "Active Diagnostic Session (F186)".to_string(),
-        request_hex: "22 F1 86".to_string(),
-        description: "Read currently active UDS session state".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x22 Read Data By Identifier".to_string(),
-        name: "ECU Software Version (F189)".to_string(),
-        request_hex: "22 F1 89".to_string(),
-        description: "Read application firmware version string".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x19 / 0x14 Fault Memory (DTC)".to_string(),
-        name: "Report Number of DTCs by Status Mask (19 01 FF)".to_string(),
-        request_hex: "19 01 FF".to_string(),
-        description: "Read count of stored DTCs matching status mask 0xFF".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x19 / 0x14 Fault Memory (DTC)".to_string(),
-        name: "Report DTC by Status Mask (19 02 FF)".to_string(),
-        request_hex: "19 02 FF".to_string(),
-        description: "Read all stored DTC codes and status bytes".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x19 / 0x14 Fault Memory (DTC)".to_string(),
-        name: "Clear All Diagnostic Information (14 FF FF FF)".to_string(),
-        request_hex: "14 FF FF FF".to_string(),
-        description: "Erase all stored DTCs in ECU fault memory".to_string(),
-    },
-    UdsServiceEntry {
-        category: "0x3E Tester Present".to_string(),
-        name: "Tester Present (3E 00)".to_string(),
-        request_hex: "3E 00".to_string(),
-        description: "Keep non-default diagnostic session alive".to_string(),
-    },
-    ]
-}
 
 #[derive(Default)]
 pub struct SharedStats {

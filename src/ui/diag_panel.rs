@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::theme::{self, AppColors};
 use super::PcanProFdApp;
-use crate::cdd::CddDatabase;
+use crate::cdd::{CddDatabase, CddTransportConfig};
 use crate::state::{parse_hex_bytes, DiagnosticsState, UdsServiceEntry, WorkerCommand};
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
@@ -66,26 +66,27 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 diag.is_fd = db.transport.use_can_fd;
                                 diag.sync_ids_from_inputs();
 
-                                if !db.services.is_empty() {
-                                    diag.services = db
-                                    .services
-                                    .iter()
-                                    .map(|s| UdsServiceEntry {
-                                        category: s.category.clone(),
-                                        name: if s.shortcut_name.is_empty() {
-                                            s.name.clone()
-                                        } else {
-                                            format!("{} [{}]", s.name, s.shortcut_name)
-                                        },
-                                        request_hex: s.pdu_hex(),
-                                        description: s.description.clone(),
-                                    })
-                                    .collect();
-                                    diag.selected_idx = 0;
-                                    if let Some(first) = diag.services.first() {
-                                        diag.custom_pdu_input = first.request_hex.clone();
-                                    }
-                                }
+                                diag.services = db
+                                .services
+                                .iter()
+                                .map(|s| UdsServiceEntry {
+                                    category: s.category.clone(),
+                                    name: if s.shortcut_name.is_empty() {
+                                        s.name.clone()
+                                    } else {
+                                        format!("{} [{}]", s.name, s.shortcut_name)
+                                    },
+                                    request_hex: s.pdu_hex(),
+                                    description: s.description.clone(),
+                                })
+                                .collect();
+
+                                diag.selected_idx = 0;
+                                diag.custom_pdu_input = diag
+                                .services
+                                .first()
+                                .map(|first| first.request_hex.clone())
+                                .unwrap_or_default();
 
                                 diag.cdd_file_name = db.loaded_file_name;
                                 diag.cdd_file_path = db.loaded_file_path;
@@ -97,11 +98,24 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     }
                 }
 
-                if let Some(name) = &diag.cdd_file_name {
+                if let Some(name) = diag.cdd_file_name.clone() {
                     ui.label(RichText::new(format!("📄 {name}")).color(AppColors::DBC_NAME));
+                    if ui
+                    .small_button("✕")
+                    .on_hover_text("Unload CDD and clear services")
+                    .clicked()
+                    {
+                        diag.cdd_file_name = None;
+                        diag.cdd_file_path = None;
+                        diag.services.clear();
+                        diag.selected_idx = 0;
+                        diag.search_query.clear();
+                        diag.custom_pdu_input.clear();
+                        diag.transport = CddTransportConfig::default();
+                    }
                 } else {
                     ui.label(
-                    RichText::new("Built-in ISO 14229 UDS Profile")
+                    RichText::new("No .cdd loaded")
                     .color(AppColors::TEXT_MUTED)
                     .italics(),
                     );
@@ -153,7 +167,8 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("🔍");
-                ui.add(
+                ui.add_enabled(
+                diag.cdd_file_name.is_some(),
                 egui::TextEdit::singleline(&mut diag.search_query)
                 .hint_text("Search UDS service or DID...")
                 .desired_width(210.0),
@@ -164,11 +179,36 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             });
             ui.separator();
 
-            egui::ScrollArea::vertical()
-            .id_salt("diag_tree_scroll")
-            .show(ui, |ui| {
-                render_service_tree(&mut diag, is_running, &cmd_tx, ui);
-            });
+            if diag.cdd_file_name.is_none() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                    RichText::new("No .cdd file loaded")
+                    .color(AppColors::TEXT_MUTED)
+                    .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                    RichText::new("Click \"Load .cdd\" to list parsed UDS services.")
+                    .small()
+                    .color(AppColors::TEXT_MUTED),
+                    );
+                });
+            } else if diag.services.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                    RichText::new("No active UDS services found in CDD.")
+                    .color(AppColors::TEXT_MUTED),
+                    );
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                .id_salt("diag_tree_scroll")
+                .show(ui, |ui| {
+                    render_service_tree(&mut diag, is_running, &cmd_tx, ui);
+                });
+            }
         });
 
         // Central Panel: Request Composer + UDS Response Console
@@ -184,16 +224,20 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 RichText::new(format!("Selected: {} — {}", svc.name, svc.description))
                 .color(AppColors::TEXT_MUTED),
                 );
+            } else {
+                ui.label(
+                RichText::new("Select a service from a loaded .cdd or enter raw hex bytes:")
+                .color(AppColors::TEXT_MUTED),
+                );
             }
-
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(
                 egui::TextEdit::singleline(&mut diag.custom_pdu_input)
                 .font(egui::TextStyle::Monospace)
+                .hint_text("e.g. 10 01")
                 .desired_width(380.0),
                 );
-
                 let send_btn = egui::Button::new(
                 RichText::new("⚡ Send UDS Request")
                 .strong()
@@ -204,7 +248,6 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 } else {
                     Color32::from_rgb(45, 55, 48)
                 });
-
                 if ui
                 .add_enabled(is_running, send_btn)
                 .on_hover_text("Click ⚡ Start on main toolbar first")
@@ -212,16 +255,13 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 {
                     send_current_uds_request(&diag, &cmd_tx);
                 }
-
                 if ui.button("🗑 Clear Console").clicked() {
                     diag.log.clear();
                 }
             });
-
             ui.separator();
             ui.label(RichText::new("Diagnostic Console (Requests & Decoded Responses)").strong());
             ui.add_space(4.0);
-
             egui::ScrollArea::vertical()
             .id_salt("diag_console_scroll")
             .stick_to_bottom(true)
