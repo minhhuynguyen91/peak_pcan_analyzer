@@ -74,10 +74,13 @@ pub struct CddDatabase {
 impl CddDatabase {
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let xml = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read CDD file: {e}"))?;
-        let doc = Document::parse(&xml)
-        .map_err(|e| format!("Invalid CANdela XML (.cdd): {e}"))?;
-
+            .map_err(|e| format!("Failed to read CDD file: {e}"))?;
+        let parse_opts = roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = Document::parse_with_options(&xml, parse_opts)
+            .map_err(|e| format!("Invalid CANdela XML (.cdd): {e}"))?;
         let mut transport = CddTransportConfig::default();
 
         // 1. Extract ECU qualifier
@@ -128,31 +131,21 @@ impl CddDatabase {
             }
         }
 
-        // 4. Parse <DIAGCLASS> and <DIAGINST> items into a clean UDS Console tree
+        // 4. Parse active <DIAGCLASS> and <DIAGINST> items into a clean UDS Console tree
         let mut services = Vec::new();
 
         for diag_inst in doc.descendants().filter(|n| n.has_tag_name("DIAGINST")) {
+            if diag_inst.attribute("act") == Some("0") {
+                continue;
+            }
+
+            let inst_name = extract_node_name(&diag_inst).unwrap_or_else(|| "Service".to_string());
+
             let category = diag_inst
             .parent()
             .filter(|p| p.has_tag_name("DIAGCLASS"))
-            .and_then(|p| {
-                p.children()
-                .find(|c| c.has_tag_name("NAME"))
-                .and_then(|n| n.descendants().find(|t| t.has_tag_name("TUV")))
-                .and_then(|t| t.text())
-            })
-            .unwrap_or("General Diagnostics")
-            .trim()
-            .to_string();
-
-            let inst_name = diag_inst
-            .children()
-            .find(|c| c.has_tag_name("NAME"))
-            .and_then(|n| n.descendants().find(|t| t.has_tag_name("TUV")))
-            .and_then(|t| t.text())
-            .unwrap_or("Service")
-            .trim()
-            .to_string();
+            .and_then(|p| extract_node_name(&p))
+            .unwrap_or_else(|| inst_name.clone());
 
             // Static subfunction or DID/RID value (<STATICVALUE v="..."/>)
             let static_val: Option<u32> = diag_inst
@@ -162,14 +155,11 @@ impl CddDatabase {
             .and_then(|v| v.parse::<u32>().ok());
 
             for svc in diag_inst.children().filter(|c| c.has_tag_name("SERVICE")) {
-                let svc_name = svc
-                .children()
-                .find(|c| c.has_tag_name("NAME"))
-                .and_then(|n| n.descendants().find(|t| t.has_tag_name("TUV")))
-                .and_then(|t| t.text())
-                .unwrap_or("Execute")
-                .trim()
-                .to_string();
+                if svc.attribute("act") == Some("0") {
+                    continue;
+                }
+
+                let svc_name = extract_node_name(&svc).unwrap_or_else(|| "Execute".to_string());
 
                 let shortcut = svc
                 .children()
@@ -212,7 +202,19 @@ impl CddDatabase {
                             sub_bytes.push((sub & 0xFF) as u8);
                         }
                         if sid == 0x28 {
-                            sub_bytes.push(0x01); // NormalCommMessages
+                            let comm_type = diag_inst
+                            .descendants()
+                            .find(|n| {
+                                n.has_tag_name("DATAOBJ")
+                                && n.children().any(|c| {
+                                    c.has_tag_name("QUAL")
+                                    && c.text() == Some("CommunicationType")
+                                })
+                            })
+                            .and_then(|d| d.attribute("v"))
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .unwrap_or(0x01);
+                            sub_bytes.push(comm_type);
                         }
                     }
                     // $3E TesterPresent -> 0x00
@@ -241,9 +243,10 @@ impl CddDatabase {
         }
 
         // Add standard UDS FaultMemory ($19 / $14) helper entries if FaultMemory class exists
-        if doc.descendants().any(|n| {
-            n.has_tag_name("DCLTMPL") && n.attribute("cls") == Some("ftm")
-        }) {
+        if doc
+        .descendants()
+        .any(|n| n.has_tag_name("DCLTMPL") && n.attribute("cls") == Some("ftm"))
+        {
             services.push(DiagServiceItem {
                 category: "Fault Memory".to_string(),
                 name: "Read DTCs by Status Mask".to_string(),
@@ -271,13 +274,21 @@ impl CddDatabase {
         })
     }
 }
+fn extract_node_name(node: &roxmltree::Node) -> Option<String> {
+    node.children()
+    .find(|c| c.has_tag_name("NAME"))
+    .and_then(|n| n.descendants().find(|t| t.has_tag_name("TUV")))
+    .and_then(|t| t.text())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
 fn parse_commonstring_transport(text: &str, cfg: &mut CddTransportConfig) {
     let mut in_first_ecu = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             if in_first_ecu {
-                break; // Only parse the first ECU section by default
+                break;
             }
             in_first_ecu = true;
             continue;
@@ -320,7 +331,7 @@ fn parse_commonstring_transport(text: &str, cfg: &mut CddTransportConfig) {
                 }
             }
             "CAN_FD.Blocksize" | "CAN.Blocksize" => {
-                if let Ok(v) = val.parse::<u8>() {
+                if let Ok(v) = val.parse::<u8>(){
                     cfg.block_size = v;
                 }
             }
