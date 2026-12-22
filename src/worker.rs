@@ -49,6 +49,7 @@ stats: &SharedStats,
     if let Some(pdu) = isotp.on_rx_frame(data) {
         let (_is_pos, summary) = crate::isotp::decode_uds_response_summary(&pdu);
         if let Ok(mut diag) = stats.diagnostics.lock() {
+            diag.record_response_feedback(&pdu);
             diag.push_log(UdsLogEntry {
                 timestamp_sec: stats.elapsed_sec(),
                 channel,

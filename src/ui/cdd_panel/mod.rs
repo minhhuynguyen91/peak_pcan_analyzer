@@ -59,13 +59,24 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
 }
 
 pub(super) fn send_current_uds_request(
-    diag: &DiagnosticsState,
+    diag: &mut DiagnosticsState,
+    service_idx: Option<usize>,
     cmd_tx: &UnboundedSender<WorkerCommand>,
 ) {
     let pdu = parse_hex_bytes(&diag.custom_pdu_input);
-    if pdu.is_empty() {
+    let Some(&req_sid) = pdu.first() else {
         return;
-    }
+    };
+
+    let resolved_idx = service_idx.or_else(|| {
+        let trimmed = diag.custom_pdu_input.trim();
+        diag.services
+            .get(diag.selected_idx)
+            .filter(|svc| svc.request_hex.trim().eq_ignore_ascii_case(trimmed))
+            .map(|_| diag.selected_idx)
+    });
+
+    diag.mark_request_sent(req_sid, resolved_idx);
 
     let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
         channel: diag.channel,

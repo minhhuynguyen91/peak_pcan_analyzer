@@ -36,12 +36,48 @@ pub enum WorkerCommand {
 
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdsFeedbackStatus {
+    Pending,
+    Positive,
+    Negative,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdsResponseKind {
+    Positive,
+    PendingNrc78,
+    Negative,
+    Unexpected,
+}
+
+pub fn classify_uds_response(pdu: &[u8], expected_req_sid: Option<u8>) -> UdsResponseKind {
+    let Some(&sid) = pdu.first() else {
+        return UdsResponseKind::Unexpected;
+    };
+
+    if sid == 0x7F {
+        if pdu.get(2) == Some(&0x78) {
+            return UdsResponseKind::PendingNrc78;
+        }
+        return UdsResponseKind::Negative;
+    }
+
+    match expected_req_sid {
+        Some(req_sid) if sid == req_sid.wrapping_add(0x40) => UdsResponseKind::Positive,
+        Some(_) => UdsResponseKind::Unexpected,
+        None if sid >= 0x40 => UdsResponseKind::Positive,
+        None => UdsResponseKind::Unexpected,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UdsServiceEntry {
     pub category: String,
     pub name: String,
     pub request_hex: String,
     pub description: String,
+    pub status: Option<UdsFeedbackStatus>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +107,10 @@ pub struct DiagnosticsState {
     pub custom_pdu_input: String,
     pub services: Vec<UdsServiceEntry>,
     pub log: Vec<UdsLogEntry>,
-    pub transport: crate::cdd::CddTransportConfig
+    pub transport: crate::cdd::CddTransportConfig,
+    pub active_req_sid: Option<u8>,
+    pub active_service_idx: Option<usize>,
+    pub last_feedback: Option<UdsFeedbackStatus>,
 }
 
 impl Default for DiagnosticsState {
@@ -93,6 +132,9 @@ impl Default for DiagnosticsState {
             services: Vec::new(),
             log: Vec::new(),
             transport: crate::cdd::CddTransportConfig::default(),
+            active_req_sid: None,
+            active_service_idx: None,
+            last_feedback: None,
         }
     }
 }
@@ -114,6 +156,44 @@ impl DiagnosticsState {
             self.log.remove(0);
         }
         self.log.push(entry);
+    }
+
+    pub fn mark_request_sent(&mut self, req_sid: u8, service_idx: Option<usize>) {
+        self.active_req_sid = Some(req_sid);
+        self.active_service_idx = service_idx;
+        self.last_feedback = Some(UdsFeedbackStatus::Pending);
+
+        if let Some(idx) = service_idx {
+            if let Some(svc) = self.services.get_mut(idx) {
+                svc.status = Some(UdsFeedbackStatus::Pending);
+            }
+        }
+    }
+
+    pub fn record_response_feedback(&mut self, pdu: &[u8]) {
+        let kind = classify_uds_response(pdu, self.active_req_sid);
+        let next_status = match kind {
+            UdsResponseKind::Positive => Some(UdsFeedbackStatus::Positive),
+            UdsResponseKind::PendingNrc78 => Some(UdsFeedbackStatus::Pending),
+            UdsResponseKind::Negative => Some(UdsFeedbackStatus::Negative),
+            UdsResponseKind::Unexpected => None,
+        };
+
+        let Some(status) = next_status else {
+            return;
+        };
+
+        self.last_feedback = Some(status);
+        if let Some(idx) = self.active_service_idx {
+            if let Some(svc) = self.services.get_mut(idx) {
+                svc.status = Some(status);
+            }
+        }
+
+        if status != UdsFeedbackStatus::Pending {
+            self.active_req_sid = None;
+            self.active_service_idx = None;
+        }
     }
 
     pub fn grouped_services(&self) -> BTreeMap<String, Vec<(usize, &UdsServiceEntry)>> {
@@ -250,5 +330,74 @@ impl SharedStats {
         .ok()
         .and_then(|g| g.map(|t| t.elapsed().as_secs_f64()))
         .unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_service(request_hex: &str) -> UdsServiceEntry {
+        UdsServiceEntry {
+            category: "Session".to_string(),
+            name: "TestSvc".to_string(),
+            request_hex: request_hex.to_string(),
+            description: String::new(),
+            status: None,
+        }
+    }
+
+    #[test]
+    fn classify_positive_sid_plus_40() {
+        assert_eq!(
+            classify_uds_response(&[0x62, 0xF1, 0x90, 0x01], Some(0x22)),
+            UdsResponseKind::Positive
+        );
+        assert_eq!(
+            classify_uds_response(&[0x50, 0x01], Some(0x10)),
+            UdsResponseKind::Positive
+        );
+        assert_eq!(
+            classify_uds_response(&[0x50, 0x01], Some(0x22)),
+            UdsResponseKind::Unexpected
+        );
+    }
+
+    #[test]
+    fn classify_negative_except_nrc78() {
+        assert_eq!(
+            classify_uds_response(&[0x7F, 0x22, 0x78], Some(0x22)),
+            UdsResponseKind::PendingNrc78
+        );
+        assert_eq!(
+            classify_uds_response(&[0x7F, 0x22, 0x31], Some(0x22)),
+            UdsResponseKind::Negative
+        );
+    }
+
+    #[test]
+    fn nrc78_keeps_pending_until_final_positive_or_negative() {
+        let mut diag = DiagnosticsState::default();
+        diag.services.push(sample_service("22 F1 90"));
+
+        diag.mark_request_sent(0x22, Some(0));
+        assert_eq!(diag.last_feedback, Some(UdsFeedbackStatus::Pending));
+        assert_eq!(diag.services[0].status, Some(UdsFeedbackStatus::Pending));
+
+        // NRC 0x78 must NOT turn status Negative (red); it stays Pending
+        diag.record_response_feedback(&[0x7F, 0x22, 0x78]);
+        assert_eq!(diag.last_feedback, Some(UdsFeedbackStatus::Pending));
+        assert_eq!(diag.services[0].status, Some(UdsFeedbackStatus::Pending));
+
+        // Positive response (0x22 + 0x40 = 0x62) turns status Positive (green)
+        diag.record_response_feedback(&[0x62, 0xF1, 0x90, 0xAA]);
+        assert_eq!(diag.last_feedback, Some(UdsFeedbackStatus::Positive));
+        assert_eq!(diag.services[0].status, Some(UdsFeedbackStatus::Positive));
+
+        // New request receiving NRC != 0x78 turns status Negative (red)
+        diag.mark_request_sent(0x22, Some(0));
+        diag.record_response_feedback(&[0x7F, 0x22, 0x31]);
+        assert_eq!(diag.last_feedback, Some(UdsFeedbackStatus::Negative));
+        assert_eq!(diag.services[0].status, Some(UdsFeedbackStatus::Negative));
     }
 }

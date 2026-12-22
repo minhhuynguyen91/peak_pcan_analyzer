@@ -2,7 +2,7 @@ use eframe::egui::{self, RichText};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::send_current_uds_request;
-use crate::state::{DiagnosticsState, UdsServiceEntry, WorkerCommand};
+use crate::state::{DiagnosticsState, UdsFeedbackStatus, UdsServiceEntry, WorkerCommand};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_service_tree_panel(
@@ -93,7 +93,20 @@ fn render_service_tree(
                 for (idx, svc) in items {
                     let selected = diag.selected_idx == idx;
                     ui.horizontal(|ui| {
-                        let resp = ui.selectable_label(selected, &svc.name);
+                        render_service_status_dot(svc.status, ui);
+                        let label = match svc.status {
+                            Some(UdsFeedbackStatus::Positive) => {
+                                RichText::new(&svc.name).color(AppColors::PASS_GREEN)
+                            }
+                            Some(UdsFeedbackStatus::Negative) => {
+                                RichText::new(&svc.name).color(AppColors::STOP_CORAL)
+                            }
+                            Some(UdsFeedbackStatus::Pending) => {
+                                RichText::new(&svc.name).color(AppColors::TX_BADGE)
+                            }
+                            None => RichText::new(&svc.name),
+                        };
+                        let resp = ui.selectable_label(selected, label);
                         if resp.clicked() {
                             diag.selected_idx = idx;
                             diag.custom_pdu_input = svc.request_hex.clone();
@@ -101,10 +114,20 @@ fn render_service_tree(
                         if resp.double_clicked() && is_running {
                             diag.selected_idx = idx;
                             diag.custom_pdu_input = svc.request_hex.clone();
-                            send_current_uds_request(diag, cmd_tx);
+                            send_current_uds_request(diag, Some(idx), cmd_tx);
                         }
                     });
                 }
             });
     }
+}
+
+fn render_service_status_dot(status: Option<UdsFeedbackStatus>, ui: &mut egui::Ui) {
+    let color = match status {
+        Some(UdsFeedbackStatus::Positive) => AppColors::PASS_GREEN,
+        Some(UdsFeedbackStatus::Negative) => AppColors::STOP_CORAL,
+        Some(UdsFeedbackStatus::Pending) => AppColors::TX_BADGE,
+        None => return,
+    };
+    ui.label(RichText::new("●").color(color));
 }

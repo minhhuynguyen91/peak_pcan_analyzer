@@ -2,7 +2,10 @@ use eframe::egui::{self, Color32, RichText};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::send_current_uds_request;
-use crate::state::{DiagnosticsState, UdsLogEntry, WorkerCommand};
+use crate::state::{
+    classify_uds_response, DiagnosticsState, UdsFeedbackStatus, UdsLogEntry, UdsResponseKind,
+    WorkerCommand,
+};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_console_panel(
@@ -71,13 +74,39 @@ fn render_request_composer(
             .on_hover_text("Click ⚡ Start on main toolbar first")
             .clicked()
         {
-            send_current_uds_request(diag, cmd_tx);
+            send_current_uds_request(diag, None, cmd_tx);
         }
 
         if ui.button("🗑 Clear Console").clicked() {
             diag.log.clear();
+            diag.last_feedback = None;
         }
+
+        render_feedback_status(diag.last_feedback, ui);
     });
+}
+
+fn render_feedback_status(status: Option<UdsFeedbackStatus>, ui: &mut egui::Ui) {
+    match status {
+        Some(UdsFeedbackStatus::Positive) => {
+            ui.label(
+                RichText::new("● Positive")
+                    .color(AppColors::PASS_GREEN)
+                    .strong(),
+            );
+        }
+        Some(UdsFeedbackStatus::Negative) => {
+            ui.label(
+                RichText::new("● Negative")
+                    .color(AppColors::STOP_CORAL)
+                    .strong(),
+            );
+        }
+        Some(UdsFeedbackStatus::Pending) => {
+            ui.label(RichText::new("⏳ Pending").color(AppColors::TX_BADGE));
+        }
+        None => {}
+    }
 }
 
 fn render_console_log(log: &[UdsLogEntry], ui: &mut egui::Ui) {
@@ -88,14 +117,18 @@ fn render_console_log(log: &[UdsLogEntry], ui: &mut egui::Ui) {
         .id_salt("diag_console_scroll")
         .stick_to_bottom(true)
         .show(ui, |ui| {
+            let mut last_req_sid: Option<u8> = None;
             for entry in log {
-                render_log_entry(entry, ui);
+                if entry.is_request {
+                    last_req_sid = entry.pdu.first().copied();
+                }
+                render_log_entry(entry, last_req_sid, ui);
             }
         });
 }
 
-fn render_log_entry(entry: &UdsLogEntry, ui: &mut egui::Ui) {
-    let (tag, color) = log_entry_badge(entry);
+fn render_log_entry(entry: &UdsLogEntry, last_req_sid: Option<u8>, ui: &mut egui::Ui) {
+    let (tag, color) = log_entry_badge(entry, last_req_sid);
     let hex_str = entry
         .pdu
         .iter()
@@ -129,12 +162,15 @@ fn render_log_entry(entry: &UdsLogEntry, ui: &mut egui::Ui) {
     });
 }
 
-fn log_entry_badge(entry: &UdsLogEntry) -> (&'static str, Color32) {
+fn log_entry_badge(entry: &UdsLogEntry, last_req_sid: Option<u8>) -> (&'static str, Color32) {
     if entry.is_request {
-        ("REQ ->", AppColors::TX_BADGE)
-    } else if entry.pdu.first() == Some(&0x7F) {
-        ("NRC <-", AppColors::STOP_CORAL)
-    } else {
-        ("POS <-", AppColors::PASS_GREEN)
+        return ("REQ ->", AppColors::TX_BADGE);
+    }
+
+    match classify_uds_response(&entry.pdu, last_req_sid) {
+        UdsResponseKind::Positive => ("POS <-", AppColors::PASS_GREEN),
+        UdsResponseKind::PendingNrc78 => ("NRC78 <-", AppColors::TX_BADGE),
+        UdsResponseKind::Negative => ("NRC <-", AppColors::STOP_CORAL),
+        UdsResponseKind::Unexpected => ("RX <-", AppColors::TEXT_MUTED),
     }
 }

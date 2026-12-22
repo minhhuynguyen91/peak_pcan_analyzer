@@ -119,6 +119,7 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
             },
             request_hex: s.pdu_hex(),
             description: s.description.clone(),
+            status: None,
         })
         .collect();
 
@@ -131,6 +132,9 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
 
     diag.cdd_file_name = db.loaded_file_name;
     diag.cdd_file_path = db.loaded_file_path;
+    diag.active_req_sid = None;
+    diag.active_service_idx = None;
+    diag.last_feedback = None;
 }
 
 fn unload_cdd(diag: &mut DiagnosticsState) {
@@ -141,4 +145,7 @@ fn unload_cdd(diag: &mut DiagnosticsState) {
     diag.search_query.clear();
     diag.custom_pdu_input.clear();
     diag.transport = CddTransportConfig::default();
+    diag.active_req_sid = None;
+    diag.active_service_idx = None;
+    diag.last_feedback = None;
 }
