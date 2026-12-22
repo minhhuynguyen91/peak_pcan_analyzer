@@ -1,15 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use eframe::egui::{self, Color32, RichText};
 
 use crate::dbc::DbcDatabase;
-use crate::filter::{AnalysisFilter, FilterGroup};
+use crate::filter::{AnalysisFilter, FilterGroup, TraceDisplayMode};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_filter_sidebar(
     filter: &mut AnalysisFilter,
     dbc: &DbcDatabase,
     channel: u8,
+    expanded_rows: &mut HashSet<(u8, usize)>,
     ui: &mut egui::Ui,
 ) {
     egui::ScrollArea::vertical()
@@ -40,7 +41,31 @@ pub(super) fn render_filter_sidebar(
                 filter.groups.remove(idx);
             }
 
-            ui.checkbox(&mut filter.show_changed_only, "Show changed events only");
+            let previous_mode = filter.display_mode;
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Display:");
+                egui::ComboBox::from_id_salt(("trace_display_mode", channel))
+                    .selected_text(match filter.display_mode {
+                        TraceDisplayMode::Chronological => "Time order",
+                        TraceDisplayMode::GroupByMessage => "Group by message",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut filter.display_mode,
+                            TraceDisplayMode::Chronological,
+                            "Time order",
+                        );
+                        ui.selectable_value(
+                            &mut filter.display_mode,
+                            TraceDisplayMode::GroupByMessage,
+                            "Group by message",
+                        );
+                    });
+            });
+            if filter.display_mode != previous_mode {
+                expanded_rows.retain(|(ch, _)| *ch != channel);
+            }
         });
 }
 

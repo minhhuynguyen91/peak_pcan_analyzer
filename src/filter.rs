@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -139,7 +139,16 @@ pub struct AnalysisFilter {
     pub groups: Vec<FilterGroup>,
     pub next_group_idx: usize,
     pub search_query: String,
-    pub show_changed_only: bool,
+    #[serde(default)]
+    pub display_mode: TraceDisplayMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceDisplayMode {
+    #[default]
+    Chronological,
+    GroupByMessage,
 }
 
 impl Default for AnalysisFilter {
@@ -152,7 +161,7 @@ impl Default for AnalysisFilter {
             groups: vec![group0],
             next_group_idx: 1,
             search_query: String::new(),
-            show_changed_only: false,
+            display_mode: TraceDisplayMode::Chronological,
         }
     }
 }
@@ -164,7 +173,6 @@ impl AnalysisFilter {
     }
 
     pub fn apply<'a>(&self, frames: &'a [TraceFrame], dbc: &DbcDatabase) -> Vec<&'a TraceFrame> {
-        let mut last_payload_by_key: HashMap<(u8, u32), &[u8]> = HashMap::new();
         let query = self.search_query.trim().to_ascii_lowercase();
 
         frames
@@ -176,20 +184,11 @@ impl AnalysisFilter {
                         return true;
                     }
                     if let Some(err) = &f.error_detail {
-                        let summary = format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
+                        let summary =
+                            format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
                         return summary.contains(&query);
                     }
                     return true;
-                }
-
-                if self.show_changed_only {
-                    let key = (f.channel, f.id);
-                    if let Some(prev) = last_payload_by_key.get(&key) {
-                        if *prev == f.data.as_slice() {
-                            return false;
-                        }
-                    }
-                    last_payload_by_key.insert(key, f.data.as_slice());
                 }
 
                 if !self.groups.iter().all(|g| g.allows(f.id)) {
@@ -217,5 +216,22 @@ impl AnalysisFilter {
                 true
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_filter_defaults_to_chronological_display() {
+        let mut legacy = serde_json::to_value(AnalysisFilter::default()).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("display_mode");
+        fields.insert("show_changed_only".to_string(), true.into());
+
+        let restored: AnalysisFilter = serde_json::from_value(legacy).unwrap();
+
+        assert_eq!(restored.display_mode, TraceDisplayMode::Chronological);
     }
 }

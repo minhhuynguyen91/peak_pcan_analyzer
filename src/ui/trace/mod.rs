@@ -221,7 +221,7 @@ fn render_popup_contents(
             .default_width(220.0)
             .min_width(180.0)
             .show(ctx, |ui| {
-                filter_sidebar::render_filter_sidebar(filter, dbc, channel, ui);
+                filter_sidebar::render_filter_sidebar(filter, dbc, channel, expanded_rows, ui);
             });
     }
 

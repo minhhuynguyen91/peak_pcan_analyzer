@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::dbc::DbcDatabase;
-use crate::filter::{AnalysisFilter, CanErrorDetail, TraceEventKind, TraceFrame};
+use crate::filter::{AnalysisFilter, CanErrorDetail, TraceDisplayMode, TraceEventKind, TraceFrame};
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 
@@ -13,11 +13,18 @@ enum DisplayRow<'a> {
         frame_idx: usize,
         frame: &'a TraceFrame,
         expanded: bool,
+        occurrences: usize,
     },
     Detail {
         key: String,
         value: String,
     },
+}
+
+#[derive(Clone, Copy)]
+struct DisplayFrame<'a> {
+    frame: &'a TraceFrame,
+    occurrences: usize,
 }
 
 pub(super) fn render_channel_table(
@@ -38,11 +45,14 @@ pub(super) fn render_channel_table(
         .or_else(|| live_frames.as_deref())
         .unwrap_or_default();
     let filtered = filter.apply(&channel_frames, dbc);
+    let display_frames = prepare_display_frames(&filtered, filter.display_mode);
+    let group_by_message = filter.display_mode == TraceDisplayMode::GroupByMessage;
     let rows = build_display_rows(
         channel,
-        &filtered,
+        &display_frames,
         dbc,
         paused_frames.is_some(),
+        group_by_message,
         expanded_rows,
     );
 
@@ -66,6 +76,7 @@ pub(super) fn render_channel_table(
                     frame_idx,
                     frame,
                     expanded,
+                    occurrences,
                 } => {
                     render_main_row(
                         &mut row,
@@ -73,7 +84,8 @@ pub(super) fn render_channel_table(
                         *frame_idx,
                         frame,
                         *expanded,
-                        paused_frames.is_some(),
+                        paused_frames.is_some() || group_by_message,
+                        *occurrences,
                         dbc,
                         expanded_rows,
                     );
@@ -99,24 +111,68 @@ pub(super) fn collect_channel_frames(stats: &SharedStats, channel: u8) -> Vec<Tr
         .unwrap_or_default()
 }
 
+fn prepare_display_frames<'a>(
+    frames: &[&'a TraceFrame],
+    display_mode: TraceDisplayMode,
+) -> Vec<DisplayFrame<'a>> {
+    if display_mode == TraceDisplayMode::Chronological {
+        return frames
+            .iter()
+            .map(|frame| DisplayFrame {
+                frame,
+                occurrences: 1,
+            })
+            .collect();
+    }
+
+    let mut display_frames = Vec::new();
+    let mut message_indexes: HashMap<(u32, bool), usize> = HashMap::new();
+    for frame in frames {
+        if frame.kind == TraceEventKind::CanError {
+            display_frames.push(DisplayFrame {
+                frame,
+                occurrences: 1,
+            });
+            continue;
+        }
+
+        let key = (frame.id, frame.is_extended);
+        if let Some(&index) = message_indexes.get(&key) {
+            display_frames[index].frame = frame;
+            display_frames[index].occurrences += 1;
+        } else {
+            message_indexes.insert(key, display_frames.len());
+            display_frames.push(DisplayFrame {
+                frame,
+                occurrences: 1,
+            });
+        }
+    }
+    display_frames
+}
+
 fn build_display_rows<'a>(
     channel: u8,
-    filtered: &[&'a TraceFrame],
+    display_frames: &[DisplayFrame<'a>],
     dbc: &DbcDatabase,
     paused: bool,
+    group_by_message: bool,
     expanded_rows: &HashSet<(u8, usize)>,
 ) -> Vec<DisplayRow<'a>> {
-    let mut rows = Vec::with_capacity(filtered.len());
+    let mut rows = Vec::with_capacity(display_frames.len());
 
-    for (idx, frame) in filtered.iter().enumerate() {
+    for (idx, display_frame) in display_frames.iter().enumerate() {
+        let frame = display_frame.frame;
         let is_error = frame.kind == TraceEventKind::CanError;
-        let can_expand =
-            is_error || (paused && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+        let can_expand = is_error
+            || ((paused || group_by_message)
+                && dbc.lookup_name(frame.id, frame.is_extended).is_some());
         let is_expanded = can_expand && expanded_rows.contains(&(channel, idx));
         rows.push(DisplayRow::Main {
             frame_idx: idx,
             frame,
             expanded: is_expanded,
+            occurrences: display_frame.occurrences,
         });
 
         if is_expanded && frame.kind == TraceEventKind::CanError {
@@ -210,7 +266,8 @@ fn render_main_row(
     frame_idx: usize,
     frame: &TraceFrame,
     expanded: bool,
-    paused: bool,
+    can_expand_message: bool,
+    occurrences: usize,
     dbc: &DbcDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
 ) {
@@ -219,8 +276,8 @@ fn render_main_row(
     // Time + Expander
     row.col(|ui| {
         ui.horizontal(|ui| {
-            let can_expand =
-                is_err || (paused && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+            let can_expand = is_err
+                || (can_expand_message && dbc.lookup_name(frame.id, frame.is_extended).is_some());
             if can_expand {
                 let arrow = if expanded { "▼" } else { "▶" };
                 if ui.small_button(arrow).clicked() {
@@ -290,7 +347,20 @@ fn render_main_row(
                     .color(AppColors::STOP_CORAL),
             );
         } else {
-            ui.label(RichText::new("CAN Frame").color(AppColors::TEXT_MUTED));
+            let (event_type, hover_text) = if occurrences > 1 {
+                (
+                    format!("×{occurrences}"),
+                    Some(format!("{occurrences} frames grouped by CAN ID")),
+                )
+            } else {
+                ("CAN Frame".to_string(), None)
+            };
+            let response = ui.add(
+                egui::Label::new(RichText::new(event_type).color(AppColors::TEXT_MUTED)).truncate(),
+            );
+            if let Some(hover_text) = hover_text {
+                let _ = response.on_hover_text(hover_text);
+            }
         }
     });
 
@@ -386,5 +456,42 @@ fn error_summary_text(frame: &TraceFrame) -> String {
         )
     } else {
         "CAN Bus Error".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_repeated_ids_using_the_latest_payload() {
+        let frames = vec![
+            TraceFrame::new_frame(1.0, 1, 0x123, false, true, vec![1]),
+            TraceFrame::new_frame(2.0, 1, 0x123, false, true, vec![2]),
+            TraceFrame::new_frame(3.0, 1, 0x123, true, true, vec![3]),
+        ];
+        let frame_refs: Vec<_> = frames.iter().collect();
+
+        let grouped = prepare_display_frames(&frame_refs, TraceDisplayMode::GroupByMessage);
+
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].occurrences, 2);
+        assert_eq!(grouped[0].frame.data, vec![2]);
+        assert_eq!(grouped[1].occurrences, 1);
+        assert!(grouped[1].frame.is_extended);
+    }
+
+    #[test]
+    fn chronological_mode_keeps_every_frame() {
+        let frames = vec![
+            TraceFrame::new_frame(1.0, 1, 0x123, false, true, vec![1]),
+            TraceFrame::new_frame(2.0, 1, 0x123, false, true, vec![2]),
+        ];
+        let frame_refs: Vec<_> = frames.iter().collect();
+
+        let display_frames = prepare_display_frames(&frame_refs, TraceDisplayMode::Chronological);
+
+        assert_eq!(display_frames.len(), 2);
+        assert!(display_frames.iter().all(|frame| frame.occurrences == 1));
     }
 }
