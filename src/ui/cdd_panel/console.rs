@@ -3,8 +3,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::send_current_uds_request;
 use crate::state::{
-    classify_uds_response, DiagnosticsState, UdsFeedbackStatus, UdsLogEntry, UdsResponseKind,
-    WorkerCommand,
+    classify_uds_response, parse_hex_bytes, DiagnosticsState, UdsFeedbackStatus, UdsLogEntry,
+    UdsResponseKind, WorkerCommand,
 };
 use crate::ui::theme::AppColors;
 
@@ -46,12 +46,26 @@ fn render_request_composer(
     }
 
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    let parsed_pdu = parse_hex_bytes(&diag.custom_pdu_input);
+    let sf_limit = if diag.is_fd { 62 } else { 7 };
+    let isotp_hint = if parsed_pdu.is_empty() {
+        "0 B".to_string()
+    } else if parsed_pdu.len() <= sf_limit {
+        format!("{} B — ISO-TP Single Frame", parsed_pdu.len())
+    } else {
+        format!("{} B — ISO-TP Multi-Frame (FF+CF)", parsed_pdu.len())
+    };
+    ui.label(RichText::new(isotp_hint).small().color(AppColors::TEXT_MUTED));
+
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        let input_width = ui.available_width().min(360.0);
         ui.add(
-            egui::TextEdit::singleline(&mut diag.custom_pdu_input)
+            egui::TextEdit::multiline(&mut diag.custom_pdu_input)
                 .font(egui::TextStyle::Monospace)
-                .hint_text("e.g. 10 01")
-                .desired_width(380.0),
+                .hint_text("e.g. 10 01 or multi-frame 2E F1 90 ...")
+                .desired_rows(2)
+                .desired_width(input_width),
         );
 
         let send_btn = egui::Button::new(

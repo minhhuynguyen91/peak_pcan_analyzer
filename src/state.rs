@@ -78,6 +78,7 @@ pub struct UdsServiceEntry {
     pub request_hex: String,
     pub description: String,
     pub status: Option<UdsFeedbackStatus>,
+    pub is_custom: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +112,10 @@ pub struct DiagnosticsState {
     pub active_req_sid: Option<u8>,
     pub active_service_idx: Option<usize>,
     pub last_feedback: Option<UdsFeedbackStatus>,
+    pub show_add_custom: bool,
+    pub custom_dataset_name: String,
+    pub custom_dataset_category: String,
+    pub custom_dataset_hex: String,
 }
 
 impl Default for DiagnosticsState {
@@ -135,6 +140,10 @@ impl Default for DiagnosticsState {
             active_req_sid: None,
             active_service_idx: None,
             last_feedback: None,
+            show_add_custom: false,
+            custom_dataset_name: String::new(),
+            custom_dataset_category: "Custom".to_string(),
+            custom_dataset_hex: String::new(),
         }
     }
 }
@@ -156,6 +165,54 @@ impl DiagnosticsState {
             self.log.remove(0);
         }
         self.log.push(entry);
+    }
+
+    pub fn add_custom_service(&mut self, category: &str, name: &str, pdu: &[u8]) -> usize {
+        let cat = if category.trim().is_empty() {
+            "Custom".to_string()
+        } else {
+            category.trim().to_string()
+        };
+        let request_hex = pdu
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let svc_name = if name.trim().is_empty() {
+            format!("Custom 0x{:02X}", pdu.first().copied().unwrap_or(0))
+        } else {
+            name.trim().to_string()
+        };
+
+        self.services.push(UdsServiceEntry {
+            category: cat,
+            name: svc_name,
+            request_hex: request_hex.clone(),
+            description: format!("Custom ISO-TP dataset ({} B)", pdu.len()),
+            status: None,
+            is_custom: true,
+        });
+
+        let idx = self.services.len() - 1;
+        self.selected_idx = idx;
+        self.custom_pdu_input = request_hex;
+        idx
+    }
+
+    pub fn remove_custom_service(&mut self, idx: usize) {
+        if self.services.get(idx).is_some_and(|s| s.is_custom) {
+            self.services.remove(idx);
+            if self.selected_idx >= self.services.len() {
+                self.selected_idx = self.services.len().saturating_sub(1);
+            }
+            if self.active_service_idx == Some(idx) {
+                self.active_service_idx = None;
+            } else if let Some(active) = self.active_service_idx {
+                if active > idx {
+                    self.active_service_idx = Some(active - 1);
+                }
+            }
+        }
     }
 
     pub fn mark_request_sent(&mut self, req_sid: u8, service_idx: Option<usize>) {
@@ -196,26 +253,34 @@ impl DiagnosticsState {
         }
     }
 
-    pub fn grouped_services(&self) -> BTreeMap<String, Vec<(usize, &UdsServiceEntry)>> {
+    pub fn grouped_services(&self) -> Vec<(String, Vec<(usize, &UdsServiceEntry)>)> {
         let query = self.search_query.trim().to_ascii_lowercase();
-        let mut map: BTreeMap<String, Vec<(usize, &UdsServiceEntry)>> = BTreeMap::new();
+        let mut cdd_map: BTreeMap<String, Vec<(usize, &UdsServiceEntry)>> = BTreeMap::new();
+        let mut custom_map: BTreeMap<String, Vec<(usize, &UdsServiceEntry)>> = BTreeMap::new();
 
         for (idx, svc) in self.services.iter().enumerate() {
             if !query.is_empty() {
                 let hay = format!(
-                "{} {} {} {}",
-                svc.category, svc.name, svc.request_hex, svc.description
+                    "{} {} {} {}",
+                    svc.category, svc.name, svc.request_hex, svc.description
                 )
                 .to_ascii_lowercase();
                 if !hay.contains(&query) {
                     continue;
                 }
             }
-            map.entry(svc.category.clone())
-            .or_default()
-            .push((idx, svc));
+            let target = if svc.is_custom {
+                &mut custom_map
+            } else {
+                &mut cdd_map
+            };
+            target.entry(svc.category.clone()).or_default().push((idx, svc));
         }
-        map
+
+        let mut result: Vec<(String, Vec<(usize, &UdsServiceEntry)>)> =
+            cdd_map.into_iter().collect();
+        result.extend(custom_map);
+        result
     }
 }
 
@@ -229,9 +294,16 @@ pub fn parse_hex_id(raw: &str) -> Option<u32> {
 }
 
 pub fn parse_hex_bytes(raw: &str) -> Vec<u8> {
-    raw.split_whitespace()
-    .filter_map(|tok| u8::from_str_radix(tok, 16).ok())
-    .collect()
+    raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| {
+            let clean = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            u8::from_str_radix(clean, 16).ok()
+        })
+        .collect()
 }
 
 pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
@@ -344,6 +416,7 @@ mod tests {
             request_hex: request_hex.to_string(),
             description: String::new(),
             status: None,
+            is_custom: false,
         }
     }
 
@@ -399,5 +472,60 @@ mod tests {
         diag.record_response_feedback(&[0x7F, 0x22, 0x31]);
         assert_eq!(diag.last_feedback, Some(UdsFeedbackStatus::Negative));
         assert_eq!(diag.services[0].status, Some(UdsFeedbackStatus::Negative));
+    }
+
+    #[test]
+    fn custom_dataset_add_remove_and_hex_parsing() {
+        let parsed = parse_hex_bytes("0x2E, 0XF1, 90\n31 32 33 34 35 36 37 38");
+        assert_eq!(
+            parsed,
+            vec![0x2E, 0xF1, 0x90, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38]
+        );
+
+        let mut diag = DiagnosticsState::default();
+        let idx = diag.add_custom_service("Custom", "Write VIN", &parsed);
+        assert_eq!(idx, 0);
+        assert!(diag.services[0].is_custom);
+        assert_eq!(diag.services[0].name, "Write VIN");
+        assert_eq!(diag.custom_pdu_input, "2E F1 90 31 32 33 34 35 36 37 38");
+
+        diag.remove_custom_service(0);
+        assert!(diag.services.is_empty());
+    }
+
+    #[test]
+    fn custom_datasets_appear_after_cdd_categories() {
+        let mut diag = DiagnosticsState::default();
+        diag.services.push(UdsServiceEntry {
+            category: "ReadDataByIdentifier".to_string(),
+            name: "Read DID".to_string(),
+            request_hex: "22 F1 90".to_string(),
+            description: String::new(),
+            status: None,
+            is_custom: false,
+        });
+        diag.services.push(UdsServiceEntry {
+            category: "DiagnosticSessionControl".to_string(),
+            name: "Default Session".to_string(),
+            request_hex: "10 01".to_string(),
+            description: String::new(),
+            status: None,
+            is_custom: false,
+        });
+        diag.add_custom_service("Custom", "Alpha Custom", &[0x2E, 0xF1, 0x90]);
+
+        let categories: Vec<String> = diag
+            .grouped_services()
+            .into_iter()
+            .map(|(cat, _)| cat)
+            .collect();
+        assert_eq!(
+            categories,
+            vec![
+                "DiagnosticSessionControl".to_string(),
+                "ReadDataByIdentifier".to_string(),
+                "Custom".to_string(),
+            ]
+        );
     }
 }

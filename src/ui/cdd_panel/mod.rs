@@ -76,6 +76,7 @@ pub(super) fn send_current_uds_request(
             .map(|_| diag.selected_idx)
     });
 
+    diag.transport.use_can_fd = diag.is_fd;
     diag.mark_request_sent(req_sid, resolved_idx);
 
     let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {

@@ -26,7 +26,9 @@ pub(super) fn render_top_bar(
 
             render_can_id_inputs(diag, ui);
 
-            ui.checkbox(&mut diag.is_fd, "CAN FD");
+            if ui.checkbox(&mut diag.is_fd, "CAN FD").changed() {
+                diag.transport.use_can_fd = diag.is_fd;
+            }
         });
         ui.add_space(4.0);
     });
@@ -107,6 +109,9 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
     diag.is_fd = db.transport.use_can_fd;
     diag.sync_ids_from_inputs();
 
+    let custom_services: Vec<UdsServiceEntry> =
+        diag.services.drain(..).filter(|s| s.is_custom).collect();
+
     diag.services = db
         .services
         .iter()
@@ -120,8 +125,10 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
             request_hex: s.pdu_hex(),
             description: s.description.clone(),
             status: None,
+            is_custom: false,
         })
         .collect();
+    diag.services.extend(custom_services);
 
     diag.selected_idx = 0;
     diag.custom_pdu_input = diag
@@ -140,11 +147,16 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
 fn unload_cdd(diag: &mut DiagnosticsState) {
     diag.cdd_file_name = None;
     diag.cdd_file_path = None;
-    diag.services.clear();
+    diag.services.retain(|s| s.is_custom);
     diag.selected_idx = 0;
     diag.search_query.clear();
-    diag.custom_pdu_input.clear();
+    diag.custom_pdu_input = diag
+        .services
+        .first()
+        .map(|first| first.request_hex.clone())
+        .unwrap_or_default();
     diag.transport = CddTransportConfig::default();
+    diag.transport.use_can_fd = diag.is_fd;
     diag.active_req_sid = None;
     diag.active_service_idx = None;
     diag.last_feedback = None;

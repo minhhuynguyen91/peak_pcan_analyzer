@@ -2,7 +2,9 @@ use eframe::egui::{self, RichText};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::send_current_uds_request;
-use crate::state::{DiagnosticsState, UdsFeedbackStatus, UdsServiceEntry, WorkerCommand};
+use crate::state::{
+    parse_hex_bytes, DiagnosticsState, UdsFeedbackStatus, UdsServiceEntry, WorkerCommand,
+};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_service_tree_panel(
@@ -17,16 +19,21 @@ pub(super) fn render_service_tree_panel(
         .min_width(240.0)
         .show(ctx, |ui| {
             render_search_bar(diag, ui);
+            render_custom_dataset_section(diag, ui);
             ui.separator();
 
-            if diag.cdd_file_name.is_none() {
-                render_empty_state(
-                    ui,
-                    "No .cdd file loaded",
-                    Some("Click \"Load .cdd\" to list parsed UDS services."),
-                );
-            } else if diag.services.is_empty() {
-                render_empty_state(ui, "No active UDS services found in CDD.", None);
+            if diag.services.is_empty() {
+                let title = if diag.cdd_file_name.is_none() {
+                    "No .cdd file loaded"
+                } else {
+                    "No active UDS services found in CDD."
+                };
+                let hint = if diag.cdd_file_name.is_none() {
+                    Some("Load a .cdd file or click \"➕ Add Custom Dataset\" above.")
+                } else {
+                    None
+                };
+                render_empty_state(ui, title, hint);
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("diag_tree_scroll")
@@ -42,7 +49,7 @@ fn render_search_bar(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label("🔍");
         ui.add_enabled(
-            diag.cdd_file_name.is_some(),
+            !diag.services.is_empty(),
             egui::TextEdit::singleline(&mut diag.search_query)
                 .hint_text("Search UDS service or DID...")
                 .desired_width(210.0),
@@ -50,6 +57,82 @@ fn render_search_bar(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
         if !diag.search_query.is_empty() && ui.small_button("✖").clicked() {
             diag.search_query.clear();
         }
+    });
+}
+
+fn render_custom_dataset_section(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
+    ui.add_space(2.0);
+    if ui
+        .button(if diag.show_add_custom {
+            "▾ Custom Dataset"
+        } else {
+            "➕ Add Custom Dataset"
+        })
+        .clicked()
+    {
+        diag.show_add_custom = !diag.show_add_custom;
+        if diag.show_add_custom && diag.custom_dataset_hex.is_empty() {
+            diag.custom_dataset_hex = diag.custom_pdu_input.clone();
+        }
+    }
+
+    if !diag.show_add_custom {
+        return;
+    }
+
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.add(
+                egui::TextEdit::singleline(&mut diag.custom_dataset_name)
+                    .hint_text("e.g. Write VIN")
+                    .desired_width(140.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Group:");
+            ui.add(
+                egui::TextEdit::singleline(&mut diag.custom_dataset_category)
+                    .hint_text("Custom")
+                    .desired_width(140.0),
+            );
+        });
+        ui.label(RichText::new("Hex PDU (ISO-TP SF / Multi-Frame):").small());
+        ui.add(
+            egui::TextEdit::multiline(&mut diag.custom_dataset_hex)
+                .font(egui::TextStyle::Monospace)
+                .hint_text("e.g. 2E F1 90 31 32 33 34 35 36 37 38")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
+        );
+
+        let parsed = parse_hex_bytes(&diag.custom_dataset_hex);
+        let sf_limit = if diag.is_fd { 62 } else { 7 };
+        let isotp_mode = if parsed.is_empty() {
+            "Enter hex bytes".to_string()
+        } else if parsed.len() <= sf_limit {
+            format!("{} B (ISO-TP Single Frame)", parsed.len())
+        } else {
+            format!("{} B (ISO-TP Multi-Frame)", parsed.len())
+        };
+        ui.label(RichText::new(isotp_mode).small().color(AppColors::TEXT_MUTED));
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!parsed.is_empty(), egui::Button::new("💾 Save"))
+                .clicked()
+            {
+                let cat = diag.custom_dataset_category.clone();
+                let name = diag.custom_dataset_name.clone();
+                diag.add_custom_service(&cat, &name, &parsed);
+                diag.custom_dataset_name.clear();
+                diag.custom_dataset_hex.clear();
+                diag.show_add_custom = false;
+            }
+            if ui.button("Cancel").clicked() {
+                diag.show_add_custom = false;
+            }
+        });
     });
 }
 
@@ -86,6 +169,7 @@ fn render_service_tree(
         })
         .collect();
 
+    let mut remove_idx: Option<usize> = None;
     for (category, items) in grouped {
         egui::CollapsingHeader::new(RichText::new(&category).strong())
             .default_open(true)
@@ -116,9 +200,20 @@ fn render_service_tree(
                             diag.custom_pdu_input = svc.request_hex.clone();
                             send_current_uds_request(diag, Some(idx), cmd_tx);
                         }
+                        if svc.is_custom
+                            && ui
+                                .small_button("🗑")
+                                .on_hover_text("Remove custom dataset")
+                                .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
                     });
                 }
             });
+    }
+    if let Some(idx) = remove_idx {
+        diag.remove_custom_service(idx);
     }
 }
 
