@@ -8,7 +8,7 @@
     dead_code,
     unused_parens
 )]
-mod PCANBasic;
+mod pcan_basic;
 
 mod cdd;
 mod dbc;

@@ -90,7 +90,7 @@ mod windows_pcan {
     use crate::state::{
         decode_uds_summary, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
     };
-    use crate::PCANBasic as pcan;
+    use crate::pcan_basic as pcan;
     use crate::plin::{LinManager, LinReceivedMessage};
 
     const CH1_HANDLE: u16 = pcan::PCAN_USBBUS1 as u16;

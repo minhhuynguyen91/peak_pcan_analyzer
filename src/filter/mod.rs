@@ -70,7 +70,7 @@ impl TraceFrame {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn new_lin_frame(timestamp_sec: f64, channel: u8, id: u32, data: Vec<u8>) -> Self {
         Self {
             timestamp_sec,
