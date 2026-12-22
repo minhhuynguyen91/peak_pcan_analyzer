@@ -23,12 +23,28 @@ pub struct SessionConfig {
     pub show_can2_window: bool,
     #[serde(default)]
     pub tx_list: ChannelTxList,
+    #[serde(default)]
+    pub script_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub active_script_path: Option<PathBuf>,
+    #[serde(default)]
+    pub show_script_window: bool,
 }
 
 impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
         let tx_list = app.stats.tx_list.lock().unwrap().clone();
+        let script_paths: Vec<PathBuf> = app
+            .script
+            .scripts
+            .iter()
+            .filter_map(|s| s.path.clone())
+            .collect();
+        let active_script_path = app
+            .script
+            .active_script()
+            .and_then(|s| s.path.clone());
 
         Self {
             version: 1,
@@ -43,6 +59,9 @@ impl SessionConfig {
             show_can1_window: ui_guard.show_can1_window,
             show_can2_window: ui_guard.show_can2_window,
             tx_list,
+            script_paths,
+            active_script_path,
+            show_script_window: app.script.show_window,
         }
     }
 
@@ -89,5 +108,56 @@ impl SessionConfig {
                 Err(e) => ui_guard.dbc_error = Some(format!("CAN 2 DBC reload error: {e}")),
             }
         }
+        drop(ui_guard);
+
+        app.script.show_window = self.show_script_window;
+        if !self.script_paths.is_empty() {
+            app.script.load_from_paths(self.script_paths);
+            if let Some(active_path) = self.active_script_path {
+                if let Some(idx) = app
+                    .script
+                    .scripts
+                    .iter()
+                    .position(|s| s.path.as_ref() == Some(&active_path))
+                {
+                    app.script.active_idx = idx;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_external_script_paths_in_session_json() {
+        let cfg = SessionConfig {
+            version: 1,
+            can1_enabled: true,
+            can2_enabled: false,
+            can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
+            can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
+            dbc_can1_path: None,
+            dbc_can2_path: None,
+            filter_can1: AnalysisFilter::default(),
+            filter_can2: AnalysisFilter::default(),
+            show_can1_window: true,
+            show_can2_window: false,
+            tx_list: ChannelTxList::default(),
+            script_paths: vec![
+                PathBuf::from("/tmp/scripts/one.py"),
+                PathBuf::from("/tmp/scripts/two.py"),
+            ],
+            active_script_path: Some(PathBuf::from("/tmp/scripts/two.py")),
+            show_script_window: true,
+        };
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.script_paths, cfg.script_paths);
+        assert_eq!(loaded.active_script_path, cfg.active_script_path);
+        assert!(loaded.show_script_window);
     }
 }
