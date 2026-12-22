@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::dbc::DbcDatabase;
-use crate::filter::TraceFrame;
+use crate::filter::{TraceFrame, TraceProtocol};
 
 pub enum ExportFormat {
     Csv,
@@ -17,6 +17,16 @@ pub fn export_trace_frames(
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
 ) -> Result<usize, String> {
+    if matches!(&format, ExportFormat::Asc)
+        && frames
+            .iter()
+            .any(|frame| frame.protocol == TraceProtocol::Lin)
+    {
+        return Err(
+            "ASC export supports CAN frames only; use CSV to export LIN captures.".to_string(),
+        );
+    }
+
     let file = File::create(path).map_err(|e| format!("Failed to create export file: {e}"))?;
     let mut writer = BufWriter::new(file);
 
@@ -37,18 +47,26 @@ fn write_csv<W: Write>(
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
 ) -> Result<(), String> {
-    writeln!(w, "Time_s,Channel,Direction,ID_Hex,Message_Name,DLC,Data_Hex")
-        .map_err(|e| e.to_string())?;
+    writeln!(
+        w,
+        "Time_s,Protocol,Channel,Direction,ID_Hex,Message_Name,DLC,Data_Hex"
+    )
+    .map_err(|e| e.to_string())?;
 
     for f in frames {
         let dbc = if f.channel == 1 { dbc_can1 } else { dbc_can2 };
-        let name = dbc.lookup_name(f.id, f.is_extended).unwrap_or("");
+        let name = if f.protocol == TraceProtocol::Can {
+            dbc.lookup_name(f.id, f.is_extended).unwrap_or("")
+        } else {
+            ""
+        };
         let dir = if f.is_rx { "Rx" } else { "Tx" };
 
         writeln!(
             w,
-            "{:.6},CAN {},{},{},{},{},{}",
+            "{:.6},{},{},{},{},{},{},{}",
             f.timestamp_sec,
+            f.protocol.label(),
             f.channel,
             dir,
             f.id_hex(),
@@ -91,4 +109,27 @@ fn write_asc<W: Write>(w: &mut W, frames: &[TraceFrame]) -> Result<(), String> {
 
     writeln!(w, "End TriggerBlock").map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_preserves_lin_protocol_and_uses_lin_id_format() {
+        let frame = TraceFrame::new_lin_frame(2.0, 2, 0x12, vec![0xAA]);
+        let mut output = Vec::new();
+
+        write_csv(
+            &mut output,
+            &[frame],
+            &DbcDatabase::default(),
+            &DbcDatabase::default(),
+        )
+        .unwrap();
+
+        let csv = String::from_utf8(output).unwrap();
+        assert!(csv.contains("Time_s,Protocol,Channel,Direction"));
+        assert!(csv.contains("2.000000,LIN,2,Rx,0x12,,1,AA"));
+    }
 }

@@ -5,7 +5,7 @@ use egui_extras::{Column, TableBuilder};
 
 use super::theme::{self, AppColors};
 use super::PcanProFdApp;
-use crate::state::WorkerCommand;
+use crate::state::{ChannelProtocol, WorkerCommand};
 use crate::tx_generator::TxMessageEntry;
 
 pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
@@ -26,11 +26,15 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let cmd_tx = app.cmd_tx.clone();
     let can1_enabled = app.can1_enabled;
     let can2_enabled = app.can2_enabled;
+    let can1_protocol = app.can1_protocol;
+    let can2_protocol = app.can2_protocol;
+    let channel1_title = channel_tx_title(1, can1_protocol);
+    let channel2_title = channel_tx_title(2, can2_protocol);
 
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_tx_generator"),
         egui::ViewportBuilder::default()
-            .with_title("Interactive Generator — Cyclic & Event TX (CAN 1 & CAN 2)")
+            .with_title("Interactive Generator — Cyclic & Event TX (CAN channels)")
             .with_inner_size([900.0, 400.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
@@ -50,8 +54,8 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     cols[0].group(|ui| {
                         render_channel_tx_table(
                             1,
-                            "CAN 1 (Ch A) — Transmit List",
-                            is_running && can1_enabled,
+                            &channel1_title,
+                            is_running && can1_enabled && can1_protocol == ChannelProtocol::Can,
                             tx_guard.entries_mut(1),
                             &cmd_tx,
                             ui,
@@ -60,8 +64,8 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     cols[1].group(|ui| {
                         render_channel_tx_table(
                             2,
-                            "CAN 2 (Ch B) — Transmit List",
-                            is_running && can2_enabled,
+                            &channel2_title,
+                            is_running && can2_enabled && can2_protocol == ChannelProtocol::Can,
                             tx_guard.entries_mut(2),
                             &cmd_tx,
                             ui,
@@ -71,6 +75,16 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             });
         },
     );
+}
+
+fn channel_tx_title(channel: u8, protocol: ChannelProtocol) -> String {
+    let connector = if channel == 1 { "A" } else { "B" };
+    match protocol {
+        ChannelProtocol::Can => format!("CAN {channel} (Ch {connector}) — Transmit List"),
+        ChannelProtocol::Lin => {
+            format!("LIN {channel} (Ch {connector}) — Monitor only, TX unavailable")
+        }
+    }
 }
 
 fn render_channel_tx_table(

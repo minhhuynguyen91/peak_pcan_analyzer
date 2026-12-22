@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::filter::AnalysisFilter;
+use crate::state::ChannelProtocol;
 use crate::tx_generator::ChannelTxList;
 use crate::ui::PcanProFdApp;
 
@@ -12,8 +13,16 @@ pub struct SessionConfig {
     pub version: u32,
     pub can1_enabled: bool,
     pub can2_enabled: bool,
+    #[serde(default)]
+    pub can1_protocol: ChannelProtocol,
+    #[serde(default)]
+    pub can2_protocol: ChannelProtocol,
     pub can1_bitrate: String,
     pub can2_bitrate: String,
+    #[serde(default = "default_lin_bitrate")]
+    pub lin1_bitrate: u16,
+    #[serde(default = "default_lin_bitrate")]
+    pub lin2_bitrate: u16,
     pub dbc_can1_path: Option<PathBuf>,
     pub dbc_can2_path: Option<PathBuf>,
     #[serde(default)]
@@ -34,6 +43,10 @@ pub struct SessionConfig {
     pub show_script_window: bool,
 }
 
+fn default_lin_bitrate() -> u16 {
+    19_200
+}
+
 impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
@@ -44,17 +57,18 @@ impl SessionConfig {
             .iter()
             .filter_map(|s| s.path.clone())
             .collect();
-        let active_script_path = app
-            .script
-            .active_script()
-            .and_then(|s| s.path.clone());
+        let active_script_path = app.script.active_script().and_then(|s| s.path.clone());
 
         Self {
             version: 1,
             can1_enabled: app.can1_enabled,
             can2_enabled: app.can2_enabled,
+            can1_protocol: app.can1_protocol,
+            can2_protocol: app.can2_protocol,
             can1_bitrate: app.can1_bitrate.clone(),
             can2_bitrate: app.can2_bitrate.clone(),
+            lin1_bitrate: app.lin1_bitrate,
+            lin2_bitrate: app.lin2_bitrate,
             dbc_can1_path: ui_guard.dbc_can1.loaded_file_paths.first().cloned(),
             dbc_can2_path: ui_guard.dbc_can2.loaded_file_paths.first().cloned(),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
@@ -77,17 +91,20 @@ impl SessionConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read session file: {e}"))?;
-        serde_json::from_str(&content)
-            .map_err(|e| format!("Invalid session file format: {e}"))
+        let content =
+            fs::read_to_string(path).map_err(|e| format!("Failed to read session file: {e}"))?;
+        serde_json::from_str(&content).map_err(|e| format!("Invalid session file format: {e}"))
     }
 
     pub fn apply_to_app(self, app: &mut PcanProFdApp) {
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
+        app.can1_protocol = self.can1_protocol;
+        app.can2_protocol = self.can2_protocol;
         app.can1_bitrate = self.can1_bitrate;
         app.can2_bitrate = self.can2_bitrate;
+        app.lin1_bitrate = self.lin1_bitrate;
+        app.lin2_bitrate = self.lin2_bitrate;
 
         if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
             *tx_guard = self.tx_list;
@@ -163,8 +180,12 @@ mod tests {
             version: 1,
             can1_enabled: true,
             can2_enabled: false,
+            can1_protocol: ChannelProtocol::Can,
+            can2_protocol: ChannelProtocol::Lin,
             can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
+            lin1_bitrate: 19_200,
+            lin2_bitrate: 9_600,
             dbc_can1_path: Some(PathBuf::from("/tmp/can1/first.dbc")),
             dbc_can2_path: Some(PathBuf::from("/tmp/can2/network.dbc")),
             dbc_can1_paths: vec![
@@ -193,16 +214,28 @@ mod tests {
         assert_eq!(loaded.dbc_can2_paths, cfg.dbc_can2_paths);
         assert_eq!(loaded.dbc_can1_path, cfg.dbc_can1_path);
         assert_eq!(loaded.dbc_can2_path, cfg.dbc_can2_path);
+        assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
+        assert_eq!(loaded.can2_protocol, cfg.can2_protocol);
+        assert_eq!(loaded.lin1_bitrate, cfg.lin1_bitrate);
+        assert_eq!(loaded.lin2_bitrate, cfg.lin2_bitrate);
         assert!(loaded.show_script_window);
 
         let mut legacy_json = serde_json::to_value(&cfg).unwrap();
         let legacy_object = legacy_json.as_object_mut().unwrap();
         legacy_object.remove("dbc_can1_paths");
         legacy_object.remove("dbc_can2_paths");
+        legacy_object.remove("can1_protocol");
+        legacy_object.remove("can2_protocol");
+        legacy_object.remove("lin1_bitrate");
+        legacy_object.remove("lin2_bitrate");
         let legacy: SessionConfig = serde_json::from_value(legacy_json).unwrap();
         assert!(legacy.dbc_can1_paths.is_empty());
         assert!(legacy.dbc_can2_paths.is_empty());
         assert_eq!(legacy.dbc_can1_path, cfg.dbc_can1_path);
         assert_eq!(legacy.dbc_can2_path, cfg.dbc_can2_path);
+        assert_eq!(legacy.can1_protocol, ChannelProtocol::Can);
+        assert_eq!(legacy.can2_protocol, ChannelProtocol::Can);
+        assert_eq!(legacy.lin1_bitrate, 19_200);
+        assert_eq!(legacy.lin2_bitrate, 19_200);
     }
 }

@@ -6,8 +6,23 @@ use crate::dbc::DbcDatabase;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceEventKind {
-    CanFrame,
+    Frame,
     CanError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceProtocol {
+    Can,
+    Lin,
+}
+
+impl TraceProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Can => "CAN",
+            Self::Lin => "LIN",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +39,7 @@ pub struct CanErrorDetail {
 pub struct TraceFrame {
     pub timestamp_sec: f64,
     pub channel: u8,
+    pub protocol: TraceProtocol,
     pub kind: TraceEventKind,
     pub id: u32,
     pub is_extended: bool,
@@ -44,10 +60,26 @@ impl TraceFrame {
         Self {
             timestamp_sec,
             channel,
-            kind: TraceEventKind::CanFrame,
+            protocol: TraceProtocol::Can,
+            kind: TraceEventKind::Frame,
             id,
             is_extended,
             is_rx,
+            data,
+            error_detail: None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn new_lin_frame(timestamp_sec: f64, channel: u8, id: u32, data: Vec<u8>) -> Self {
+        Self {
+            timestamp_sec,
+            channel,
+            protocol: TraceProtocol::Lin,
+            kind: TraceEventKind::Frame,
+            id,
+            is_extended: false,
+            is_rx: true,
             data,
             error_detail: None,
         }
@@ -62,6 +94,7 @@ impl TraceFrame {
         Self {
             timestamp_sec,
             channel,
+            protocol: TraceProtocol::Can,
             kind: TraceEventKind::CanError,
             id: detail.related_id.unwrap_or(0),
             is_extended: false,
@@ -74,6 +107,9 @@ impl TraceFrame {
     pub fn id_hex(&self) -> String {
         if self.kind == TraceEventKind::CanError {
             return String::new();
+        }
+        if self.protocol == TraceProtocol::Lin {
+            return format!("0x{:02X}", self.id);
         }
         if self.is_extended {
             format!("0x{:08X}", self.id)
@@ -199,10 +235,12 @@ impl AnalysisFilter {
                     let id_str = format!("{:x}", f.id);
                     let id_prefixed = format!("0x{:x}", f.id);
                     let data_str = f.data_hex().to_ascii_lowercase();
-                    let msg_name = dbc
-                        .lookup_name(f.id, f.is_extended)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    let msg_name = if f.protocol == TraceProtocol::Can {
+                        dbc.lookup_name(f.id, f.is_extended).unwrap_or("")
+                    } else {
+                        ""
+                    }
+                    .to_ascii_lowercase();
 
                     if !id_str.contains(&query)
                         && !id_prefixed.contains(&query)

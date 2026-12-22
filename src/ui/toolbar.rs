@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText};
 use super::theme::AppColors;
 use super::PcanProFdApp;
 use crate::session::SessionConfig;
-use crate::state::WorkerCommand;
+use crate::state::{ChannelProtocol, WorkerCommand};
 
 pub fn render_toolbar(app: &mut PcanProFdApp, ctx: &egui::Context, is_running: bool) {
     egui::TopBottomPanel::top("canoe_analysis_ribbon").show(ctx, |ui| {
@@ -25,11 +25,11 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         // START MEASUREMENT
         let can_start = !is_running && (app.can1_enabled || app.can2_enabled);
-        let start_btn = egui::Button::new(
-            RichText::new("⚡ Start")
-                .strong()
-                .color(if can_start { Color32::WHITE } else { Color32::GRAY }),
-        )
+        let start_btn = egui::Button::new(RichText::new("⚡ Start").strong().color(if can_start {
+            Color32::WHITE
+        } else {
+            Color32::GRAY
+        }))
         .fill(if can_start {
             AppColors::START_GREEN
         } else {
@@ -41,16 +41,20 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
             let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
                 can1_enabled: app.can1_enabled,
                 can2_enabled: app.can2_enabled,
+                can1_protocol: app.can1_protocol,
+                can2_protocol: app.can2_protocol,
+                lin1_bitrate: app.lin1_bitrate,
+                lin2_bitrate: app.lin2_bitrate,
             });
             app.start_time = Some(Instant::now());
         }
 
         // STOP MEASUREMENT
-        let stop_btn = egui::Button::new(
-            RichText::new("⏹ Stop")
-                .strong()
-                .color(if is_running { Color32::WHITE } else { Color32::GRAY }),
-        )
+        let stop_btn = egui::Button::new(RichText::new("⏹ Stop").strong().color(if is_running {
+            Color32::WHITE
+        } else {
+            Color32::GRAY
+        }))
         .fill(if is_running {
             AppColors::STOP_RED
         } else {
@@ -67,7 +71,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         // Quick Test Frame Triggers
         if ui
             .add_enabled(
-                is_running && app.can1_enabled,
+                is_running && app.can1_enabled && app.can1_protocol == ChannelProtocol::Can,
                 egui::Button::new("📤 TX CAN 1 (0x101)"),
             )
             .clicked()
@@ -77,7 +81,7 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         if ui
             .add_enabled(
-                is_running && app.can2_enabled,
+                is_running && app.can2_enabled && app.can2_protocol == ChannelProtocol::Can,
                 egui::Button::new("📤 TX CAN 2 (0x102)"),
             )
             .clicked()
@@ -142,28 +146,84 @@ fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         "500 kbit/s | Data: 5 Mbit/s",
         "250 kbit/s | Classic CAN",
     ];
+    let lin_bitrates = [1_000, 2_400, 4_800, 9_600, 10_400, 19_200, 20_000];
 
     ui.add_enabled_ui(!is_running, |ui| {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut app.can1_enabled, RichText::new("CAN 1 (Ch A)").strong());
-            egui::ComboBox::from_id_salt("can1_baud")
-                .selected_text(&app.can1_bitrate)
+            ui.checkbox(&mut app.can1_enabled, RichText::new("Ch A").strong());
+            egui::ComboBox::from_id_salt("channel1_protocol")
+                .selected_text(protocol_label(app.can1_protocol))
                 .show_ui(ui, |ui| {
-                    for rate in bitrates {
-                        ui.selectable_value(&mut app.can1_bitrate, rate.to_string(), rate);
-                    }
+                    ui.selectable_value(
+                        &mut app.can1_protocol,
+                        ChannelProtocol::Can,
+                        "CAN / CAN FD",
+                    );
+                    ui.selectable_value(&mut app.can1_protocol, ChannelProtocol::Lin, "LIN");
                 });
+            if app.can1_protocol == ChannelProtocol::Can {
+                egui::ComboBox::from_id_salt("can1_baud")
+                    .selected_text(&app.can1_bitrate)
+                    .show_ui(ui, |ui| {
+                        for rate in bitrates {
+                            ui.selectable_value(&mut app.can1_bitrate, rate.to_string(), rate);
+                        }
+                    });
+            } else {
+                egui::ComboBox::from_id_salt("lin1_baud")
+                    .selected_text(format!("{} bit/s", app.lin1_bitrate))
+                    .show_ui(ui, |ui| {
+                        for rate in lin_bitrates {
+                            ui.selectable_value(
+                                &mut app.lin1_bitrate,
+                                rate,
+                                format!("{rate} bit/s"),
+                            );
+                        }
+                    });
+            }
 
             ui.separator();
 
-            ui.checkbox(&mut app.can2_enabled, RichText::new("CAN 2 (Ch B)").strong());
-            egui::ComboBox::from_id_salt("can2_baud")
-                .selected_text(&app.can2_bitrate)
+            ui.checkbox(&mut app.can2_enabled, RichText::new("Ch B").strong());
+            egui::ComboBox::from_id_salt("channel2_protocol")
+                .selected_text(protocol_label(app.can2_protocol))
                 .show_ui(ui, |ui| {
-                    for rate in bitrates {
-                        ui.selectable_value(&mut app.can2_bitrate, rate.to_string(), rate);
-                    }
+                    ui.selectable_value(
+                        &mut app.can2_protocol,
+                        ChannelProtocol::Can,
+                        "CAN / CAN FD",
+                    );
+                    ui.selectable_value(&mut app.can2_protocol, ChannelProtocol::Lin, "LIN");
                 });
+            if app.can2_protocol == ChannelProtocol::Can {
+                egui::ComboBox::from_id_salt("can2_baud")
+                    .selected_text(&app.can2_bitrate)
+                    .show_ui(ui, |ui| {
+                        for rate in bitrates {
+                            ui.selectable_value(&mut app.can2_bitrate, rate.to_string(), rate);
+                        }
+                    });
+            } else {
+                egui::ComboBox::from_id_salt("lin2_baud")
+                    .selected_text(format!("{} bit/s", app.lin2_bitrate))
+                    .show_ui(ui, |ui| {
+                        for rate in lin_bitrates {
+                            ui.selectable_value(
+                                &mut app.lin2_bitrate,
+                                rate,
+                                format!("{rate} bit/s"),
+                            );
+                        }
+                    });
+            }
         });
     });
+}
+
+fn protocol_label(protocol: ChannelProtocol) -> &'static str {
+    match protocol {
+        ChannelProtocol::Can => "CAN / CAN FD",
+        ChannelProtocol::Lin => "LIN",
+    }
 }

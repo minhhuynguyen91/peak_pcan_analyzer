@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::theme;
 use super::PcanProFdApp;
-use crate::state::{parse_hex_bytes, DiagnosticsState, WorkerCommand};
+use crate::state::{parse_hex_bytes, ChannelProtocol, DiagnosticsState, WorkerCommand};
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let show_diag = app
@@ -28,6 +28,8 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let dark_mode = app.dark_mode;
     let stats = app.stats.clone();
     let cmd_tx = app.cmd_tx.clone();
+    let can1_protocol = app.can1_protocol;
+    let can2_protocol = app.can2_protocol;
 
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_diagnostics_cdd"),
@@ -51,9 +53,15 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 return;
             };
 
-            toolbar::render_top_bar(&mut diag, &stats, popup_ctx);
-            service_tree::render_service_tree_panel(&mut diag, is_running, &cmd_tx, popup_ctx);
-            console::render_console_panel(&mut diag, is_running, &cmd_tx, popup_ctx);
+            let channel_protocol = if diag.channel == 1 {
+                can1_protocol
+            } else {
+                can2_protocol
+            };
+            let can_send = is_running && channel_protocol == ChannelProtocol::Can;
+            toolbar::render_top_bar(&mut diag, &stats, can1_protocol, can2_protocol, popup_ctx);
+            service_tree::render_service_tree_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
+            console::render_console_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
         },
     );
 }

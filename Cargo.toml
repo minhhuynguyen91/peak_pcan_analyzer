@@ -17,3 +17,6 @@ roxmltree = "0.20"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 automotive = { version = "0.5", features = ["peak"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+libloading = "0.8"

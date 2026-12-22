@@ -87,8 +87,11 @@ mod windows_pcan {
     use super::handle_rx_uds_check;
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
-    use crate::state::{decode_uds_summary, SharedStats, UdsLogEntry, WorkerCommand};
+    use crate::state::{
+        decode_uds_summary, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
+    };
     use crate::PCANBasic as pcan;
+    use crate::plin::{LinManager, LinReceivedMessage};
 
     const CH1_HANDLE: u16 = pcan::PCAN_USBBUS1 as u16;
     const CH2_HANDLE: u16 = pcan::PCAN_USBBUS2 as u16;
@@ -102,15 +105,21 @@ mod windows_pcan {
     ) {
         let mut ch1_open = false;
         let mut ch2_open = false;
+        let mut lin_manager: Option<LinManager> = None;
+        let mut lin1_hardware = None;
+        let mut lin2_hardware = None;
         let mut isotp = IsoTpReassembler::default();
 
         loop {
-            if ch1_open || ch2_open {
+            if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
                 if ch1_open {
                     poll_channel_fd(CH1_HANDLE, 1, &mut isotp, &stats);
                 }
                 if ch2_open {
                     poll_channel_fd(CH2_HANDLE, 2, &mut isotp, &stats);
+                }
+                if let Some(manager) = &lin_manager {
+                    poll_lin_channels(manager, lin1_hardware, lin2_hardware, &stats);
                 }
 
                 let due_frames = stats
@@ -135,20 +144,37 @@ mod windows_pcan {
                                 if ch2_open { let _ = pcan::Uninitialize(CH2_HANDLE); }
                                 ch1_open = false;
                                 ch2_open = false;
+                                lin1_hardware = None;
+                                lin2_hardware = None;
+                                lin_manager = None;
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
-                                let handle = if channel == 1 { CH1_HANDLE } else { CH2_HANDLE };
-                                let raw_id = if channel == 1 { 0x101 } else { 0x102 };
-                                let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-                                send_fd_frame(handle, channel, raw_id, false, true, &payload, &stats);
+                                if let Some(handle) = can_handle(channel, ch1_open, ch2_open) {
+                                    let raw_id = if channel == 1 { 0x101 } else { 0x102 };
+                                    let payload =
+                                        [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+                                    send_fd_frame(
+                                        handle, channel, raw_id, false, true, &payload, &stats,
+                                    );
+                                } else {
+                                    report_channel_not_can(channel, &stats);
+                                }
                             }
                             WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
-                                let handle = if channel == 1 { CH1_HANDLE } else { CH2_HANDLE };
-                                send_fd_frame(handle, channel, id, is_extended, is_fd, &data, &stats);
+                                if let Some(handle) = can_handle(channel, ch1_open, ch2_open) {
+                                    send_fd_frame(
+                                        handle, channel, id, is_extended, is_fd, &data, &stats,
+                                    );
+                                } else {
+                                    report_channel_not_can(channel, &stats);
+                                }
                             }
                             WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, pdu, transport } => {
-                                let handle = if channel == 1 { CH1_HANDLE } else { CH2_HANDLE };
+                                let Some(handle) = can_handle(channel, ch1_open, ch2_open) else {
+                                    report_channel_not_can(channel, &stats);
+                                    continue;
+                                };
                                 let summary = decode_uds_summary(&pdu, true);
                                 if let Ok(mut diag) = stats.diagnostics.lock() {
                                     diag.push_log(UdsLogEntry {
@@ -173,6 +199,10 @@ mod windows_pcan {
                 if let WorkerCommand::StartMeasurement {
                     can1_enabled,
                     can2_enabled,
+                    can1_protocol,
+                    can2_protocol,
+                    lin1_bitrate,
+                    lin2_bitrate,
                 } = cmd
                 {
                     if !can1_enabled && !can2_enabled {
@@ -181,7 +211,7 @@ mod windows_pcan {
 
                     stats.reset_counters();
 
-                    if can1_enabled {
+                    if can1_enabled && can1_protocol == ChannelProtocol::Can {
                         match pcan::InitializeFD(CH1_HANDLE, BITRATE_500K_2M) {
                             Ok(()) => ch1_open = true,
                             Err(status) => {
@@ -193,7 +223,7 @@ mod windows_pcan {
                         }
                     }
 
-                    if can2_enabled {
+                    if can2_enabled && can2_protocol == ChannelProtocol::Can {
                         match pcan::InitializeFD(CH2_HANDLE, BITRATE_500K_2M) {
                             Ok(()) => ch2_open = true,
                             Err(status) => {
@@ -205,13 +235,94 @@ mod windows_pcan {
                         }
                     }
 
-                    if ch1_open || ch2_open {
+                    if (can1_enabled && can1_protocol == ChannelProtocol::Lin)
+                        || (can2_enabled && can2_protocol == ChannelProtocol::Lin)
+                    {
+                        match LinManager::new() {
+                            Ok(manager) => lin_manager = Some(manager),
+                            Err(error) => stats.set_error(Some(error)),
+                        }
+                    }
+
+                    if let Some(manager) = lin_manager.as_mut() {
+                        if can1_enabled && can1_protocol == ChannelProtocol::Lin {
+                            match manager.connect_channel(1, lin1_bitrate) {
+                                Ok(hardware) => lin1_hardware = Some(hardware),
+                                Err(error) => stats.set_error(Some(error)),
+                            }
+                        }
+                        if can2_enabled && can2_protocol == ChannelProtocol::Lin {
+                            match manager.connect_channel(2, lin2_bitrate) {
+                                Ok(hardware) => lin2_hardware = Some(hardware),
+                                Err(error) => stats.set_error(Some(error)),
+                            }
+                        }
+                    }
+
+                    if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
                         stats.is_running.store(true, Ordering::Relaxed);
+                    } else {
+                        lin_manager = None;
                     }
                 }
             } else {
                 break;
             }
+        }
+    }
+
+    fn can_handle(channel: u8, ch1_open: bool, ch2_open: bool) -> Option<u16> {
+        match channel {
+            1 if ch1_open => Some(CH1_HANDLE),
+            2 if ch2_open => Some(CH2_HANDLE),
+            _ => None,
+        }
+    }
+
+    fn report_channel_not_can(channel: u8, stats: &SharedStats) {
+        stats.set_error(Some(format!(
+            "Channel {channel} is not active in CAN mode; CAN transmission is unavailable."
+        )));
+    }
+
+    fn poll_lin_channels(
+        manager: &LinManager,
+        channel1_hardware: Option<u16>,
+        channel2_hardware: Option<u16>,
+        stats: &SharedStats,
+    ) {
+        for _ in 0..256 {
+            let message: LinReceivedMessage = match manager.read() {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(error) => {
+                    stats.set_error(Some(error));
+                    break;
+                }
+            };
+            if message.message_type != 0 {
+                continue;
+            }
+
+            let channel = if Some(message.hardware) == channel1_hardware {
+                1
+            } else if Some(message.hardware) == channel2_hardware {
+                2
+            } else {
+                continue;
+            };
+            let data = message.data[..usize::from(message.length.min(8))].to_vec();
+            if channel == 1 {
+                stats.can1_rx.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.can2_rx.fetch_add(1, Ordering::Relaxed);
+            }
+            stats.push_trace(TraceFrame::new_lin_frame(
+                stats.elapsed_sec(),
+                channel,
+                u32::from(message.frame_id & 0x3F),
+                data,
+            ));
         }
     }
 
@@ -382,7 +493,9 @@ mod unix_automotive {
     use super::handle_rx_uds_check;
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
-    use crate::state::{decode_uds_summary, SharedStats, UdsLogEntry, WorkerCommand};
+    use crate::state::{
+        decode_uds_summary, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
+    };
     pub async fn automotive_worker_loop(
         mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
         stats: Arc<SharedStats>,
@@ -466,9 +579,32 @@ mod unix_automotive {
                 if let WorkerCommand::StartMeasurement {
                     can1_enabled,
                     can2_enabled,
+                    can1_protocol,
+                    can2_protocol,
+                    lin1_bitrate,
+                    lin2_bitrate,
                 } = cmd
                 {
                     if !can1_enabled && !can2_enabled {
+                        continue;
+                    }
+                    if (can1_enabled && can1_protocol == ChannelProtocol::Lin)
+                        || (can2_enabled && can2_protocol == ChannelProtocol::Lin)
+                    {
+                        let requested_lin_channels = [
+                            (can1_enabled && can1_protocol == ChannelProtocol::Lin, 1, lin1_bitrate),
+                            (can2_enabled && can2_protocol == ChannelProtocol::Lin, 2, lin2_bitrate),
+                        ]
+                        .into_iter()
+                        .filter(|(enabled, _, _)| *enabled)
+                        .map(|(_, channel, bitrate)| format!("Ch {channel}: {bitrate} bit/s"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                        stats.set_error(Some(
+                            format!(
+                                "LIN capture ({requested_lin_channels}) is available only on Windows with the PEAK LIN driver and PLinApi.dll."
+                            ),
+                        ));
                         continue;
                     }
                     match get_adapter() {

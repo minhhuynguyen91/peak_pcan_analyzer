@@ -4,7 +4,9 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::dbc::DbcDatabase;
-use crate::filter::{AnalysisFilter, CanErrorDetail, TraceDisplayMode, TraceEventKind, TraceFrame};
+use crate::filter::{
+    AnalysisFilter, CanErrorDetail, TraceDisplayMode, TraceEventKind, TraceFrame, TraceProtocol,
+};
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 
@@ -126,7 +128,7 @@ fn prepare_display_frames<'a>(
     }
 
     let mut display_frames = Vec::new();
-    let mut message_indexes: HashMap<(u32, bool), usize> = HashMap::new();
+    let mut message_indexes: HashMap<(TraceProtocol, u32, bool), usize> = HashMap::new();
     for frame in frames {
         if frame.kind == TraceEventKind::CanError {
             display_frames.push(DisplayFrame {
@@ -136,7 +138,7 @@ fn prepare_display_frames<'a>(
             continue;
         }
 
-        let key = (frame.id, frame.is_extended);
+        let key = (frame.protocol, frame.id, frame.is_extended);
         if let Some(&index) = message_indexes.get(&key) {
             display_frames[index].frame = frame;
             display_frames[index].occurrences += 1;
@@ -165,7 +167,8 @@ fn build_display_rows<'a>(
         let frame = display_frame.frame;
         let is_error = frame.kind == TraceEventKind::CanError;
         let can_expand = is_error
-            || ((paused || group_by_message)
+            || (frame.protocol == TraceProtocol::Can
+                && (paused || group_by_message)
                 && dbc.lookup_name(frame.id, frame.is_extended).is_some());
         let is_expanded = can_expand && expanded_rows.contains(&(channel, idx));
         rows.push(DisplayRow::Main {
@@ -277,7 +280,9 @@ fn render_main_row(
     row.col(|ui| {
         ui.horizontal(|ui| {
             let can_expand = is_err
-                || (can_expand_message && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+                || (frame.protocol == TraceProtocol::Can
+                    && can_expand_message
+                    && dbc.lookup_name(frame.id, frame.is_extended).is_some());
             if can_expand {
                 let arrow = if expanded { "▼" } else { "▶" };
                 if ui.small_button(arrow).clicked() {
@@ -310,7 +315,9 @@ fn render_main_row(
         } else {
             AppColors::TEXT_MUTED
         };
-        ui.label(RichText::new(format!("CAN {}", frame.channel)).color(ch_color));
+        ui.label(
+            RichText::new(format!("{} {}", frame.protocol.label(), frame.channel)).color(ch_color),
+        );
     });
 
     // ID
@@ -328,7 +335,11 @@ fn render_main_row(
     // Name
     row.col(|ui| {
         if !is_err {
-            let msg_name = dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-");
+            let msg_name = if frame.protocol == TraceProtocol::Can {
+                dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-")
+            } else {
+                "-"
+            };
             let name_color = if msg_name == "-" {
                 AppColors::TEXT_MUTED
             } else {
@@ -350,10 +361,13 @@ fn render_main_row(
             let (event_type, hover_text) = if occurrences > 1 {
                 (
                     format!("×{occurrences}"),
-                    Some(format!("{occurrences} frames grouped by CAN ID")),
+                    Some(format!(
+                        "{occurrences} {} frames grouped by ID",
+                        frame.protocol.label()
+                    )),
                 )
             } else {
-                ("CAN Frame".to_string(), None)
+                (format!("{} Frame", frame.protocol.label()), None)
             };
             let response = ui.add(
                 egui::Label::new(RichText::new(event_type).color(AppColors::TEXT_MUTED)).truncate(),
@@ -493,5 +507,20 @@ mod tests {
 
         assert_eq!(display_frames.len(), 2);
         assert!(display_frames.iter().all(|frame| frame.occurrences == 1));
+    }
+
+    #[test]
+    fn grouped_mode_keeps_can_and_lin_ids_separate() {
+        let frames = vec![
+            TraceFrame::new_frame(1.0, 1, 0x12, false, true, vec![1]),
+            TraceFrame::new_lin_frame(2.0, 1, 0x12, vec![2]),
+        ];
+        let frame_refs: Vec<_> = frames.iter().collect();
+
+        let grouped = prepare_display_frames(&frame_refs, TraceDisplayMode::GroupByMessage);
+
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].occurrences, 1);
+        assert_eq!(grouped[1].occurrences, 1);
     }
 }

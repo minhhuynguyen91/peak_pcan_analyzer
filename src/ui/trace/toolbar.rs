@@ -8,12 +8,14 @@ use super::table::collect_channel_frames;
 use crate::dbc::DbcDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
 use crate::filter::{AnalysisFilter, TraceFrame};
+use crate::state::ChannelProtocol;
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 use crate::ui::TraceUiState;
 
 pub(super) fn render_popup_toolbar(
     channel: u8,
+    protocol: ChannelProtocol,
     filter: &mut AnalysisFilter,
     dbc: &mut DbcDatabase,
     dbc_error: &mut Option<String>,
@@ -54,25 +56,33 @@ pub(super) fn render_popup_toolbar(
 
         ui.separator();
 
-        if ui.button(format!("➕ Add CAN {channel} DBC")).clicked() {
-            load_dbc_with_dialog(channel, dbc, dbc_error);
-        }
+        if protocol == ChannelProtocol::Can {
+            if ui.button(format!("➕ Add CAN {channel} DBC")).clicked() {
+                load_dbc_with_dialog(channel, dbc, dbc_error);
+            }
 
-        if !dbc.loaded_file_paths.is_empty() {
-            ui.label(
-                RichText::new(format!("📄 {} DBC(s)", dbc.loaded_file_paths.len()))
-                    .color(AppColors::DBC_NAME),
-            )
-            .on_hover_text(
-                dbc.loaded_file_paths
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            if !dbc.loaded_file_paths.is_empty() {
+                ui.label(
+                    RichText::new(format!("📄 {} DBC(s)", dbc.loaded_file_paths.len()))
+                        .color(AppColors::DBC_NAME),
+                )
+                .on_hover_text(
+                    dbc.loaded_file_paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No DBC")
+                        .color(AppColors::TEXT_MUTED)
+                        .italics(),
+                );
+            }
         } else {
             ui.label(
-                RichText::new("No DBC")
+                RichText::new("LIN monitor — DBC decoding unavailable")
                     .color(AppColors::TEXT_MUTED)
                     .italics(),
             );
@@ -93,7 +103,7 @@ pub(super) fn render_popup_toolbar(
         ui.separator();
 
         if ui.button("💾 Export").clicked() {
-            export_channel_traces(channel, stats, dbc);
+            export_channel_traces(channel, protocol, stats, dbc);
         }
 
         if ui.button("🗑 Clear").clicked() {
@@ -110,15 +120,23 @@ pub(super) fn render_popup_toolbar(
 }
 
 pub(super) fn export_combined_traces(stats: &SharedStats, trace_ui: &Mutex<TraceUiState>) {
-    let Some((path, format)) = pick_export_path("gateway_trace.asc") else {
-        return;
-    };
-
     let all_frames: Vec<_> = stats
         .trace_frames
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+
+    let default_name = if all_frames
+        .iter()
+        .any(|frame| frame.protocol == crate::filter::TraceProtocol::Lin)
+    {
+        "gateway_trace.csv"
+    } else {
+        "gateway_trace.asc"
+    };
+    let Some((path, format)) = pick_export_path(default_name) else {
+        return;
+    };
 
     let guard = trace_ui.lock().unwrap();
     if let Err(err) =
@@ -128,8 +146,17 @@ pub(super) fn export_combined_traces(stats: &SharedStats, trace_ui: &Mutex<Trace
     }
 }
 
-fn export_channel_traces(channel: u8, stats: &SharedStats, dbc: &DbcDatabase) {
-    let Some((path, format)) = pick_export_path(&format!("can{channel}_trace.asc")) else {
+fn export_channel_traces(
+    channel: u8,
+    protocol: ChannelProtocol,
+    stats: &SharedStats,
+    dbc: &DbcDatabase,
+) {
+    let default_name = match protocol {
+        ChannelProtocol::Can => format!("can{channel}_trace.asc"),
+        ChannelProtocol::Lin => format!("lin{channel}_trace.csv"),
+    };
+    let Some((path, format)) = pick_export_path(&default_name) else {
         return;
     };
 

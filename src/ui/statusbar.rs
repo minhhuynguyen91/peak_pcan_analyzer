@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use eframe::egui::{self, Color32, RichText};
 
 use super::PcanProFdApp;
+use crate::state::ChannelProtocol;
 
 pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: bool) {
     egui::TopBottomPanel::bottom("canoe_status_bar").show(ctx, |ui| {
@@ -15,14 +16,16 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
 
             ui.separator();
             ui.label(format!(
-                "CAN 1 — RX: {} | TX: {}",
+                "{} 1 — RX: {} | TX: {}",
+                protocol_label(app.can1_protocol),
                 app.stats.can1_rx.load(Ordering::Relaxed),
                 app.stats.can1_tx.load(Ordering::Relaxed),
             ));
 
             ui.separator();
             ui.label(format!(
-                "CAN 2 — RX: {} | TX: {}",
+                "{} 2 — RX: {} | TX: {}",
+                protocol_label(app.can2_protocol),
                 app.stats.can2_rx.load(Ordering::Relaxed),
                 app.stats.can2_tx.load(Ordering::Relaxed),
             ));
@@ -33,4 +36,11 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
             }
         });
     });
+}
+
+fn protocol_label(protocol: ChannelProtocol) -> &'static str {
+    match protocol {
+        ChannelProtocol::Can => "CAN",
+        ChannelProtocol::Lin => "LIN",
+    }
 }

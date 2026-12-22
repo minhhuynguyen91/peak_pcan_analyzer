@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::script_engine::ScriptController;
-use crate::state::{SharedStats, WorkerCommand};
+use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 pub struct TraceUiState {
     pub filter_can1: AnalysisFilter,
@@ -61,8 +61,12 @@ pub struct PcanProFdApp {
     pub(crate) start_time: Option<Instant>,
     pub(crate) can1_enabled: bool,
     pub(crate) can2_enabled: bool,
+    pub(crate) can1_protocol: ChannelProtocol,
+    pub(crate) can2_protocol: ChannelProtocol,
     pub(crate) can1_bitrate: String,
     pub(crate) can2_bitrate: String,
+    pub(crate) lin1_bitrate: u16,
+    pub(crate) lin2_bitrate: u16,
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
     pub(crate) dark_mode: bool,
     pub(crate) script: ScriptController,
@@ -76,8 +80,12 @@ impl PcanProFdApp {
             start_time: None,
             can1_enabled: true,
             can2_enabled: true,
+            can1_protocol: ChannelProtocol::Can,
+            can2_protocol: ChannelProtocol::Can,
             can1_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
+            lin1_bitrate: 19_200,
+            lin2_bitrate: 19_200,
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
             dark_mode: true,
             script: ScriptController::default(),

@@ -1,15 +1,17 @@
 # PCAN-USB Pro FD Analysis Tool
 
-An in-house, CANoe-style dual-channel CAN / CAN FD analysis, simulation, and test automation desktop application built in Rust (`eframe` / `egui` + `tokio`) for **PEAK-System PCAN-USB Pro FD** hardware.
+An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test automation desktop application built in Rust (`eframe` / `egui` + `tokio`) for **PEAK-System PCAN-USB Pro FD** hardware.
 
 ---
 
 ## Key Features
 
-- **Dual-Channel Independent Trace Windows (`CAN 1` & `CAN 2`):**
-  - Separate native OS popup windows for **CAN 1 (Ch A)** and **CAN 2 (Ch B)**.
-  - Load an independent Vector `.dbc` database per channel to resolve symbolic message names.
-  - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, and *"Show changed events only"* mode).
+- **Independent Channel Trace Windows:**
+  - Configure each connector (Ch A / Ch B) independently for CAN / CAN FD or LIN.
+  - LIN capture uses monitor-only mode, with an independently selectable baud rate (default `19,200 bit/s`).
+  - Separate native OS popup windows show the selected protocol, including LIN frame IDs and payloads; DBC decoding applies to CAN only.
+  - Load an independent Vector `.dbc` database per CAN channel to resolve symbolic message names.
+  - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
 - **Interactive Generator (`📡 TX Generator (IG)`):**
   - Configure independent transmit lists for **CAN 1** and **CAN 2**.
@@ -24,8 +26,8 @@ An in-house, CANoe-style dual-channel CAN / CAN FD analysis, simulation, and tes
     - `sleep_ms(ms)` — Interruptible delay in milliseconds
   - Load and save reusable `.py` test scripts directly from the editor.
 - **Session Save/Load & Trace Export:**
-  - Save and restore channel states, bitrates, `.dbc` paths, filter trees, and TX Generator lists via `.json` session files.
-  - Export per-channel or combined gateway traces to **Vector `.asc`** or **`.csv`**.
+  - Save and restore channel protocols, bitrates, `.dbc` paths, filter trees, and TX Generator lists via `.json` session files.
+  - Export per-channel or combined gateway traces to **Vector `.asc`** or **`.csv`**; LIN traces export to CSV.
 
 ---
 
@@ -33,9 +35,11 @@ An in-house, CANoe-style dual-channel CAN / CAN FD analysis, simulation, and tes
 
 1. **Install PEAK Driver:** Ensure the official **PEAK-System Device Driver** (`PCAN_USB.sys`) is installed on your Windows 11 PC.
 2. **Unzip & Run:** Extract the release `.zip` (ensuring `PCANBasic.dll` is either in the same folder as `pcan_pro_fd_analysis.exe` or in `C:\Windows\System32`) and double-click **`pcan_pro_fd_analysis.exe`**.
+   - LIN also requires the PEAK LIN driver and `PLinApi.dll`; the packaging script includes it when `lib/x64/PLinApi.dll` is present.
 3. **Connect & Measure:**
-   - Enable `CAN 1 (Ch A)` and/or `CAN 2 (Ch B)` in the top toolbar and click **`⚡ Start`**.
-   - Use **`Popup Windows`** to open **Trace — CAN 1**, **Trace — CAN 2**, **TX Generator (IG)**, or **Python Script**.
+   - Enable Ch A and/or Ch B, choose CAN / CAN FD or LIN, and click **`⚡ Start`**.
+   - LIN channels capture only; TX Generator and UDS transmission remain CAN-only.
+   - Use **`Popup Windows`** to open the channel traces, **TX Generator (IG)**, or **Python Script**.
 
 *(Troubleshooting tip: If a red LED flickers on your PCAN-USB Pro FD and `CAN Error` rows appear in the trace, verify 120 Ω bus termination, `CAN_H`/`CAN_L` wiring, and whether your target ECU expects Classic CAN (`FD` unchecked) or CAN FD.)*
 
@@ -49,6 +53,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD analysis, simulation, and tes
   - `cargo-xwin` (`cargo install cargo-xwin`)
   - Windows target (`rustup target add x86_64-pc-windows-msvc`)
   - PEAK's 64-bit `PCANBasic.lib` placed in `lib/x64/PCANBasic.lib` (and `lib/x64/PCANBasic.dll` for release packaging)
+  - `lib/x64/PLinApi.dll` for LIN support in Windows release packages
 
 ### Run Locally (macOS / Linux)
 ```bash
@@ -74,7 +79,8 @@ The packaged release archive is written to `dist/pcan_pro_fd_analysis-v0.1.0-win
     ├── main.rs              # Entry point & Tokio worker bootstrap
     ├── PCANBasic.rs         # PEAK PCAN-Basic FFI bindings (Windows)
     ├── state.rs             # Thread-safe shared counters, trace buffer & commands
-    ├── worker.rs            # Background CAN/CAN-FD RX/TX & cyclic scheduler loop
+    ├── worker.rs            # Background CAN/CAN-FD RX/TX and LIN monitor worker
+    ├── plin.rs              # Windows PLIN-API dynamic bindings for LIN capture
     ├── dbc.rs               # Vector .dbc parser & ID/name lookup
     ├── filter.rs            # Trace frame model, inline CAN Error details & filter engine
     ├── tx_generator.rs      # Interactive Generator (IG) cyclic & event TX model

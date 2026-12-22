@@ -1,14 +1,23 @@
 use eframe::egui::{self, RichText};
 
 use crate::cdd::{CddDatabase, CddTransportConfig};
-use crate::state::{DiagnosticsState, SharedStats, UdsServiceEntry};
+use crate::state::{ChannelProtocol, DiagnosticsState, SharedStats, UdsServiceEntry};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_top_bar(
     diag: &mut DiagnosticsState,
     stats: &SharedStats,
+    can1_protocol: ChannelProtocol,
+    can2_protocol: ChannelProtocol,
     ctx: &egui::Context,
 ) {
+    let channel_protocol = if diag.channel == 1 {
+        can1_protocol
+    } else {
+        can2_protocol
+    };
+    let is_can_channel = channel_protocol == ChannelProtocol::Can;
+
     egui::TopBottomPanel::top("diag_top_bar").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -20,14 +29,22 @@ pub(super) fn render_top_bar(
 
             ui.separator();
 
-            render_channel_selector(diag, ui);
+            render_channel_selector(diag, can1_protocol, can2_protocol, ui);
 
             ui.separator();
 
             render_can_id_inputs(diag, ui);
 
-            if ui.checkbox(&mut diag.is_fd, "CAN FD").changed() {
-                diag.transport.use_can_fd = diag.is_fd;
+            ui.add_enabled_ui(is_can_channel, |ui| {
+                if ui.checkbox(&mut diag.is_fd, "CAN FD").changed() {
+                    diag.transport.use_can_fd = diag.is_fd;
+                }
+            });
+            if !is_can_channel {
+                ui.label(
+                    RichText::new("LIN monitor-only — UDS unavailable")
+                        .color(AppColors::TEXT_MUTED),
+                );
             }
         });
         ui.add_space(4.0);
@@ -53,18 +70,36 @@ fn render_loaded_cdd_status(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
     }
 }
 
-fn render_channel_selector(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
+fn render_channel_selector(
+    diag: &mut DiagnosticsState,
+    can1_protocol: ChannelProtocol,
+    can2_protocol: ChannelProtocol,
+    ui: &mut egui::Ui,
+) {
     ui.label("Channel:");
     egui::ComboBox::from_id_salt("diag_channel_combo")
-        .selected_text(if diag.channel == 1 {
-            "CAN 1 (Ch A)"
-        } else {
-            "CAN 2 (Ch B)"
-        })
+        .selected_text(channel_label(
+            diag.channel,
+            if diag.channel == 1 {
+                can1_protocol
+            } else {
+                can2_protocol
+            },
+        ))
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut diag.channel, 1, "CAN 1 (Ch A)");
-            ui.selectable_value(&mut diag.channel, 2, "CAN 2 (Ch B)");
+            ui.selectable_value(&mut diag.channel, 1, channel_label(1, can1_protocol));
+            ui.selectable_value(&mut diag.channel, 2, channel_label(2, can2_protocol));
         });
+}
+
+fn channel_label(channel: u8, protocol: ChannelProtocol) -> &'static str {
+    match (channel, protocol) {
+        (1, ChannelProtocol::Can) => "CAN 1 (Ch A)",
+        (1, ChannelProtocol::Lin) => "LIN 1 (Ch A)",
+        (2, ChannelProtocol::Can) => "CAN 2 (Ch B)",
+        (_, ChannelProtocol::Lin) => "LIN 2 (Ch B)",
+        _ => "CAN 2 (Ch B)",
+    }
 }
 
 fn render_can_id_inputs(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {

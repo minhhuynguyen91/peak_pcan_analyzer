@@ -27,6 +27,13 @@ else
     echo "⚠️  Note: lib/x64/PCANBasic.dll not found (Windows PCs will use C:\\Windows\\System32\\PCANBasic.dll)."
 fi
 
+if [ -f "lib/x64/PLinApi.dll" ]; then
+    cp "lib/x64/PLinApi.dll" "${DIST_DIR}/"
+    echo "✅ Bundled PLinApi.dll from lib/x64/"
+else
+    echo "⚠️  Note: lib/x64/PLinApi.dll not found (LIN requires the PEAK LIN driver or PLinApi.dll beside the application)."
+fi
+
 echo "🗜️  Creating ${ZIP_FILE}..."
 (cd dist && zip -r "${APP_NAME}-${VERSION}-windows-x64.zip" "${APP_NAME}-${VERSION}-windows-x64")
 

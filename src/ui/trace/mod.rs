@@ -9,16 +9,18 @@ use eframe::egui::{self, RichText};
 
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
-use crate::state::SharedStats;
+use crate::state::{ChannelProtocol, SharedStats};
 
 pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
-    let (mut show_can1, mut show_can2, dbc1_name, dbc2_name, dark_mode) = {
+    let (mut show_can1, mut show_can2, dbc1_name, dbc2_name, protocol1, protocol2, dark_mode) = {
         let guard = app.trace_ui.lock().unwrap();
         (
             guard.show_can1_window,
             guard.show_can2_window,
             guard.dbc_can1.loaded_file_name.clone(),
             guard.dbc_can2.loaded_file_name.clone(),
+            app.can1_protocol,
+            app.can2_protocol,
             guard.dark_mode,
         )
     };
@@ -27,6 +29,8 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         app,
         &mut show_can1,
         &mut show_can2,
+        protocol1,
+        protocol2,
         dbc1_name.as_deref(),
         dbc2_name.as_deref(),
         ui,
@@ -39,7 +43,8 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
             &ctx,
             1,
             "popup_trace_can1",
-            "Trace — CAN 1 (Ch A)",
+            format!("Trace — {} 1 (Ch A)", protocol1.label()),
+            protocol1,
             dark_mode,
             Arc::clone(&app.stats),
             Arc::clone(&app.trace_ui),
@@ -50,7 +55,8 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
             &ctx,
             2,
             "popup_trace_can2",
-            "Trace — CAN 2 (Ch B)",
+            format!("Trace — {} 2 (Ch B)", protocol2.label()),
+            protocol2,
             dark_mode,
             Arc::clone(&app.stats),
             Arc::clone(&app.trace_ui),
@@ -62,6 +68,8 @@ fn render_launcher_bar(
     app: &mut PcanProFdApp,
     show_can1: &mut bool,
     show_can2: &mut bool,
+    protocol1: ChannelProtocol,
+    protocol2: ChannelProtocol,
     dbc1_name: Option<&str>,
     dbc2_name: Option<&str>,
     ui: &mut egui::Ui,
@@ -70,7 +78,10 @@ fn render_launcher_bar(
         ui.label(RichText::new("Popup Windows:").strong());
 
         if ui
-            .toggle_value(show_can1, "🗗 Trace — CAN 1 (Ch A)")
+            .toggle_value(
+                show_can1,
+                format!("🗗 Trace — {} 1 (Ch A)", protocol1.label()),
+            )
             .changed()
         {
             app.trace_ui.lock().unwrap().show_can1_window = *show_can1;
@@ -80,7 +91,10 @@ fn render_launcher_bar(
         ui.separator();
 
         if ui
-            .toggle_value(show_can2, "🗗 Trace — CAN 2 (Ch B)")
+            .toggle_value(
+                show_can2,
+                format!("🗗 Trace — {} 2 (Ch B)", protocol2.label()),
+            )
             .changed()
         {
             app.trace_ui.lock().unwrap().show_can2_window = *show_can2;
@@ -134,8 +148,8 @@ fn render_popup_hint(ui: &mut egui::Ui) {
         ui.add_space(32.0);
         ui.label(
             RichText::new(
-                "CAN 1, CAN 2, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
-                Load an independent .dbc file inside each Trace window's toolbar.",
+                "Channel traces, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
+                Load an independent .dbc file in CAN trace windows.",
             )
             .color(AppColors::TEXT_MUTED),
         );
@@ -146,7 +160,8 @@ fn show_trace_popup_window(
     ctx: &egui::Context,
     channel: u8,
     viewport_id: &'static str,
-    title: &'static str,
+    title: String,
+    protocol: ChannelProtocol,
     dark_mode: bool,
     stats: Arc<SharedStats>,
     trace_ui: Arc<Mutex<TraceUiState>>,
@@ -169,13 +184,14 @@ fn show_trace_popup_window(
                     guard.show_can2_window = false;
                 }
             }
-            render_popup_contents(channel, &stats, &trace_ui, popup_ctx);
+            render_popup_contents(channel, protocol, &stats, &trace_ui, popup_ctx);
         },
     );
 }
 
 fn render_popup_contents(
     channel: u8,
+    protocol: ChannelProtocol,
     stats: &SharedStats,
     trace_ui: &Mutex<TraceUiState>,
     ctx: &egui::Context,
@@ -204,6 +220,7 @@ fn render_popup_contents(
     egui::TopBottomPanel::top(format!("popup_toolbar_ch_{channel}")).show(ctx, |ui| {
         toolbar::render_popup_toolbar(
             channel,
+            protocol,
             filter,
             dbc,
             dbc_error,

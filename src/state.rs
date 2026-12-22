@@ -9,10 +9,31 @@ use std::time::Instant;
 use crate::filter::TraceFrame;
 use crate::tx_generator::ChannelTxList;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelProtocol {
+    #[default]
+    Can,
+    Lin,
+}
+
+impl ChannelProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Can => "CAN",
+            Self::Lin => "LIN",
+        }
+    }
+}
+
 pub enum WorkerCommand {
     StartMeasurement {
         can1_enabled: bool,
         can2_enabled: bool,
+        can1_protocol: ChannelProtocol,
+        can2_protocol: ChannelProtocol,
+        lin1_bitrate: u16,
+        lin2_bitrate: u16,
     },
     StopMeasurement,
     SendTestFrame {
@@ -33,7 +54,6 @@ pub enum WorkerCommand {
         pdu: Vec<u8>,
         transport: crate::cdd::CddTransportConfig,
     },
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +167,6 @@ impl Default for DiagnosticsState {
         }
     }
 }
-
 
 impl DiagnosticsState {
     pub fn sync_ids_from_inputs(&mut self) {
@@ -274,7 +293,10 @@ impl DiagnosticsState {
             } else {
                 &mut cdd_map
             };
-            target.entry(svc.category.clone()).or_default().push((idx, svc));
+            target
+                .entry(svc.category.clone())
+                .or_default()
+                .push((idx, svc));
         }
 
         let mut result: Vec<(String, Vec<(usize, &UdsServiceEntry)>)> =
@@ -287,9 +309,9 @@ impl DiagnosticsState {
 pub fn parse_hex_id(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let hex = trimmed
-    .strip_prefix("0x")
-    .or_else(|| trimmed.strip_prefix("0X"))
-    .unwrap_or(trimmed);
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     u32::from_str_radix(hex, 16).ok()
 }
 
@@ -334,7 +356,11 @@ pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
         return format!("Negative Response (SID 0x{orig_sid:02X}) — NRC 0x{nrc:02X}: {nrc_desc}");
     }
 
-    let base_sid = if is_request { sid } else { sid.saturating_sub(0x40) };
+    let base_sid = if is_request {
+        sid
+    } else {
+        sid.saturating_sub(0x40)
+    };
     let svc_name = match base_sid {
         0x10 => "DiagnosticSessionControl",
         0x11 => "ECUReset",
@@ -354,7 +380,6 @@ pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
         format!("Positive Response: {svc_name} (0x{sid:02X})")
     }
 }
-
 
 #[derive(Default)]
 pub struct SharedStats {
@@ -398,10 +423,10 @@ impl SharedStats {
     }
     pub fn elapsed_sec(&self) -> f64 {
         self.measurement_start
-        .lock()
-        .ok()
-        .and_then(|g| g.map(|t| t.elapsed().as_secs_f64()))
-        .unwrap_or(0.0)
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed().as_secs_f64()))
+            .unwrap_or(0.0)
     }
 }
 

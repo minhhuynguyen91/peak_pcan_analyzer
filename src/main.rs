@@ -15,6 +15,8 @@ mod dbc;
 mod export;
 mod filter;
 mod isotp;
+#[cfg(target_os = "windows")]
+mod plin;
 mod script_engine;
 mod session;
 mod state;
