@@ -57,6 +57,10 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
 
         ui.toggle_value(&mut app.script.show_window, "🐍 Python Script");
 
+        if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
+            ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");
+        }
+
         ui.separator();
 
         if ui.button("💾 Export Combined").clicked() {
@@ -106,7 +110,7 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         ui.add_space(32.0);
         ui.label(
         RichText::new(
-        "CAN 1, CAN 2, TX Generator, and Python Sequencer open as separate OS popup windows.\n\
+        "CAN 1, CAN 2, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
         Load an independent .dbc file inside each Trace window's toolbar.",
         )
         .color(AppColors::TEXT_MUTED),
@@ -282,7 +286,6 @@ ctx: &egui::Context,
             render_filter_sidebar(filter, dbc, channel, ui);
         });
     }
-
     egui::CentralPanel::default().show(ctx, |ui| {
         render_channel_table(channel, filter, stats, dbc, expanded_rows, ui);
     });

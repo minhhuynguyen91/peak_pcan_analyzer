@@ -10,9 +10,11 @@
 )]
 mod PCANBasic;
 
+mod cdd;
 mod dbc;
 mod export;
 mod filter;
+mod isotp;
 mod script_engine;
 mod session;
 mod state;
