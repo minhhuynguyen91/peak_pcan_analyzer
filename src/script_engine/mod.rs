@@ -188,6 +188,7 @@ pub struct ScriptController {
     pub active_idx: usize,
     pub next_untitled_idx: usize,
     pub show_window: bool,
+    pub show_help_window: bool,
 }
 
 impl Default for ScriptController {
@@ -197,6 +198,7 @@ impl Default for ScriptController {
             active_idx: 0,
             next_untitled_idx: 1,
             show_window: false,
+            show_help_window: false,
         }
     }
 }

@@ -56,6 +56,10 @@ pub(super) fn render_toolbar(
             if ui.button("💾 Save .py").clicked() {
                 save_active_script_with_dialog(script);
             }
+
+            if ui.button("❔ Help").clicked() {
+                script.show_help_window = true;
+            }
         });
 
         if let Some(active) = script.active_script() {
@@ -68,6 +72,105 @@ pub(super) fn render_toolbar(
         }
         ui.add_space(4.0);
     });
+}
+
+pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Context) {
+    if !script.show_help_window {
+        return;
+    }
+
+    let mut is_open = script.show_help_window;
+    egui::Window::new("Python Script Help")
+        .open(&mut is_open)
+        .resizable(true)
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(520.0)
+                .show(ui, |ui| {
+                    ui.heading("CAN commands");
+                    ui.label("The embedded interpreter exposes these application functions:");
+                    ui.add_space(6.0);
+
+                    egui::Grid::new("python_script_help_commands")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.monospace("send_can1(id, data)");
+                            ui.label("Send classic CAN on channel 1 (up to 8 bytes).");
+                            ui.end_row();
+
+                            ui.monospace("send_can2(id, data)");
+                            ui.label("Send classic CAN on channel 2 (up to 8 bytes).");
+                            ui.end_row();
+
+                            ui.monospace("send_fd1(id, data)");
+                            ui.label("Send CAN FD on channel 1 (up to 64 bytes).");
+                            ui.end_row();
+
+                            ui.monospace("send_fd2(id, data)");
+                            ui.label("Send CAN FD on channel 2 (up to 64 bytes).");
+                            ui.end_row();
+
+                            ui.monospace("sleep_ms(milliseconds)");
+                            ui.label(
+                                "Pause for the given time; Stop Script interrupts the wait.",
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label("For send functions, id is an integer CAN ID; values above 0x7FF use extended format.");
+                    ui.label("data must be a Python list of byte values from 0 to 255.");
+                    ui.label("Start hardware measurement before running a script.");
+
+                    ui.separator();
+                    ui.heading("Useful Python built-ins");
+                    egui::Grid::new("python_script_help_builtins")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.monospace("range([start,] stop[, step])");
+                            ui.label("Generate values for loops.");
+                            ui.end_row();
+
+                            ui.monospace("len(items), enumerate(items)");
+                            ui.label("Get a sequence length or iterate with indexes.");
+                            ui.end_row();
+
+                            ui.monospace("min(items), max(items), sum(items)");
+                            ui.label("Calculate simple values from a sequence.");
+                            ui.end_row();
+
+                            ui.monospace("abs(value), round(value)");
+                            ui.label("Absolute value and rounding.");
+                            ui.end_row();
+
+                            ui.monospace("int(value), float(value), str(value), bool(value)");
+                            ui.label("Convert between common Python types.");
+                            ui.end_row();
+
+                            ui.monospace("sorted(items), zip(a, b)");
+                            ui.label("Sort values or iterate over sequences together.");
+                            ui.end_row();
+
+                            ui.monospace("list(items), tuple(items)");
+                            ui.label("Create common sequence types.");
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label("Variables, if/else, for/while loops, functions, and list comprehensions are also supported.");
+                    ui.label("The Python standard library is not loaded; use sleep_ms() instead of time.sleep().");
+
+                    ui.separator();
+                    ui.label("Example:");
+                    ui.code(
+                        "values = [0x10, 0x20, 0x30]\nfor index, value in enumerate(values):\n    if value > 0x10:\n        send_can1(0x123, [index, value])\n    sleep_ms(100)",
+                    );
+                });
+        });
+    script.show_help_window = is_open;
 }
 
 fn load_scripts_with_dialog(script: &mut ScriptController) {

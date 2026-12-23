@@ -51,6 +51,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 &mut trigger_stop,
                 popup_ctx,
             );
+            toolbar::render_help_window(&mut app.script, popup_ctx);
             sidebar::render_script_list(&mut app.script, popup_ctx);
 
             if let Some(active) = app.script.active_script_mut() {
@@ -60,6 +61,9 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     );
 
     app.script.show_window = open;
+    if !open {
+        app.script.show_help_window = false;
+    }
     if trigger_start {
         if let Some(active) = app.script.active_script() {
             active.start(app.cmd_tx.clone());
