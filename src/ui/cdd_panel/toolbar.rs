@@ -21,7 +21,16 @@ pub(super) fn render_top_bar(
     egui::TopBottomPanel::top("diag_top_bar").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("📂 Load .cdd").clicked() {
+            let load_label = if diag.cdd_file_name.is_some() {
+                "📂 Replace .cdd"
+            } else {
+                "📂 Load .cdd"
+            };
+            if ui
+                .button(load_label)
+                .on_hover_text("One CDD per channel; loading another replaces this channel's CDD.")
+                .clicked()
+            {
                 load_cdd_with_dialog(diag, stats);
             }
 
@@ -135,8 +144,8 @@ fn load_cdd_with_dialog(diag: &mut DiagnosticsState, stats: &SharedStats) {
 }
 
 fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
-    diag.channel = db.transport.channel;
     diag.transport = db.transport.clone();
+    diag.transport.channel = diag.channel;
     diag.req_id = db.transport.req_can_id;
     diag.resp_id = db.transport.res_can_id;
     diag.req_id_input = format!("0x{:03X}", diag.req_id);
@@ -180,6 +189,7 @@ fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
 }
 
 fn unload_cdd(diag: &mut DiagnosticsState) {
+    let channel = diag.channel;
     diag.cdd_file_name = None;
     diag.cdd_file_path = None;
     diag.services.retain(|s| s.is_custom);
@@ -191,6 +201,7 @@ fn unload_cdd(diag: &mut DiagnosticsState) {
         .map(|first| first.request_hex.clone())
         .unwrap_or_default();
     diag.transport = CddTransportConfig::default();
+    diag.transport.channel = channel;
     diag.transport.use_can_fd = diag.is_fd;
     diag.active_req_sid = None;
     diag.active_service_idx = None;

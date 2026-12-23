@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -114,9 +115,16 @@ pub struct UdsLogEntry {
 #[derive(Clone, Debug)]
 pub struct DiagnosticsState {
     pub show_window: bool,
+    pub channel: u8,
+    pub log: Vec<UdsLogEntry>,
+    can1: ChannelDiagnosticsState,
+    can2: ChannelDiagnosticsState,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelDiagnosticsState {
     pub cdd_file_name: Option<String>,
     pub cdd_file_path: Option<PathBuf>,
-    pub channel: u8,
     pub req_id_input: String,
     pub resp_id_input: String,
     pub req_id: u32,
@@ -127,7 +135,6 @@ pub struct DiagnosticsState {
     pub selected_idx: usize,
     pub custom_pdu_input: String,
     pub services: Vec<UdsServiceEntry>,
-    pub log: Vec<UdsLogEntry>,
     pub transport: crate::cdd::CddTransportConfig,
     pub active_req_sid: Option<u8>,
     pub active_service_idx: Option<usize>,
@@ -138,13 +145,14 @@ pub struct DiagnosticsState {
     pub custom_dataset_hex: String,
 }
 
-impl Default for DiagnosticsState {
-    fn default() -> Self {
+impl ChannelDiagnosticsState {
+    fn new(channel: u8) -> Self {
+        let mut transport = crate::cdd::CddTransportConfig::default();
+        transport.channel = channel;
+
         Self {
-            show_window: false,
             cdd_file_name: None,
             cdd_file_path: None,
-            channel: 1,
             req_id_input: "0x7E0".to_string(),
             resp_id_input: "0x7E8".to_string(),
             req_id: 0x7E0,
@@ -155,8 +163,7 @@ impl Default for DiagnosticsState {
             selected_idx: 0,
             custom_pdu_input: String::new(),
             services: Vec::new(),
-            log: Vec::new(),
-            transport: crate::cdd::CddTransportConfig::default(),
+            transport,
             active_req_sid: None,
             active_service_idx: None,
             last_feedback: None,
@@ -168,7 +175,67 @@ impl Default for DiagnosticsState {
     }
 }
 
+impl Default for DiagnosticsState {
+    fn default() -> Self {
+        Self {
+            show_window: false,
+            channel: 1,
+            log: Vec::new(),
+            can1: ChannelDiagnosticsState::new(1),
+            can2: ChannelDiagnosticsState::new(2),
+        }
+    }
+}
+
 impl DiagnosticsState {
+    pub fn channel_state(&self, channel: u8) -> Option<&ChannelDiagnosticsState> {
+        match channel {
+            1 => Some(&self.can1),
+            2 => Some(&self.can2),
+            _ => None,
+        }
+    }
+
+    pub fn channel_state_mut(&mut self, channel: u8) -> Option<&mut ChannelDiagnosticsState> {
+        match channel {
+            1 => Some(&mut self.can1),
+            2 => Some(&mut self.can2),
+            _ => None,
+        }
+    }
+
+    pub fn push_log(&mut self, entry: UdsLogEntry) {
+        if self.log.len() >= 1_000 {
+            self.log.remove(0);
+        }
+        self.log.push(entry);
+    }
+}
+
+// Bind diagnostic UI field access to the currently selected channel.
+impl Deref for DiagnosticsState {
+    type Target = ChannelDiagnosticsState;
+
+    fn deref(&self) -> &Self::Target {
+        if self.channel == 1 {
+            &self.can1
+        } else {
+            &self.can2
+        }
+    }
+}
+
+impl DerefMut for DiagnosticsState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.channel == 1 {
+            &mut self.can1
+        } else {
+            &mut self.can2
+        }
+    }
+}
+
+impl ChannelDiagnosticsState {
     pub fn sync_ids_from_inputs(&mut self) {
         if let Some(id) = parse_hex_id(&self.req_id_input) {
             self.req_id = id;
@@ -177,13 +244,6 @@ impl DiagnosticsState {
             self.resp_id = id;
         }
         self.is_extended = self.req_id > 0x7FF || self.resp_id > 0x7FF;
-    }
-
-    pub fn push_log(&mut self, entry: UdsLogEntry) {
-        if self.log.len() >= 1_000 {
-            self.log.remove(0);
-        }
-        self.log.push(entry);
     }
 
     pub fn add_custom_service(&mut self, category: &str, name: &str, pdu: &[u8]) -> usize {
@@ -443,6 +503,28 @@ mod tests {
             status: None,
             is_custom: false,
         }
+    }
+
+    #[test]
+    fn diagnostics_cdd_state_is_independent_per_channel() {
+        let mut diag = DiagnosticsState::default();
+        diag.cdd_file_name = Some("engine.cdd".to_string());
+        diag.req_id = 0x700;
+        diag.services.push(sample_service("22 F1 90"));
+
+        diag.channel = 2;
+        assert_eq!(diag.cdd_file_name, None);
+        assert_eq!(diag.req_id, 0x7E0);
+        assert!(diag.services.is_empty());
+        assert_eq!(diag.transport.channel, 2);
+
+        diag.cdd_file_name = Some("body.cdd".to_string());
+        diag.req_id = 0x710;
+        diag.channel = 1;
+        assert_eq!(diag.cdd_file_name.as_deref(), Some("engine.cdd"));
+        assert_eq!(diag.req_id, 0x700);
+        assert_eq!(diag.services.len(), 1);
+        assert!(diag.channel_state(3).is_none());
     }
 
     #[test]

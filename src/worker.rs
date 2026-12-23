@@ -33,11 +33,14 @@ stats: &SharedStats,
         let Ok(diag) = stats.diagnostics.lock() else {
             return None;
         };
+        let Some(channel_diag) = diag.channel_state(channel) else {
+            return None;
+        };
         (
-        diag.channel == channel && diag.resp_id == id,
-        diag.req_id,
-        diag.is_extended,
-        diag.is_fd,
+            channel_diag.resp_id == id,
+            channel_diag.req_id,
+            channel_diag.is_extended,
+            channel_diag.is_fd,
         )
     };
 
@@ -49,7 +52,9 @@ stats: &SharedStats,
     if let Some(pdu) = isotp.on_rx_frame(data) {
         let (_is_pos, summary) = crate::isotp::decode_uds_response_summary(&pdu);
         if let Ok(mut diag) = stats.diagnostics.lock() {
-            diag.record_response_feedback(&pdu);
+            if let Some(channel_diag) = diag.channel_state_mut(channel) {
+                channel_diag.record_response_feedback(&pdu);
+            }
             diag.push_log(UdsLogEntry {
                 timestamp_sec: stats.elapsed_sec(),
                 channel,
