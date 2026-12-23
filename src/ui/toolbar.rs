@@ -19,7 +19,7 @@ pub fn render_toolbar(app: &mut PcanProFdApp, ctx: &egui::Context, is_running: b
 }
 
 fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.heading(RichText::new("PCAN-USB Pro FD — Analysis").strong());
         ui.separator();
 
@@ -149,7 +149,7 @@ fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
     let lin_bitrates = [1_000, 2_400, 4_800, 9_600, 10_400, 19_200, 20_000];
 
     ui.add_enabled_ui(!is_running, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut app.can1_enabled, RichText::new("Ch A").strong());
             egui::ComboBox::from_id_salt("channel1_protocol")
                 .selected_text(protocol_label(app.can1_protocol))

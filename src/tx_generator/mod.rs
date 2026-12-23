@@ -98,7 +98,7 @@ impl Default for ChannelTxList {
         Self {
             can1_entries: vec![TxMessageEntry::new(1, 1)],
             can2_entries: vec![TxMessageEntry::new(2, 1)],
-            show_tx_window: true,
+            show_tx_window: false,
         }
     }
 }
@@ -145,6 +145,11 @@ impl ChannelTxList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tx_generator_window_is_closed_by_default() {
+        assert!(!ChannelTxList::default().show_tx_window);
+    }
 
     #[test]
     fn parses_prefixed_and_plain_hex_bytes_together() {

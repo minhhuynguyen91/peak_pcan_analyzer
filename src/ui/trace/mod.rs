@@ -74,7 +74,7 @@ fn render_launcher_bar(
     dbc2_name: Option<&str>,
     ui: &mut egui::Ui,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Popup Windows:").strong());
 
         if ui

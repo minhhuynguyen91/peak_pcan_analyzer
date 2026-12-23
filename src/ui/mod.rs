@@ -40,8 +40,8 @@ impl Default for TraceUiState {
         Self {
             filter_can1: AnalysisFilter::default(),
             filter_can2: AnalysisFilter::default(),
-            show_can1_window: true,
-            show_can2_window: true,
+            show_can1_window: false,
+            show_can2_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
@@ -52,6 +52,19 @@ impl Default for TraceUiState {
             paused_frames_can1: None,
             paused_frames_can2: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_windows_are_closed_by_default() {
+        let state = TraceUiState::default();
+
+        assert!(!state.show_can1_window);
+        assert!(!state.show_can2_window);
     }
 }
 
