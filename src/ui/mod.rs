@@ -19,6 +19,23 @@ use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::script_engine::ScriptController;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GraphSignalSelection {
+    pub channel: u8,
+    pub id: u32,
+    pub is_extended: bool,
+    pub message_name: String,
+    pub signal_name: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct GraphWindowState {
+    pub id: u64,
+    pub title: String,
+    pub signal_search: String,
+    pub signals: Vec<GraphSignalSelection>,
+}
+
 pub struct TraceUiState {
     pub filter_can1: AnalysisFilter,
     pub filter_can2: AnalysisFilter,
@@ -33,6 +50,8 @@ pub struct TraceUiState {
     pub paused_can2: bool,
     pub paused_frames_can1: Option<Vec<TraceFrame>>,
     pub paused_frames_can2: Option<Vec<TraceFrame>>,
+    pub graph_windows: Vec<GraphWindowState>,
+    pub next_graph_window_id: u64,
 }
 
 impl Default for TraceUiState {
@@ -51,6 +70,8 @@ impl Default for TraceUiState {
             paused_can2: false,
             paused_frames_can1: None,
             paused_frames_can2: None,
+            graph_windows: Vec::new(),
+            next_graph_window_id: 1,
         }
     }
 }

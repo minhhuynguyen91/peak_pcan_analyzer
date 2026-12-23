@@ -10,12 +10,24 @@ use can_dbc::{
 struct DbcSignal {
     definition: Signal,
     extended_value_type: Option<SignalExtendedValueType>,
+    value_descriptions: Vec<(f64, String)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DecodedSignal {
     pub name: String,
     pub value: String,
+    pub numeric_value: f64,
+    pub value_description: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DbcSignalInfo {
+    pub id: u32,
+    pub is_extended: bool,
+    pub message_name: String,
+    pub signal_name: String,
+    pub unit: String,
 }
 
 #[derive(Default)]
@@ -55,6 +67,12 @@ impl DbcDatabase {
                     extended_value_type: dbc
                         .extended_value_type_for_signal(*msg.id(), signal.name())
                         .copied(),
+                    value_descriptions: dbc
+                        .value_descriptions_for_signal(*msg.id(), signal.name())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|description| (*description.id(), description.description().clone()))
+                        .collect(),
                 })
                 .collect();
             messages.push(((raw_id, is_ext), msg.name().to_string(), signals));
@@ -94,6 +112,30 @@ impl DbcDatabase {
         self.message_names
             .get(&(id, is_extended))
             .map(|s| s.as_str())
+    }
+
+    pub fn signal_catalog(&self) -> Vec<DbcSignalInfo> {
+        self.message_order
+            .iter()
+            .flat_map(|key| {
+                let Some(message_name) = self.message_names.get(key) else {
+                    return Vec::new();
+                };
+                let Some(signals) = self.message_signals.get(key) else {
+                    return Vec::new();
+                };
+                signals
+                    .iter()
+                    .map(|signal| DbcSignalInfo {
+                        id: key.0,
+                        is_extended: key.1,
+                        message_name: message_name.clone(),
+                        signal_name: signal.definition.name().clone(),
+                        unit: signal.definition.unit().clone(),
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub fn decode_signal_values(
@@ -171,17 +213,24 @@ fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
             }
         }
     };
-    let value = raw_value * signal.definition.factor + signal.definition.offset;
+    let numeric_value = raw_value * signal.definition.factor + signal.definition.offset;
+    let value_description = signal
+        .value_descriptions
+        .iter()
+        .find(|(id, _)| *id == raw_value)
+        .map(|(_, description)| description.clone());
     let unit = signal.definition.unit();
     let value = if unit.is_empty() {
-        format!("{value}")
+        format!("{numeric_value}")
     } else {
-        format!("{value} {unit}")
+        format!("{numeric_value} {unit}")
     };
 
     Some(DecodedSignal {
         name: signal.definition.name().clone(),
         value,
+        numeric_value,
+        value_description,
     })
 }
 
@@ -273,6 +322,7 @@ BO_ 291 TestMessage: 2 Node
                     &DbcSignal {
                         definition: signal.clone(),
                         extended_value_type: None,
+                        value_descriptions: Vec::new(),
                     },
                 )
                 .unwrap()
@@ -282,5 +332,77 @@ BO_ 291 TestMessage: 2 Node
         assert_eq!(decoded[0].value, "6 km/h");
         assert_eq!(decoded[1].value, "-1 C");
         assert_eq!(decoded[2].value, "10");
+    }
+
+    #[test]
+    fn decodes_signal_value_descriptions_for_graph_display() {
+        let dbc = Dbc::try_from(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 1 Node
+ SG_ Mode : 0|2@1+ (1,0) [0|3] "" Node
+VAL_ 291 Mode 0 "Off" 1 "On";
+"#,
+        )
+        .unwrap();
+        let message = &dbc.messages()[0];
+        let signal = &message.signals()[0];
+        let value_descriptions = dbc
+            .value_descriptions_for_signal(*message.id(), signal.name())
+            .unwrap()
+            .iter()
+            .map(|description| (*description.id(), description.description().clone()))
+            .collect();
+
+        let decoded = decode_signal(
+            &[1],
+            &DbcSignal {
+                definition: signal.clone(),
+                extended_value_type: None,
+                value_descriptions,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(decoded.numeric_value, 1.0);
+        assert_eq!(decoded.value_description.as_deref(), Some("On"));
+    }
+
+    #[test]
+    fn signal_catalog_contains_message_signal_and_unit() {
+        let dbc = Dbc::try_from(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 1 Node
+ SG_ Speed : 0|8@1+ (0.5,0) [0|127.5] "km/h" Node
+"#,
+        )
+        .unwrap();
+        let message = &dbc.messages()[0];
+        let signals = message
+            .signals()
+            .iter()
+            .map(|signal| DbcSignal {
+                definition: signal.clone(),
+                extended_value_type: None,
+                value_descriptions: Vec::new(),
+            })
+            .collect();
+        let mut database = DbcDatabase::default();
+        database.insert_message((291, false), message.name().clone(), signals);
+
+        let catalog = database.signal_catalog();
+
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, 291);
+        assert_eq!(catalog[0].message_name, "TestMessage");
+        assert_eq!(catalog[0].signal_name, "Speed");
+        assert_eq!(catalog[0].unit, "km/h");
     }
 }

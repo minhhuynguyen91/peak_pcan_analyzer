@@ -1,4 +1,5 @@
 mod filter_sidebar;
+mod graph;
 mod table;
 mod toolbar;
 
@@ -62,6 +63,14 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
             Arc::clone(&app.trace_ui),
         );
     }
+
+    graph::render_graph_windows(
+        &ctx,
+        Arc::clone(&app.stats),
+        Arc::clone(&app.trace_ui),
+        dark_mode,
+        app.stats.is_running.load(Ordering::Relaxed),
+    );
 }
 
 fn render_launcher_bar(
@@ -113,6 +122,12 @@ fn render_launcher_bar(
             ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");
         }
 
+        if ui.button("📈 Add Graph").clicked() {
+            if let Ok(mut trace_guard) = app.trace_ui.lock() {
+                graph::add_graph_window(&mut trace_guard);
+            }
+        }
+
         ui.separator();
 
         if ui.button("💾 Export Combined").clicked() {
@@ -148,7 +163,7 @@ fn render_popup_hint(ui: &mut egui::Ui) {
         ui.add_space(32.0);
         ui.label(
             RichText::new(
-                "Channel traces, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
+                "Channel traces, signal graphs, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
                 Load an independent .dbc file in CAN trace windows.",
             )
             .color(AppColors::TEXT_MUTED),

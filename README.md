@@ -11,6 +11,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - LIN capture uses monitor-only mode, with an independently selectable baud rate (default `19,200 bit/s`).
   - Separate native OS popup windows show the selected protocol, including LIN frame IDs and payloads; DBC decoding applies to CAN only.
   - Load an independent Vector `.dbc` database per CAN channel to resolve symbolic message names.
+  - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists.
   - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
 - **Interactive Generator (`📡 TX Generator (IG)`):**
@@ -44,7 +45,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
 3. **Connect & Measure:**
    - Enable Ch A and/or Ch B, choose CAN / CAN FD or LIN, and click **`⚡ Start`**.
    - LIN channels capture only; TX Generator and UDS transmission remain CAN-only.
-   - Use **`Popup Windows`** to open the channel traces, **TX Generator (IG)**, or **Python Script**.
+   - Use **`Popup Windows`** to open channel traces, add signal graph windows, or open the **TX Generator (IG)** and **Python Script**.
 
 *(Troubleshooting tip: If a red LED flickers on your PCAN-USB Pro FD and `CAN Error` rows appear in the trace, verify 120 Ω bus termination, `CAN_H`/`CAN_L` wiring, and whether your target ECU expects Classic CAN (`FD` unchecked) or CAN FD.)*
 
