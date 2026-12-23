@@ -30,15 +30,132 @@ impl MessagePattern {
     }
 }
 
+#[vm::pymodule]
+mod can_utils {
+    use super::vm;
+    use vm::VirtualMachine;
+
+    #[pyfunction]
+    fn crc8(data: Vec<u8>) -> u8 {
+        let mut crc = 0u8;
+        for byte in data {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc & 0x80 != 0 {
+                    (crc << 1) ^ 0x07
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    #[pyfunction]
+    fn crc16(data: Vec<u8>) -> u16 {
+        let mut crc = 0xFFFFu16;
+        for byte in data {
+            crc ^= (byte as u16) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    #[pyfunction]
+    fn crc32(data: Vec<u8>) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn is_little_endian(byteorder: &str, vm: &VirtualMachine) -> vm::PyResult<bool> {
+        match byteorder {
+            "little" => Ok(true),
+            "big" => Ok(false),
+            _ => Err(vm.new_value_error("byteorder must be either 'little' or 'big'".to_string())),
+        }
+    }
+
+    #[pyfunction]
+    fn pack_u16(value: u16, byteorder: String, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+        if is_little_endian(&byteorder, vm)? {
+            Ok(value.to_le_bytes().to_vec())
+        } else {
+            Ok(value.to_be_bytes().to_vec())
+        }
+    }
+
+    #[pyfunction]
+    fn unpack_u16(data: Vec<u8>, byteorder: String, vm: &VirtualMachine) -> vm::PyResult<u16> {
+        let bytes: [u8; 2] = data
+            .try_into()
+            .map_err(|_| vm.new_value_error("unpack_u16 requires exactly 2 bytes".to_string()))?;
+        Ok(if is_little_endian(&byteorder, vm)? {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    }
+
+    #[pyfunction]
+    fn pack_u32(value: u32, byteorder: String, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+        if is_little_endian(&byteorder, vm)? {
+            Ok(value.to_le_bytes().to_vec())
+        } else {
+            Ok(value.to_be_bytes().to_vec())
+        }
+    }
+
+    #[pyfunction]
+    fn unpack_u32(data: Vec<u8>, byteorder: String, vm: &VirtualMachine) -> vm::PyResult<u32> {
+        let bytes: [u8; 4] = data
+            .try_into()
+            .map_err(|_| vm.new_value_error("unpack_u32 requires exactly 4 bytes".to_string()))?;
+        Ok(if is_little_endian(&byteorder, vm)? {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    }
+}
+
 macro_rules! python_error_message {
-    ($vm:expr, $exc:expr) => {{
+    ($vm:expr, $exc:expr, $import_paths:expr) => {{
         let mut error = String::new();
         let _ = $vm.write_exception(&mut error, &$exc);
-        format!("Python Error:\n{error}")
+        let mut message = format!("Python Error:\n{error}");
+        if error.contains("ModuleNotFoundError") || error.contains("ImportError") {
+            message.push_str(&format!(
+                "\nImport help: .py helpers are searched in these sys.path folders: {}. \
+                 C-extension packages (including numpy and cantools C backends) are not supported \
+                 by the embedded VM; use can_utils or standard-library modules such as struct, \
+                 json, math, and time.",
+                $import_paths
+            ));
+        }
+        message
     }};
 }
 
 const DEFAULT_SCRIPT_CODE: &str = r#"# Python Test Script for CAN 1 & CAN 2
+# Standard library examples: import json, struct, time, math
+# Local .py helpers are searched next to this script and in ./scripts/libs.
+# Native CAN helpers are available with: import can_utils
 # Built-in functions:
 #   send_can1(id, [b0, b1, ...])
 #   send_can2(id, [b0, b1, ...])
@@ -92,6 +209,7 @@ impl ScriptEntry {
         let is_running = Arc::clone(&self.is_running);
         let stop_flag = Arc::clone(&self.stop_flag);
         let status = Arc::clone(&self.last_status);
+        let script_path = self.path.clone();
         let callback_active = Arc::new(AtomicBool::new(false));
 
         stop_flag.store(false, Ordering::Relaxed);
@@ -102,7 +220,25 @@ impl ScriptEntry {
 
         thread::spawn(move || {
             let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
-            let interp = Interpreter::without_stdlib(Default::default());
+            let mut settings = vm::Settings::default();
+            if let Some(parent) = script_path.as_deref().and_then(|path| path.parent()) {
+                if !parent.as_os_str().is_empty() {
+                    settings
+                        .path_list
+                        .push(parent.to_string_lossy().into_owned());
+                }
+            }
+            settings.path_list.push(
+                PathBuf::from("./scripts/libs")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let import_path_hint = settings.path_list.join(", ");
+            let interp = Interpreter::with_init(settings, |vm| {
+                vm.add_native_modules(rustpython_stdlib::get_module_inits());
+                vm.add_frozen(rustpython_pylib::FROZEN_STDLIB);
+                vm.add_native_module("can_utils", Box::new(can_utils::make_module));
+            });
 
             let result_msg = interp.enter(|vm| {
                 let scope = vm.new_scope_with_builtins();
@@ -204,18 +340,18 @@ impl ScriptEntry {
                 );
                 let bus_module = vm.new_module("bus", vm.ctx.new_dict(), None);
                 if let Err(exc) = bus_module.set_attr("on_message", on_message, vm) {
-                    return python_error_message!(vm, exc);
+                    return python_error_message!(vm, exc, &import_path_hint);
                 }
                 let bus_object: PyObjectRef = bus_module.into();
                 let sys_modules = match vm.sys_module.get_attr("modules", vm) {
                     Ok(sys_modules) => sys_modules,
-                    Err(exc) => return python_error_message!(vm, exc),
+                    Err(exc) => return python_error_message!(vm, exc, &import_path_hint),
                 };
                 if let Err(exc) = sys_modules.set_item("bus", bus_object.clone(), vm) {
-                    return python_error_message!(vm, exc);
+                    return python_error_message!(vm, exc, &import_path_hint);
                 }
                 if let Err(exc) = scope.globals.set_item("bus", bus_object, vm) {
-                    return python_error_message!(vm, exc);
+                    return python_error_message!(vm, exc, &import_path_hint);
                 }
 
                 let message_class_code = r#"
@@ -225,17 +361,20 @@ class _CANMessage:
         self.dlc = dlc
         self.data = data
         self.channel = channel
+
+    def byte(self, index):
+        return self.data[index]
 "#;
                 if let Err(exc) = vm.run_code_string(
                     scope.clone(),
                     message_class_code,
                     "<CAN message type>".to_string(),
                 ) {
-                    return python_error_message!(vm, exc);
+                    return python_error_message!(vm, exc, &import_path_hint);
                 }
                 let message_class = match scope.globals.get_item("_CANMessage", vm) {
                     Ok(message_class) => message_class,
-                    Err(exc) => return python_error_message!(vm, exc),
+                    Err(exc) => return python_error_message!(vm, exc, &import_path_hint),
                 };
 
                 let sleep_cancel = Arc::clone(&stop_flag);
@@ -261,7 +400,7 @@ class _CANMessage:
                     .unwrap();
 
                 match vm.run_code_string(scope, &script, script_name) {
-                    Err(exc) => python_error_message!(vm, exc),
+                    Err(exc) => python_error_message!(vm, exc, &import_path_hint),
                     Ok(_) => {
                         let handler_count = callbacks.borrow().len();
                         if handler_count == 0 {
@@ -310,7 +449,8 @@ class _CANMessage:
                                         Ok(message_object) => message_object,
                                         Err(exc) => {
                                             if let Ok(mut current_status) = status.lock() {
-                                                *current_status = python_error_message!(vm, exc);
+                                                *current_status =
+                                                    python_error_message!(vm, exc, &import_path_hint);
                                             }
                                             continue;
                                         }
@@ -323,7 +463,8 @@ class _CANMessage:
                                         callback_active_for_bus.store(false, Ordering::Relaxed);
                                         if let Err(exc) = result {
                                             if let Ok(mut current_status) = status.lock() {
-                                                *current_status = python_error_message!(vm, exc);
+                                                *current_status =
+                                                    python_error_message!(vm, exc, &import_path_hint);
                                             }
                                         }
                                     }
@@ -496,7 +637,118 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        panic!("script status did not contain {expected:?}");
+        let actual = script.last_status.lock().unwrap().clone();
+        panic!("script status did not contain {expected:?}; current status: {actual}");
+    }
+
+    #[test]
+    fn imports_stdlib_and_can_utils() {
+        let script = ScriptEntry::new(
+            "stdlib_test.py",
+            None,
+            r#"
+import json
+import struct
+import can_utils
+
+value = {"id": 0x123, "data": [0x12, 0x34]}
+assert json.loads(json.dumps(value)) == value
+assert struct.unpack("<H", struct.pack("<H", 0x1234))[0] == 0x1234
+assert can_utils.crc8([0x01]) == 0x07
+assert can_utils.crc16(b"123456789") == 0x29B1
+assert can_utils.crc32(b"123456789") == 0xCBF43926
+assert can_utils.pack_u16(0x1234, "little") == b"\x34\x12"
+assert can_utils.unpack_u16(b"\x34\x12", "little") == 0x1234
+assert can_utils.pack_u32(0x12345678, "big") == b"\x12\x34\x56\x78"
+assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::new(SharedStats::default()));
+
+        wait_for_status(&script, "Finished successfully");
+    }
+
+    #[test]
+    fn imports_helper_from_script_directory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pcan_script_import_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir(&directory).unwrap();
+        let helper_path = directory.join("local_helper.py");
+        let script_path = directory.join("main.py");
+        fs::write(&helper_path, "VALUE = 42\n").unwrap();
+        let code = "import local_helper\nassert local_helper.VALUE == 42\n";
+        fs::write(&script_path, code).unwrap();
+
+        let script = ScriptEntry::new("main.py", Some(script_path.clone()), code);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::new(SharedStats::default()));
+        wait_for_status(&script, "Finished successfully");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_import_error_explains_search_paths_and_extension_limits() {
+        let script = ScriptEntry::new(
+            "missing_import.py",
+            Some(PathBuf::from("script_folder/missing_import.py")),
+            "import unavailable_helper\n",
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::new(SharedStats::default()));
+
+        wait_for_status(&script, "Import help:");
+        let status = script.last_status.lock().unwrap().clone();
+        assert!(status.contains("script_folder"));
+        assert!(status.contains("./scripts/libs"));
+        assert!(status.contains("C-extension packages"));
+        assert!(status.contains("can_utils"));
+    }
+
+    #[test]
+    fn message_byte_helper_returns_indexed_payload_byte() {
+        let script = ScriptEntry::new(
+            "message_byte.py",
+            None,
+            r#"
+import bus
+
+@bus.on_message(0x123)
+def handle_message(message):
+    if message.byte(1) != 0xAB:
+        raise RuntimeError("message.byte returned the wrong value")
+    raise RuntimeError("message.byte verified")
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::clone(&stats));
+
+        wait_for_status(&script, "Listening for CAN messages");
+        stats
+            .publish_script_message(CanMessage {
+                id: 0x123,
+                dlc: 2,
+                data: vec![0x11, 0xAB],
+                channel: 1,
+            })
+            .unwrap();
+        wait_for_status(&script, "message.byte verified");
+        script.stop();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.is_running.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                     ui.code(
                         "@bus.on_message(0x100)\ndef on_status(message):\n    if message.dlc > 0:\n        first_byte = message.data[0]",
                     );
-                    ui.label("Handlers receive message.id, message.dlc, message.data, and message.channel.");
+                    ui.label("Handlers receive message.id, message.dlc, message.data, and message.channel; message.byte(index) returns one payload byte.");
                     ui.label("After setup, scripts with handlers listen until Stop Script. Handlers are receive-only; CAN transmit functions are disabled inside them.");
 
                     ui.separator();
@@ -171,7 +171,19 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
 
                     ui.add_space(6.0);
                     ui.label("Variables, if/else, for/while loops, functions, and list comprehensions are also supported.");
-                    ui.label("The Python standard library is not loaded; use sleep_ms() instead of time.sleep().");
+                    ui.separator();
+                    ui.heading("Standard library and local helpers");
+                    ui.label("The embedded Python standard library is available, including json, struct, time, and math. sleep_ms() is interruptible by Stop Script; time.sleep() is not.");
+                    ui.label("Imports search the loaded script's folder and ./scripts/libs (relative to the app's working directory). Put shared .py helpers in scripts/libs.");
+                    ui.label("C-extension packages (such as numpy or cantools C backends) are not supported by the embedded VM.");
+
+                    ui.separator();
+                    ui.heading("Native CAN utilities");
+                    ui.label("Import can_utils for CRC and integer byte-packing helpers. CRC defaults: CRC-8/SMBUS (poly 0x07, init 0), CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), and CRC-32/ISO-HDLC.");
+                    ui.code(
+                        "import can_utils\ncrc = can_utils.crc8([0x12, 0x34])\npayload = can_utils.pack_u16(0x1234, \"little\")\nvalue = can_utils.unpack_u16(payload, \"little\")",
+                    );
+                    ui.label("can_utils also provides crc16(data), crc32(data), pack_u32(value, byteorder), and unpack_u32(data, byteorder). byteorder is 'little' or 'big'.");
 
                     ui.separator();
                     ui.label("Receive-only example (transforms the payload locally; does not transmit):");
