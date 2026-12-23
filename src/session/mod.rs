@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
-use crate::state::ChannelProtocol;
+use crate::state::{ChannelProtocol, TesterPresentConfig, UdsAddressing};
 use crate::tx_generator::ChannelTxList;
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
 
@@ -38,6 +38,14 @@ pub struct SessionConfig {
     pub cdd_can1_path: Option<PathBuf>,
     #[serde(default)]
     pub cdd_can2_path: Option<PathBuf>,
+    #[serde(default)]
+    pub uds_addressing_can1: UdsAddressing,
+    #[serde(default)]
+    pub uds_addressing_can2: UdsAddressing,
+    #[serde(default)]
+    pub tester_present_can1: TesterPresentConfig,
+    #[serde(default)]
+    pub tester_present_can2: TesterPresentConfig,
     #[serde(default)]
     pub dbc_can1_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -93,6 +101,18 @@ impl SessionConfig {
             cdd_can2_path: diagnostics
                 .channel_state(2)
                 .and_then(|state| state.cdd_file_path.clone()),
+            uds_addressing_can1: diagnostics
+                .channel_state(1)
+                .map_or(UdsAddressing::default(), |state| state.uds_addressing),
+            uds_addressing_can2: diagnostics
+                .channel_state(2)
+                .map_or(UdsAddressing::default(), |state| state.uds_addressing),
+            tester_present_can1: diagnostics
+                .channel_state(1)
+                .map_or_else(TesterPresentConfig::default, |state| state.tester_present),
+            tester_present_can2: diagnostics
+                .channel_state(2)
+                .map_or_else(TesterPresentConfig::default, |state| state.tester_present),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             filter_can1: ui_guard.filter_can1.clone(),
@@ -129,6 +149,10 @@ impl SessionConfig {
     pub fn apply_to_app(self, app: &mut PcanProFdApp) -> Result<(), String> {
         let cdd_can1_path = self.cdd_can1_path;
         let cdd_can2_path = self.cdd_can2_path;
+        let uds_addressing_can1 = self.uds_addressing_can1;
+        let uds_addressing_can2 = self.uds_addressing_can2;
+        let tester_present_can1 = self.tester_present_can1;
+        let tester_present_can2 = self.tester_present_can2;
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -211,6 +235,14 @@ impl SessionConfig {
             .map_err(|_| "Diagnostics state lock is poisoned".to_string())?;
         restore_channel_cdd(&mut diagnostics, 1, cdd_can1_path, &mut cdd_errors);
         restore_channel_cdd(&mut diagnostics, 2, cdd_can2_path, &mut cdd_errors);
+        if let Some(state) = diagnostics.channel_state_mut(1) {
+            state.uds_addressing = uds_addressing_can1;
+            state.tester_present = tester_present_can1;
+        }
+        if let Some(state) = diagnostics.channel_state_mut(2) {
+            state.uds_addressing = uds_addressing_can2;
+            state.tester_present = tester_present_can2;
+        }
         drop(diagnostics);
 
         app.script.show_window = self.show_script_window;
@@ -281,6 +313,15 @@ mod tests {
             dbc_can2_path: Some(PathBuf::from("/tmp/can2/network.dbc")),
             cdd_can1_path: Some(PathBuf::from("/tmp/can1/engine.cdd")),
             cdd_can2_path: Some(PathBuf::from("/tmp/can2/body.cdd")),
+            uds_addressing_can1: UdsAddressing::Functional,
+            uds_addressing_can2: UdsAddressing::Physical,
+            tester_present_can1: TesterPresentConfig {
+                enabled: true,
+                addressing: UdsAddressing::Functional,
+                subfunction: crate::state::TesterPresentSubfunction::SuppressPositiveResponse,
+                interval_ms: 1_500,
+            },
+            tester_present_can2: TesterPresentConfig::default(),
             dbc_can1_paths: vec![
                 PathBuf::from("/tmp/can1/first.dbc"),
                 PathBuf::from("/tmp/can1/second.dbc"),
@@ -319,6 +360,10 @@ mod tests {
         assert_eq!(loaded.dbc_can2_path, cfg.dbc_can2_path);
         assert_eq!(loaded.cdd_can1_path, cfg.cdd_can1_path);
         assert_eq!(loaded.cdd_can2_path, cfg.cdd_can2_path);
+        assert_eq!(loaded.uds_addressing_can1, cfg.uds_addressing_can1);
+        assert_eq!(loaded.uds_addressing_can2, cfg.uds_addressing_can2);
+        assert_eq!(loaded.tester_present_can1, cfg.tester_present_can1);
+        assert_eq!(loaded.tester_present_can2, cfg.tester_present_can2);
         assert_eq!(loaded.graph_windows, cfg.graph_windows);
         assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
         assert_eq!(loaded.can2_protocol, cfg.can2_protocol);
@@ -336,6 +381,10 @@ mod tests {
         legacy_object.remove("lin2_bitrate");
         legacy_object.remove("cdd_can1_path");
         legacy_object.remove("cdd_can2_path");
+        legacy_object.remove("uds_addressing_can1");
+        legacy_object.remove("uds_addressing_can2");
+        legacy_object.remove("tester_present_can1");
+        legacy_object.remove("tester_present_can2");
         legacy_object.remove("graph_windows");
         let legacy: SessionConfig = serde_json::from_value(legacy_json).unwrap();
         assert!(legacy.dbc_can1_paths.is_empty());
@@ -348,6 +397,10 @@ mod tests {
         assert_eq!(legacy.lin2_bitrate, 19_200);
         assert_eq!(legacy.cdd_can1_path, None);
         assert_eq!(legacy.cdd_can2_path, None);
+        assert_eq!(legacy.uds_addressing_can1, UdsAddressing::Physical);
+        assert_eq!(legacy.uds_addressing_can2, UdsAddressing::Physical);
+        assert_eq!(legacy.tester_present_can1, TesterPresentConfig::default());
+        assert_eq!(legacy.tester_present_can2, TesterPresentConfig::default());
         assert!(legacy.graph_windows.is_empty());
     }
 
@@ -387,11 +440,19 @@ mod tests {
             let mut diagnostics = stats.diagnostics.lock().unwrap();
             diagnostics.channel_state_mut(1).unwrap().cdd_file_path = Some(cdd_path.clone());
             diagnostics.channel_state_mut(2).unwrap().cdd_file_path = Some(cdd_path.clone());
+            diagnostics.channel_state_mut(1).unwrap().uds_addressing = UdsAddressing::Functional;
+            diagnostics.channel_state_mut(1).unwrap().tester_present = TesterPresentConfig {
+                enabled: true,
+                interval_ms: 1_000,
+                ..Default::default()
+            };
         }
 
         let config = SessionConfig::from_app(&app);
         assert_eq!(config.cdd_can1_path, Some(cdd_path.clone()));
         assert_eq!(config.cdd_can2_path, Some(cdd_path.clone()));
+        assert_eq!(config.uds_addressing_can1, UdsAddressing::Functional);
+        assert!(config.tester_present_can1.enabled);
         assert_eq!(config.graph_windows.len(), 1);
         assert_eq!(config.graph_windows[0].title, "Powertrain");
 
@@ -414,6 +475,11 @@ mod tests {
             Some(cdd_path.clone())
         );
         assert_eq!(diagnostics.channel_state(1).unwrap().transport.channel, 1);
+        assert_eq!(
+            diagnostics.channel_state(1).unwrap().uds_addressing,
+            UdsAddressing::Functional
+        );
+        assert!(diagnostics.channel_state(1).unwrap().tester_present.enabled);
         assert_eq!(
             diagnostics.channel_state(2).unwrap().cdd_file_path,
             Some(cdd_path.clone())

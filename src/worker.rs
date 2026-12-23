@@ -1,8 +1,114 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
 use crate::state::{SharedStats, UdsLogEntry, WorkerCommand};
+
+struct TesterPresentTransmission {
+    channel: u8,
+    can_id: u32,
+    is_extended: bool,
+    is_fd: bool,
+    pdu: Vec<u8>,
+    transport: crate::cdd::CddTransportConfig,
+}
+
+struct TesterPresentSchedule {
+    config: crate::state::TesterPresentConfig,
+    next_send: Instant,
+}
+
+fn collect_due_tester_present(
+    stats: &SharedStats,
+    active_channels: [bool; 2],
+    schedules: &mut [Option<TesterPresentSchedule>; 2],
+    now: Instant,
+) -> Vec<TesterPresentTransmission> {
+    let Ok(diagnostics) = stats.diagnostics.lock() else {
+        stats.set_error(Some(
+            "Unable to read Tester Present settings: diagnostics state lock is poisoned."
+                .to_string(),
+        ));
+        return Vec::new();
+    };
+
+    let mut due = Vec::new();
+    for (index, channel) in [1, 2].into_iter().enumerate() {
+        let Some(channel_state) = diagnostics.channel_state(channel) else {
+            schedules[index] = None;
+            continue;
+        };
+        let config = channel_state.tester_present;
+        if !active_channels[index] || !config.enabled {
+            schedules[index] = None;
+            continue;
+        }
+
+        let interval = Duration::from_millis(u64::from(config.interval_ms.max(1)));
+        let is_due = match &schedules[index] {
+            Some(schedule) if schedule.config == config => now >= schedule.next_send,
+            _ => {
+                schedules[index] = Some(TesterPresentSchedule {
+                    config,
+                    next_send: now + interval,
+                });
+                false
+            }
+        };
+        if !is_due {
+            continue;
+        }
+
+        schedules[index] = Some(TesterPresentSchedule {
+            config,
+            next_send: now + interval,
+        });
+        let can_id = match config.addressing {
+            crate::state::UdsAddressing::Physical => channel_state.req_id,
+            crate::state::UdsAddressing::Functional => channel_state.transport.func_can_id,
+        };
+        let is_extended = match config.addressing {
+            crate::state::UdsAddressing::Physical => channel_state.is_extended,
+            crate::state::UdsAddressing::Functional => can_id > 0x7FF,
+        };
+        let mut transport = channel_state.transport.clone();
+        transport.channel = channel;
+        due.push(TesterPresentTransmission {
+            channel,
+            can_id,
+            is_extended,
+            is_fd: channel_state.is_fd,
+            pdu: vec![
+                0x3E,
+                match config.subfunction {
+                    crate::state::TesterPresentSubfunction::Standard => 0x00,
+                    crate::state::TesterPresentSubfunction::SuppressPositiveResponse => 0x80,
+                },
+            ],
+            transport,
+        });
+    }
+    due
+}
+
+fn record_uds_request(stats: &SharedStats, channel: u8, can_id: u32, pdu: &[u8]) {
+    let summary = crate::state::decode_uds_summary(pdu, true);
+    let Ok(mut diagnostics) = stats.diagnostics.lock() else {
+        stats.set_error(Some(
+            "Unable to log UDS request: diagnostics state lock is poisoned.".to_string(),
+        ));
+        return;
+    };
+    diagnostics.push_log(UdsLogEntry {
+        timestamp_sec: stats.elapsed_sec(),
+        channel,
+        is_request: true,
+        can_id,
+        pdu: pdu.to_vec(),
+        summary,
+    });
+}
 
 pub fn spawn_can_worker(
 cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
@@ -89,14 +195,12 @@ mod windows_pcan {
 
     use tokio::sync::mpsc;
 
-    use super::handle_rx_uds_check;
+    use super::{collect_due_tester_present, handle_rx_uds_check, record_uds_request};
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
-    use crate::state::{
-        decode_uds_summary, CanMessage, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
-    };
     use crate::pcan_basic as pcan;
     use crate::plin::{LinManager, LinReceivedMessage};
+    use crate::state::{CanMessage, ChannelProtocol, SharedStats, WorkerCommand};
 
     const CH1_HANDLE: u16 = pcan::PCAN_USBBUS1 as u16;
     const CH2_HANDLE: u16 = pcan::PCAN_USBBUS2 as u16;
@@ -114,6 +218,7 @@ mod windows_pcan {
         let mut lin1_hardware = None;
         let mut lin2_hardware = None;
         let mut isotp = IsoTpReassembler::default();
+        let mut tester_present_schedules = [None, None];
 
         loop {
             if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
@@ -141,6 +246,29 @@ mod windows_pcan {
                     }
                 }
 
+                let tester_present_requests = collect_due_tester_present(
+                    &stats,
+                    [ch1_open, ch2_open],
+                    &mut tester_present_schedules,
+                    Instant::now(),
+                );
+                for request in tester_present_requests {
+                    if let Some(handle) = can_handle(request.channel, ch1_open, ch2_open) {
+                        record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
+                        for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
+                            send_fd_frame(
+                                handle,
+                                request.channel,
+                                request.can_id,
+                                request.is_extended,
+                                request.is_fd,
+                                &frame,
+                                &stats,
+                            );
+                        }
+                    }
+                }
+
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
@@ -152,6 +280,7 @@ mod windows_pcan {
                                 lin1_hardware = None;
                                 lin2_hardware = None;
                                 lin_manager = None;
+                                tester_present_schedules = [None, None];
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
@@ -180,17 +309,7 @@ mod windows_pcan {
                                     report_channel_not_can(channel, &stats);
                                     continue;
                                 };
-                                let summary = decode_uds_summary(&pdu, true);
-                                if let Ok(mut diag) = stats.diagnostics.lock() {
-                                    diag.push_log(UdsLogEntry {
-                                        timestamp_sec: stats.elapsed_sec(),
-                                        channel,
-                                        is_request: true,
-                                        can_id: req_id,
-                                        pdu: pdu.clone(),
-                                        summary,
-                                    });
-                                }
+                                record_uds_request(&stats, channel, req_id, &pdu);
                                 for seg in build_isotp_tx_frames(&pdu, &transport) {
                                     send_fd_frame(handle, channel, req_id, is_extended, is_fd, &seg, &stats);
                                 }
@@ -496,26 +615,26 @@ mod windows_pcan {
 // =========================================================================
 #[cfg(not(target_os = "windows"))]
 mod unix_automotive {
-    use std::sync::{atomic::Ordering, Arc};
-    use std::time::{Duration, Instant};
+    use super::{collect_due_tester_present, handle_rx_uds_check, record_uds_request};
+    use crate::filter::{CanErrorDetail, TraceFrame};
+    use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
+    use crate::state::CanMessage;
+    use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
     use automotive::{
         adapters::get_adapter,
         can::{AsyncCanAdapter, Frame, Identifier},
     };
+    use std::sync::{atomic::Ordering, Arc};
+    use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
-    use super::handle_rx_uds_check;
-    use crate::state::CanMessage;
-    use crate::filter::{CanErrorDetail, TraceFrame};
-    use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
-    use crate::state::{
-        decode_uds_summary, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
-    };
     pub async fn automotive_worker_loop(
         mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
         stats: Arc<SharedStats>,
-    )  {
+    ) {
         let mut active_adapter: Option<AsyncCanAdapter> = None;
+        let mut active_channels = [false, false];
         let mut isotp = IsoTpReassembler::default();
+        let mut tester_present_schedules = [None, None];
         loop {
             if let Some(adapter) = active_adapter.as_mut() {
                 let due_frames = stats
@@ -526,11 +645,34 @@ mod unix_automotive {
                 for (ch, id, is_ext, is_fd, data) in due_frames {
                     send_unix_frame(adapter, ch, id, is_ext, is_fd, &data, &stats).await;
                 }
+                let tester_present_requests = collect_due_tester_present(
+                    &stats,
+                    active_channels,
+                    &mut tester_present_schedules,
+                    Instant::now(),
+                );
+                for request in tester_present_requests {
+                    record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
+                    for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
+                        send_unix_frame(
+                            adapter,
+                            request.channel,
+                            request.can_id,
+                            request.is_extended,
+                            request.is_fd,
+                            &frame,
+                            &stats,
+                        )
+                        .await;
+                    }
+                }
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             WorkerCommand::StopMeasurement => {
                                 active_adapter = None;
+                                active_channels = [false, false];
+                                tester_present_schedules = [None, None];
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
@@ -542,17 +684,7 @@ mod unix_automotive {
                                 send_unix_frame(adapter, channel, id, is_extended, is_fd, &data, &stats).await;
                             }
                             WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, pdu, transport } => {
-                                let summary = decode_uds_summary(&pdu, true);
-                                if let Ok(mut diag) = stats.diagnostics.lock() {
-                                    diag.push_log(UdsLogEntry {
-                                        timestamp_sec: stats.elapsed_sec(),
-                                        channel,
-                                        is_request: true,
-                                        can_id: req_id,
-                                        pdu: pdu.clone(),
-                                        summary,
-                                    });
-                                }
+                                record_uds_request(&stats, channel, req_id, &pdu);
                                 for seg in build_isotp_tx_frames(&pdu, &transport) {
                                     send_unix_frame(adapter, channel, req_id, is_extended, is_fd, &seg, &stats).await;
                                 }
@@ -633,6 +765,8 @@ mod unix_automotive {
                         Ok(adapter) => {
                             stats.reset_counters();
                             stats.is_running.store(true, Ordering::Relaxed);
+                            active_channels = [can1_enabled, can2_enabled];
+                            tester_present_schedules = [None, None];
                             active_adapter = Some(adapter);
                         }
                         Err(err) => {
@@ -696,6 +830,96 @@ mod unix_automotive {
                 },
                 ));
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::state::{TesterPresentConfig, TesterPresentSubfunction, UdsAddressing};
+
+        #[test]
+        fn tester_present_waits_for_interval_and_uses_configured_target_and_payload() {
+            let stats = SharedStats::default();
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                let channel = diagnostics.channel_state_mut(1).unwrap();
+                channel.tester_present = TesterPresentConfig {
+                    enabled: true,
+                    interval_ms: 2_000,
+                    ..Default::default()
+                };
+            }
+
+            let start = Instant::now();
+            let mut schedules = [None, None];
+            assert!(
+                collect_due_tester_present(&stats, [true, false], &mut schedules, start).is_empty()
+            );
+            assert!(collect_due_tester_present(
+                &stats,
+                [true, false],
+                &mut schedules,
+                start + Duration::from_millis(1_999)
+            )
+            .is_empty());
+
+            let due = collect_due_tester_present(
+                &stats,
+                [true, false],
+                &mut schedules,
+                start + Duration::from_secs(2),
+            );
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].channel, 1);
+            assert_eq!(due[0].can_id, 0x7E0);
+            assert_eq!(due[0].pdu, [0x3E, 0x00]);
+
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                let channel = diagnostics.channel_state_mut(1).unwrap();
+                channel.transport.func_can_id = 0x7DF;
+                channel.tester_present.addressing = UdsAddressing::Functional;
+                channel.tester_present.subfunction =
+                    TesterPresentSubfunction::SuppressPositiveResponse;
+            }
+            let changed_at = start + Duration::from_secs(2);
+            assert!(
+                collect_due_tester_present(&stats, [true, false], &mut schedules, changed_at)
+                    .is_empty()
+            );
+            let due = collect_due_tester_present(
+                &stats,
+                [true, false],
+                &mut schedules,
+                changed_at + Duration::from_secs(2),
+            );
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].can_id, 0x7DF);
+            assert_eq!(due[0].pdu, [0x3E, 0x80]);
+        }
+
+        #[test]
+        fn tester_present_is_not_scheduled_when_disabled_or_channel_is_inactive() {
+            let stats = SharedStats::default();
+            let mut schedules = [None, None];
+            let now = Instant::now();
+            assert!(
+                collect_due_tester_present(&stats, [true, false], &mut schedules, now).is_empty()
+            );
+
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                diagnostics
+                    .channel_state_mut(1)
+                    .unwrap()
+                    .tester_present
+                    .enabled = true;
+            }
+            assert!(
+                collect_due_tester_present(&stats, [false, false], &mut schedules, now).is_empty()
+            );
+            assert!(schedules[0].is_none());
         }
     }
 }

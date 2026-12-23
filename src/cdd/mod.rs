@@ -352,3 +352,21 @@ fn parse_hex_or_dec(s: &str) -> Option<u32> {
         trimmed.parse::<u32>().ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_physical_and_functional_request_ids_separately() {
+        let mut transport = CddTransportConfig::default();
+        parse_commonstring_transport(
+            "CAN_FD.ReqCanId=0x7E0\nCAN_FD.ResCanId=0x7E8\nCAN.ReqCanIdFunc=0x7DF",
+            &mut transport,
+        );
+
+        assert_eq!(transport.req_can_id, 0x7E0);
+        assert_eq!(transport.res_can_id, 0x7E8);
+        assert_eq!(transport.func_can_id, 0x7DF);
+    }
+}

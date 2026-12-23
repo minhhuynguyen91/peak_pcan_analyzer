@@ -14,6 +14,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists.
   - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
+- **CDD / UDS Diagnostics:** Load one CDD per CAN channel, choose physical or functional addressing for that channel's UDS requests, and optionally enable periodic Tester Present (`3E 00` or `3E 80`) while measuring, with a configurable interval in milliseconds (default `2,000 ms`). These settings are saved with the session.
 - **Interactive Generator (`📡 TX Generator (IG)`):**
   - Configure independent transmit lists for **CAN 1** and **CAN 2**.
   - Supports **Classic CAN** and **CAN FD** frames, custom hex payloads (up to 64 bytes), **one-shot event triggers (`⚡ Send`)**, and **cyclic timers** (`1 ms` – `60,000 ms`).

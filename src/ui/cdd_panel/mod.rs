@@ -35,7 +35,8 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         egui::ViewportId::from_hash_of("popup_diagnostics_cdd"),
         egui::ViewportBuilder::default()
             .with_title("Diagnostics Console (CDD / UDS over ISO-TP)")
-            .with_inner_size([920.0, 560.0]),
+            .with_inner_size([1280.0, 600.0])
+            .with_min_inner_size([1160.0, 560.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
@@ -86,11 +87,12 @@ pub(super) fn send_current_uds_request(
 
     diag.transport.use_can_fd = diag.is_fd;
     diag.mark_request_sent(req_sid, resolved_idx);
+    let (req_id, is_extended) = diag.outgoing_request_target();
 
     let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
         channel: diag.channel,
-        req_id: diag.req_id,
-        is_extended: diag.is_extended,
+        req_id,
+        is_extended,
         is_fd: diag.is_fd,
         pdu,
         transport: diag.transport.clone(),

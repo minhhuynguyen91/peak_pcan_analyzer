@@ -1,7 +1,9 @@
 use eframe::egui::{self, RichText};
 
 use crate::cdd::CddDatabase;
-use crate::state::{ChannelProtocol, DiagnosticsState, SharedStats};
+use crate::state::{
+    ChannelProtocol, DiagnosticsState, SharedStats, TesterPresentSubfunction, UdsAddressing,
+};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_top_bar(
@@ -20,7 +22,7 @@ pub(super) fn render_top_bar(
 
     egui::TopBottomPanel::top("diag_top_bar").show(ctx, |ui| {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let load_label = if diag.cdd_file_name.is_some() {
                 "📂 Replace .cdd"
             } else {
@@ -44,6 +46,25 @@ pub(super) fn render_top_bar(
 
             render_can_id_inputs(diag, ui);
 
+            ui.separator();
+
+            ui.label("UDS request:");
+            ui.radio_value(
+                &mut diag.uds_addressing,
+                UdsAddressing::Physical,
+                "Physical",
+            );
+            ui.radio_value(
+                &mut diag.uds_addressing,
+                UdsAddressing::Functional,
+                "Functional",
+            )
+            .on_hover_text(format!(
+                "Send using the CDD functional request ID 0x{:X}",
+                diag.transport.func_can_id
+            ));
+            ui.label(format!("ID: 0x{:X}", diag.outgoing_request_target().0));
+
             ui.add_enabled_ui(is_can_channel, |ui| {
                 if ui.checkbox(&mut diag.is_fd, "CAN FD").changed() {
                     diag.transport.use_can_fd = diag.is_fd;
@@ -55,6 +76,43 @@ pub(super) fn render_top_bar(
                         .color(AppColors::TEXT_MUTED),
                 );
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(is_can_channel, |ui| {
+                ui.checkbox(&mut diag.tester_present.enabled, "Send Tester Present")
+                    .on_hover_text(
+                        "Send the selected Tester Present request periodically while CAN measurement is running.",
+                    );
+                if diag.tester_present.enabled {
+                    ui.radio_value(
+                        &mut diag.tester_present.subfunction,
+                        TesterPresentSubfunction::Standard,
+                        "3E 00",
+                    );
+                    ui.radio_value(
+                        &mut diag.tester_present.subfunction,
+                        TesterPresentSubfunction::SuppressPositiveResponse,
+                        "3E 80",
+                    );
+                    ui.separator();
+                    ui.radio_value(
+                        &mut diag.tester_present.addressing,
+                        UdsAddressing::Physical,
+                        "Physical",
+                    );
+                    ui.radio_value(
+                        &mut diag.tester_present.addressing,
+                        UdsAddressing::Functional,
+                        "Functional",
+                    );
+                    ui.label("Interval:");
+                    ui.add(
+                        egui::DragValue::new(&mut diag.tester_present.interval_ms)
+                            .range(1..=60_000)
+                            .suffix(" ms"),
+                    );
+                }
+            });
         });
         ui.add_space(4.0);
     });
@@ -112,7 +170,7 @@ fn channel_label(channel: u8, protocol: ChannelProtocol) -> &'static str {
 }
 
 fn render_can_id_inputs(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
-    ui.label("Req ID:");
+    ui.label("Physical Req ID:");
     if ui
         .add(egui::TextEdit::singleline(&mut diag.req_id_input).desired_width(68.0))
         .changed()
@@ -123,6 +181,14 @@ fn render_can_id_inputs(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {
     ui.label("Resp ID:");
     if ui
         .add(egui::TextEdit::singleline(&mut diag.resp_id_input).desired_width(68.0))
+        .changed()
+    {
+        diag.sync_ids_from_inputs();
+    }
+
+    ui.label("Functional Req ID:");
+    if ui
+        .add(egui::TextEdit::singleline(&mut diag.functional_req_id_input).desired_width(68.0))
         .changed()
     {
         diag.sync_ids_from_inputs();

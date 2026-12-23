@@ -20,6 +20,42 @@ pub enum ChannelProtocol {
     Lin,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdsAddressing {
+    #[default]
+    Physical,
+    Functional,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TesterPresentSubfunction {
+    #[default]
+    Standard,
+    SuppressPositiveResponse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TesterPresentConfig {
+    pub enabled: bool,
+    pub addressing: UdsAddressing,
+    pub subfunction: TesterPresentSubfunction,
+    pub interval_ms: u32,
+}
+
+impl Default for TesterPresentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            addressing: UdsAddressing::Physical,
+            subfunction: TesterPresentSubfunction::Standard,
+            interval_ms: 2_000,
+        }
+    }
+}
+
 impl ChannelProtocol {
     pub fn label(self) -> &'static str {
         match self {
@@ -143,10 +179,13 @@ pub struct ChannelDiagnosticsState {
     pub cdd_file_path: Option<PathBuf>,
     pub req_id_input: String,
     pub resp_id_input: String,
+    pub functional_req_id_input: String,
     pub req_id: u32,
     pub resp_id: u32,
+    pub uds_addressing: UdsAddressing,
     pub is_extended: bool,
     pub is_fd: bool,
+    pub tester_present: TesterPresentConfig,
     pub search_query: String,
     pub selected_idx: usize,
     pub custom_pdu_input: String,
@@ -171,10 +210,13 @@ impl ChannelDiagnosticsState {
             cdd_file_path: None,
             req_id_input: "0x7E0".to_string(),
             resp_id_input: "0x7E8".to_string(),
+            functional_req_id_input: "0x7DF".to_string(),
             req_id: 0x7E0,
             resp_id: 0x7E8,
+            uds_addressing: UdsAddressing::Physical,
             is_extended: false,
             is_fd: true,
+            tester_present: TesterPresentConfig::default(),
             search_query: String::new(),
             selected_idx: 0,
             custom_pdu_input: String::new(),
@@ -252,12 +294,23 @@ impl DerefMut for DiagnosticsState {
 }
 
 impl ChannelDiagnosticsState {
+    pub fn outgoing_request_target(&self) -> (u32, bool) {
+        match self.uds_addressing {
+            UdsAddressing::Physical => (self.req_id, self.is_extended),
+            UdsAddressing::Functional => {
+                let id = self.transport.func_can_id;
+                (id, id > 0x7FF)
+            }
+        }
+    }
+
     pub fn apply_cdd_database(&mut self, db: CddDatabase) {
         let channel = self.transport.channel;
         self.transport = db.transport.clone();
         self.transport.channel = channel;
         self.req_id = db.transport.req_can_id;
         self.resp_id = db.transport.res_can_id;
+        self.functional_req_id_input = format!("0x{:03X}", db.transport.func_can_id);
         self.req_id_input = format!("0x{:03X}", self.req_id);
         self.resp_id_input = format!("0x{:03X}", self.resp_id);
         self.is_fd = db.transport.use_can_fd;
@@ -314,6 +367,7 @@ impl ChannelDiagnosticsState {
         self.transport = CddTransportConfig::default();
         self.transport.channel = channel;
         self.transport.use_can_fd = self.is_fd;
+        self.functional_req_id_input = format!("0x{:03X}", self.transport.func_can_id);
         self.active_req_sid = None;
         self.active_service_idx = None;
         self.last_feedback = None;
@@ -325,6 +379,9 @@ impl ChannelDiagnosticsState {
         }
         if let Some(id) = parse_hex_id(&self.resp_id_input) {
             self.resp_id = id;
+        }
+        if let Some(id) = parse_hex_id(&self.functional_req_id_input) {
+            self.transport.func_can_id = id;
         }
         self.is_extended = self.req_id > 0x7FF || self.resp_id > 0x7FF;
     }
@@ -682,6 +739,21 @@ mod tests {
         assert!(channel.search_query.is_empty());
         assert_eq!(channel.transport.channel, 2);
         assert!(!channel.transport.use_can_fd);
+    }
+
+    #[test]
+    fn outgoing_request_target_uses_selected_addressing_mode() {
+        let mut channel = ChannelDiagnosticsState::new(1);
+        assert_eq!(channel.outgoing_request_target(), (0x7E0, false));
+
+        channel.functional_req_id_input = "0x7DF".to_string();
+        channel.sync_ids_from_inputs();
+        channel.uds_addressing = UdsAddressing::Functional;
+        assert_eq!(channel.outgoing_request_target(), (0x7DF, false));
+
+        channel.functional_req_id_input = "0x18DB33F1".to_string();
+        channel.sync_ids_from_inputs();
+        assert_eq!(channel.outgoing_request_target(), (0x18DB33F1, true));
     }
 
     #[test]
