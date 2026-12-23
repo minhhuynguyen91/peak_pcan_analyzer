@@ -430,26 +430,30 @@ fn render_main_row(
 
 fn render_detail_row(row: &mut TableRow<'_, '_>, key: &str, value: &str) {
     row.col(|ui| {
-        ui.label(
-            RichText::new("    └")
-                .monospace()
-                .color(AppColors::TEXT_MUTED),
-        );
+        let signal = format!("└ {key}");
+        ui.add(
+            egui::Label::new(
+                RichText::new(signal)
+                    .monospace()
+                    .color(AppColors::DBC_NAME),
+            )
+            .truncate(),
+        )
+        .on_hover_text(key);
     });
     for _ in 0..6 {
         row.col(|_| {});
     }
     row.col(|ui| {
-        let detail = format!("{key}: {value}");
         ui.add(
             egui::Label::new(
-                RichText::new(detail.clone())
+                RichText::new(value)
                     .monospace()
                     .color(AppColors::TEXT_PRIMARY),
             )
             .truncate(),
         )
-        .on_hover_text(detail);
+        .on_hover_text(value);
     });
 }
 
