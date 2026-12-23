@@ -174,9 +174,9 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                     ui.label("The Python standard library is not loaded; use sleep_ms() instead of time.sleep().");
 
                     ui.separator();
-                    ui.label("Example:");
+                    ui.label("Receive-only example (transforms the payload locally; does not transmit):");
                     ui.code(
-                        "values = [0x10, 0x20, 0x30]\nfor index, value in enumerate(values):\n    if value > 0x10:\n        send_can1(0x123, [index, value])\n    sleep_ms(100)",
+                        "@bus.on_message(0x100)\ndef on_status(message):\n    if message.dlc >= 2:\n        transformed_data = [message.data[1], message.data[0]]",
                     );
                 });
         });
