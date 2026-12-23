@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+use crate::cdd::{CddDatabase, CddTransportConfig};
 use crate::filter::TraceFrame;
 use crate::tx_generator::ChannelTxList;
 
@@ -251,6 +252,73 @@ impl DerefMut for DiagnosticsState {
 }
 
 impl ChannelDiagnosticsState {
+    pub fn apply_cdd_database(&mut self, db: CddDatabase) {
+        let channel = self.transport.channel;
+        self.transport = db.transport.clone();
+        self.transport.channel = channel;
+        self.req_id = db.transport.req_can_id;
+        self.resp_id = db.transport.res_can_id;
+        self.req_id_input = format!("0x{:03X}", self.req_id);
+        self.resp_id_input = format!("0x{:03X}", self.resp_id);
+        self.is_fd = db.transport.use_can_fd;
+        self.sync_ids_from_inputs();
+
+        let custom_services: Vec<UdsServiceEntry> = self
+            .services
+            .drain(..)
+            .filter(|service| service.is_custom)
+            .collect();
+        self.services = db
+            .services
+            .iter()
+            .map(|service| UdsServiceEntry {
+                category: service.category.clone(),
+                name: if service.shortcut_name.is_empty() {
+                    service.name.clone()
+                } else {
+                    format!("{} [{}]", service.name, service.shortcut_name)
+                },
+                request_hex: service.pdu_hex(),
+                description: service.description.clone(),
+                status: None,
+                is_custom: false,
+            })
+            .collect();
+        self.services.extend(custom_services);
+
+        self.selected_idx = 0;
+        self.custom_pdu_input = self
+            .services
+            .first()
+            .map(|first| first.request_hex.clone())
+            .unwrap_or_default();
+        self.cdd_file_name = db.loaded_file_name;
+        self.cdd_file_path = db.loaded_file_path;
+        self.active_req_sid = None;
+        self.active_service_idx = None;
+        self.last_feedback = None;
+    }
+
+    pub fn clear_loaded_cdd(&mut self) {
+        let channel = self.transport.channel;
+        self.cdd_file_name = None;
+        self.cdd_file_path = None;
+        self.services.retain(|service| service.is_custom);
+        self.selected_idx = 0;
+        self.search_query.clear();
+        self.custom_pdu_input = self
+            .services
+            .first()
+            .map(|first| first.request_hex.clone())
+            .unwrap_or_default();
+        self.transport = CddTransportConfig::default();
+        self.transport.channel = channel;
+        self.transport.use_can_fd = self.is_fd;
+        self.active_req_sid = None;
+        self.active_service_idx = None;
+        self.last_feedback = None;
+    }
+
     pub fn sync_ids_from_inputs(&mut self) {
         if let Some(id) = parse_hex_id(&self.req_id_input) {
             self.req_id = id;
@@ -590,6 +658,30 @@ mod tests {
         assert_eq!(diag.req_id, 0x700);
         assert_eq!(diag.services.len(), 1);
         assert!(diag.channel_state(3).is_none());
+    }
+
+    #[test]
+    fn clearing_loaded_cdd_preserves_channel_custom_services() {
+        let mut channel = ChannelDiagnosticsState::new(2);
+        channel.cdd_file_name = Some("body.cdd".to_string());
+        channel.cdd_file_path = Some(PathBuf::from("/tmp/body.cdd"));
+        channel.services = vec![sample_service("22 F1 90"), {
+            let mut custom = sample_service("2E F1 90");
+            custom.is_custom = true;
+            custom
+        }];
+        channel.search_query = "read".to_string();
+        channel.is_fd = false;
+
+        channel.clear_loaded_cdd();
+
+        assert_eq!(channel.cdd_file_name, None);
+        assert_eq!(channel.cdd_file_path, None);
+        assert_eq!(channel.services.len(), 1);
+        assert!(channel.services[0].is_custom);
+        assert!(channel.search_query.is_empty());
+        assert_eq!(channel.transport.channel, 2);
+        assert!(!channel.transport.use_can_fd);
     }
 
     #[test]

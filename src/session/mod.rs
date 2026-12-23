@@ -3,10 +3,19 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
 use crate::state::ChannelProtocol;
 use crate::tx_generator::ChannelTxList;
-use crate::ui::PcanProFdApp;
+use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphWindowConfig {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub signals: Vec<GraphSignalSelection>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct SessionConfig {
@@ -26,6 +35,10 @@ pub struct SessionConfig {
     pub dbc_can1_path: Option<PathBuf>,
     pub dbc_can2_path: Option<PathBuf>,
     #[serde(default)]
+    pub cdd_can1_path: Option<PathBuf>,
+    #[serde(default)]
+    pub cdd_can2_path: Option<PathBuf>,
+    #[serde(default)]
     pub dbc_can1_paths: Vec<PathBuf>,
     #[serde(default)]
     pub dbc_can2_paths: Vec<PathBuf>,
@@ -41,6 +54,8 @@ pub struct SessionConfig {
     pub active_script_path: Option<PathBuf>,
     #[serde(default)]
     pub show_script_window: bool,
+    #[serde(default)]
+    pub graph_windows: Vec<GraphWindowConfig>,
 }
 
 fn default_lin_bitrate() -> u16 {
@@ -51,6 +66,7 @@ impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
         let tx_list = app.stats.tx_list.lock().unwrap().clone();
+        let diagnostics = app.stats.diagnostics.lock().unwrap();
         let script_paths: Vec<PathBuf> = app
             .script
             .scripts
@@ -71,6 +87,12 @@ impl SessionConfig {
             lin2_bitrate: app.lin2_bitrate,
             dbc_can1_path: ui_guard.dbc_can1.loaded_file_paths.first().cloned(),
             dbc_can2_path: ui_guard.dbc_can2.loaded_file_paths.first().cloned(),
+            cdd_can1_path: diagnostics
+                .channel_state(1)
+                .and_then(|state| state.cdd_file_path.clone()),
+            cdd_can2_path: diagnostics
+                .channel_state(2)
+                .and_then(|state| state.cdd_file_path.clone()),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             filter_can1: ui_guard.filter_can1.clone(),
@@ -81,6 +103,14 @@ impl SessionConfig {
             script_paths,
             active_script_path,
             show_script_window: app.script.show_window,
+            graph_windows: ui_guard
+                .graph_windows
+                .iter()
+                .map(|window| GraphWindowConfig {
+                    title: window.title.clone(),
+                    signals: window.signals.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -96,7 +126,9 @@ impl SessionConfig {
         serde_json::from_str(&content).map_err(|e| format!("Invalid session file format: {e}"))
     }
 
-    pub fn apply_to_app(self, app: &mut PcanProFdApp) {
+    pub fn apply_to_app(self, app: &mut PcanProFdApp) -> Result<(), String> {
+        let cdd_can1_path = self.cdd_can1_path;
+        let cdd_can2_path = self.cdd_can2_path;
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -115,6 +147,24 @@ impl SessionConfig {
         ui_guard.filter_can2 = self.filter_can2;
         ui_guard.show_can1_window = self.show_can1_window;
         ui_guard.show_can2_window = self.show_can2_window;
+        ui_guard.graph_windows = self
+            .graph_windows
+            .into_iter()
+            .enumerate()
+            .map(|(index, config)| {
+                let id = index as u64 + 1;
+                GraphWindowState {
+                    id,
+                    title: config.title,
+                    signal_search: String::new(),
+                    signals: config.signals,
+                    paused: false,
+                    paused_series: None,
+                }
+            })
+            .collect();
+        let next_graph_window_id = ui_guard.graph_windows.len() as u64 + 1;
+        ui_guard.next_graph_window_id = next_graph_window_id;
         ui_guard.dbc_error = None;
 
         let paths_can1 = if self.dbc_can1_paths.is_empty() {
@@ -153,6 +203,16 @@ impl SessionConfig {
         ui_guard.dbc_error = (!dbc_errors.is_empty()).then(|| dbc_errors.join("\n"));
         drop(ui_guard);
 
+        let mut cdd_errors = Vec::new();
+        let mut diagnostics = app
+            .stats
+            .diagnostics
+            .lock()
+            .map_err(|_| "Diagnostics state lock is poisoned".to_string())?;
+        restore_channel_cdd(&mut diagnostics, 1, cdd_can1_path, &mut cdd_errors);
+        restore_channel_cdd(&mut diagnostics, 2, cdd_can2_path, &mut cdd_errors);
+        drop(diagnostics);
+
         app.script.show_window = self.show_script_window;
         if !self.script_paths.is_empty() {
             app.script.load_from_paths(self.script_paths);
@@ -167,12 +227,43 @@ impl SessionConfig {
                 }
             }
         }
+
+        if cdd_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "CDD session restore failed:\n{}",
+                cdd_errors.join("\n")
+            ))
+        }
+    }
+}
+
+fn restore_channel_cdd(
+    diagnostics: &mut crate::state::DiagnosticsState,
+    channel: u8,
+    path: Option<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    let Some(channel_state) = diagnostics.channel_state_mut(channel) else {
+        return;
+    };
+    channel_state.clear_loaded_cdd();
+    if let Some(path) = path {
+        match CddDatabase::load_from_path(&path) {
+            Ok(database) => channel_state.apply_cdd_database(database),
+            Err(error) => errors.push(format!(
+                "CAN {channel} CDD reload error ({}): {error}",
+                path.display()
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn round_trips_external_script_paths_in_session_json() {
@@ -188,6 +279,8 @@ mod tests {
             lin2_bitrate: 9_600,
             dbc_can1_path: Some(PathBuf::from("/tmp/can1/first.dbc")),
             dbc_can2_path: Some(PathBuf::from("/tmp/can2/network.dbc")),
+            cdd_can1_path: Some(PathBuf::from("/tmp/can1/engine.cdd")),
+            cdd_can2_path: Some(PathBuf::from("/tmp/can2/body.cdd")),
             dbc_can1_paths: vec![
                 PathBuf::from("/tmp/can1/first.dbc"),
                 PathBuf::from("/tmp/can1/second.dbc"),
@@ -204,6 +297,16 @@ mod tests {
             ],
             active_script_path: Some(PathBuf::from("/tmp/scripts/two.py")),
             show_script_window: true,
+            graph_windows: vec![GraphWindowConfig {
+                title: "Powertrain".to_string(),
+                signals: vec![GraphSignalSelection {
+                    channel: 2,
+                    id: 0x123,
+                    is_extended: false,
+                    message_name: "EngineStatus".to_string(),
+                    signal_name: "Speed".to_string(),
+                }],
+            }],
         };
 
         let json = serde_json::to_string(&cfg).unwrap();
@@ -214,6 +317,9 @@ mod tests {
         assert_eq!(loaded.dbc_can2_paths, cfg.dbc_can2_paths);
         assert_eq!(loaded.dbc_can1_path, cfg.dbc_can1_path);
         assert_eq!(loaded.dbc_can2_path, cfg.dbc_can2_path);
+        assert_eq!(loaded.cdd_can1_path, cfg.cdd_can1_path);
+        assert_eq!(loaded.cdd_can2_path, cfg.cdd_can2_path);
+        assert_eq!(loaded.graph_windows, cfg.graph_windows);
         assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
         assert_eq!(loaded.can2_protocol, cfg.can2_protocol);
         assert_eq!(loaded.lin1_bitrate, cfg.lin1_bitrate);
@@ -228,6 +334,9 @@ mod tests {
         legacy_object.remove("can2_protocol");
         legacy_object.remove("lin1_bitrate");
         legacy_object.remove("lin2_bitrate");
+        legacy_object.remove("cdd_can1_path");
+        legacy_object.remove("cdd_can2_path");
+        legacy_object.remove("graph_windows");
         let legacy: SessionConfig = serde_json::from_value(legacy_json).unwrap();
         assert!(legacy.dbc_can1_paths.is_empty());
         assert!(legacy.dbc_can2_paths.is_empty());
@@ -237,5 +346,80 @@ mod tests {
         assert_eq!(legacy.can2_protocol, ChannelProtocol::Can);
         assert_eq!(legacy.lin1_bitrate, 19_200);
         assert_eq!(legacy.lin2_bitrate, 19_200);
+        assert_eq!(legacy.cdd_can1_path, None);
+        assert_eq!(legacy.cdd_can2_path, None);
+        assert!(legacy.graph_windows.is_empty());
+    }
+
+    #[test]
+    fn captures_and_restores_graphs_and_per_channel_cdd_paths() {
+        let cdd_path = std::env::temp_dir().join(format!(
+            "pcan_session_{}_{}.cdd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&cdd_path, "<ROOT/>").unwrap();
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let app = PcanProFdApp::new(cmd_tx, Arc::clone(&stats));
+        {
+            let mut trace_ui = app.trace_ui.lock().unwrap();
+            trace_ui.graph_windows.push(GraphWindowState {
+                id: 8,
+                title: "Powertrain".to_string(),
+                signal_search: String::new(),
+                signals: vec![GraphSignalSelection {
+                    channel: 2,
+                    id: 0x123,
+                    is_extended: false,
+                    message_name: "EngineStatus".to_string(),
+                    signal_name: "Speed".to_string(),
+                }],
+                paused: false,
+                paused_series: None,
+            });
+        }
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            diagnostics.channel_state_mut(1).unwrap().cdd_file_path = Some(cdd_path.clone());
+            diagnostics.channel_state_mut(2).unwrap().cdd_file_path = Some(cdd_path.clone());
+        }
+
+        let config = SessionConfig::from_app(&app);
+        assert_eq!(config.cdd_can1_path, Some(cdd_path.clone()));
+        assert_eq!(config.cdd_can2_path, Some(cdd_path.clone()));
+        assert_eq!(config.graph_windows.len(), 1);
+        assert_eq!(config.graph_windows[0].title, "Powertrain");
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let restored_stats = Arc::new(crate::state::SharedStats::default());
+        let mut restored_app = PcanProFdApp::new(cmd_tx, Arc::clone(&restored_stats));
+        config.apply_to_app(&mut restored_app).unwrap();
+
+        let trace_ui = restored_app.trace_ui.lock().unwrap();
+        assert_eq!(trace_ui.graph_windows.len(), 1);
+        assert_eq!(trace_ui.graph_windows[0].id, 1);
+        assert_eq!(trace_ui.graph_windows[0].title, "Powertrain");
+        assert_eq!(trace_ui.graph_windows[0].signals[0].signal_name, "Speed");
+        assert!(!trace_ui.graph_windows[0].paused);
+        drop(trace_ui);
+
+        let diagnostics = restored_stats.diagnostics.lock().unwrap();
+        assert_eq!(
+            diagnostics.channel_state(1).unwrap().cdd_file_path,
+            Some(cdd_path.clone())
+        );
+        assert_eq!(diagnostics.channel_state(1).unwrap().transport.channel, 1);
+        assert_eq!(
+            diagnostics.channel_state(2).unwrap().cdd_file_path,
+            Some(cdd_path.clone())
+        );
+        assert_eq!(diagnostics.channel_state(2).unwrap().transport.channel, 2);
+        drop(diagnostics);
+        fs::remove_file(cdd_path).unwrap();
     }
 }

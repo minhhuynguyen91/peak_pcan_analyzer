@@ -114,10 +114,10 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
                 .pick_file()
             {
                 match SessionConfig::load_from_path(&path) {
-                    Ok(cfg) => {
-                        cfg.apply_to_app(app);
-                        app.stats.set_error(None);
-                    }
+                    Ok(cfg) => match cfg.apply_to_app(app) {
+                        Ok(()) => app.stats.set_error(None),
+                        Err(err) => app.stats.set_error(Some(err)),
+                    },
                     Err(err) => app.stats.set_error(Some(err)),
                 }
             }

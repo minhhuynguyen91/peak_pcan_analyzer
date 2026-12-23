@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 
-use crate::cdd::{CddDatabase, CddTransportConfig};
-use crate::state::{ChannelProtocol, DiagnosticsState, SharedStats, UdsServiceEntry};
+use crate::cdd::CddDatabase;
+use crate::state::{ChannelProtocol, DiagnosticsState, SharedStats};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_top_bar(
@@ -138,72 +138,11 @@ fn load_cdd_with_dialog(diag: &mut DiagnosticsState, stats: &SharedStats) {
     };
 
     match CddDatabase::load_from_path(&path) {
-        Ok(db) => apply_loaded_cdd(diag, db),
+        Ok(db) => diag.apply_cdd_database(db),
         Err(err) => stats.set_error(Some(format!("CDD load failed: {err}"))),
     }
 }
 
-fn apply_loaded_cdd(diag: &mut DiagnosticsState, db: CddDatabase) {
-    diag.transport = db.transport.clone();
-    diag.transport.channel = diag.channel;
-    diag.req_id = db.transport.req_can_id;
-    diag.resp_id = db.transport.res_can_id;
-    diag.req_id_input = format!("0x{:03X}", diag.req_id);
-    diag.resp_id_input = format!("0x{:03X}", diag.resp_id);
-    diag.is_fd = db.transport.use_can_fd;
-    diag.sync_ids_from_inputs();
-
-    let custom_services: Vec<UdsServiceEntry> =
-        diag.services.drain(..).filter(|s| s.is_custom).collect();
-
-    diag.services = db
-        .services
-        .iter()
-        .map(|s| UdsServiceEntry {
-            category: s.category.clone(),
-            name: if s.shortcut_name.is_empty() {
-                s.name.clone()
-            } else {
-                format!("{} [{}]", s.name, s.shortcut_name)
-            },
-            request_hex: s.pdu_hex(),
-            description: s.description.clone(),
-            status: None,
-            is_custom: false,
-        })
-        .collect();
-    diag.services.extend(custom_services);
-
-    diag.selected_idx = 0;
-    diag.custom_pdu_input = diag
-        .services
-        .first()
-        .map(|first| first.request_hex.clone())
-        .unwrap_or_default();
-
-    diag.cdd_file_name = db.loaded_file_name;
-    diag.cdd_file_path = db.loaded_file_path;
-    diag.active_req_sid = None;
-    diag.active_service_idx = None;
-    diag.last_feedback = None;
-}
-
 fn unload_cdd(diag: &mut DiagnosticsState) {
-    let channel = diag.channel;
-    diag.cdd_file_name = None;
-    diag.cdd_file_path = None;
-    diag.services.retain(|s| s.is_custom);
-    diag.selected_idx = 0;
-    diag.search_query.clear();
-    diag.custom_pdu_input = diag
-        .services
-        .first()
-        .map(|first| first.request_hex.clone())
-        .unwrap_or_default();
-    diag.transport = CddTransportConfig::default();
-    diag.transport.channel = channel;
-    diag.transport.use_can_fd = diag.is_fd;
-    diag.active_req_sid = None;
-    diag.active_service_idx = None;
-    diag.last_feedback = None;
+    diag.clear_loaded_cdd();
 }

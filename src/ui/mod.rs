@@ -19,7 +19,7 @@ use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::script_engine::ScriptController;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GraphSignalSelection {
     pub channel: u8,
     pub id: u32,

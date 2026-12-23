@@ -32,7 +32,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - Common Python built-ins and control flow are available, but the Python standard library is not loaded.
   - Load and save reusable `.py` test scripts directly from the editor.
 - **Session Save/Load & Trace Export:**
-  - Save and restore channel protocols, bitrates, `.dbc` paths, filter trees, and TX Generator lists via `.json` session files.
+  - Save and restore channel protocols, bitrates, `.dbc` and per-channel `.cdd` paths, graph window titles and selected signals, filter trees, and TX Generator lists via `.json` session files.
   - Export per-channel or combined gateway traces to **Vector `.asc`** or **`.csv`**; LIN traces export to CSV.
 
 ---
