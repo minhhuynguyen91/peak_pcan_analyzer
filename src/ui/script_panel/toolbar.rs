@@ -125,6 +125,16 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                     ui.label("Start hardware measurement before running a script.");
 
                     ui.separator();
+                    ui.heading("CAN message handlers");
+                    ui.label("The native bus module is available as `bus` (or `import bus`).");
+                    ui.label("Register callbacks with an exact ID or '*' for all CAN IDs:");
+                    ui.code(
+                        "@bus.on_message(0x100)\ndef on_status(message):\n    if message.dlc > 0:\n        first_byte = message.data[0]",
+                    );
+                    ui.label("Handlers receive message.id, message.dlc, message.data, and message.channel.");
+                    ui.label("After setup, scripts with handlers listen until Stop Script. Handlers are receive-only; CAN transmit functions are disabled inside them.");
+
+                    ui.separator();
                     ui.heading("Useful Python built-ins");
                     egui::Grid::new("python_script_help_builtins")
                         .num_columns(2)

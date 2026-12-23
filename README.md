@@ -24,6 +24,11 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
     - `send_fd1(id, [b0, b1, ...])` — Send CAN FD frame on CAN 1
     - `send_fd2(id, [b0, b1, ...])` — Send CAN FD frame on CAN 2
     - `sleep_ms(ms)` — Interruptible delay in milliseconds
+    - `@bus.on_message(id)` / `@bus.on_message("*")` — Handle a matching CAN frame or all CAN IDs
+      (`bus` is preloaded; `import bus` also works).
+      Callbacks receive `message.id`, `message.dlc`, `message.data`, and `message.channel`.
+  - Scripts with message handlers remain active until stopped. Handlers are receive-only; CAN transmit functions are disabled inside callbacks.
+  - Common Python built-ins and control flow are available, but the Python standard library is not loaded.
   - Load and save reusable `.py` test scripts directly from the editor.
 - **Session Save/Load & Trace Export:**
   - Save and restore channel protocols, bitrates, `.dbc` paths, filter trees, and TX Generator lists via `.json` session files.

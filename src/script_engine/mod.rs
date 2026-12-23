@@ -1,17 +1,42 @@
+use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    mpsc as std_mpsc, Arc, Mutex,
 };
 use std::thread;
 use std::time::Duration;
 
 use rustpython_vm as vm;
 use tokio::sync::mpsc;
-use vm::{builtins::PyListRef, Interpreter, VirtualMachine};
+use vm::{builtins::PyListRef, Interpreter, PyObjectRef, VirtualMachine};
 
-use crate::state::WorkerCommand;
+use crate::state::{CanMessage, SharedStats, WorkerCommand};
+
+#[derive(Clone, Copy)]
+enum MessagePattern {
+    Any,
+    Id(u32),
+}
+
+impl MessagePattern {
+    fn matches(self, id: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Id(expected) => id == expected,
+        }
+    }
+}
+
+macro_rules! python_error_message {
+    ($vm:expr, $exc:expr) => {{
+        let mut error = String::new();
+        let _ = $vm.write_exception(&mut error, &$exc);
+        format!("Python Error:\n{error}")
+    }};
+}
 
 const DEFAULT_SCRIPT_CODE: &str = r#"# Python Test Script for CAN 1 & CAN 2
 # Built-in functions:
@@ -57,7 +82,7 @@ impl ScriptEntry {
         }
     }
 
-    pub fn start(&self, cmd_tx: mpsc::UnboundedSender<WorkerCommand>) {
+    pub fn start(&self, cmd_tx: mpsc::UnboundedSender<WorkerCommand>, stats: Arc<SharedStats>) {
         if self.is_running.load(Ordering::Relaxed) {
             return;
         }
@@ -67,6 +92,7 @@ impl ScriptEntry {
         let is_running = Arc::clone(&self.is_running);
         let stop_flag = Arc::clone(&self.stop_flag);
         let status = Arc::clone(&self.last_status);
+        let callback_active = Arc::new(AtomicBool::new(false));
 
         stop_flag.store(false, Ordering::Relaxed);
         is_running.store(true, Ordering::Relaxed);
@@ -75,15 +101,25 @@ impl ScriptEntry {
         }
 
         thread::spawn(move || {
+            let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
             let interp = Interpreter::without_stdlib(Default::default());
 
             let result_msg = interp.enter(|vm| {
                 let scope = vm.new_scope_with_builtins();
+                let callbacks = Rc::new(RefCell::new(Vec::new()));
+                let callback_active_for_bus = Arc::clone(&callback_active);
 
                 let make_sender = |channel: u8, is_fd: bool| {
                     let tx = cmd_tx.clone();
                     let cancel = Arc::clone(&stop_flag);
+                    let callback_active = Arc::clone(&callback_active);
                     move |id: u32, data_list: PyListRef, vm: &VirtualMachine| -> vm::PyResult<()> {
+                        if callback_active.load(Ordering::Relaxed) {
+                            return Err(vm.new_runtime_error(
+                                "CAN transmission is disabled inside on_message handlers"
+                                    .to_string(),
+                            ));
+                        }
                         if cancel.load(Ordering::Relaxed) {
                             return Err(vm.new_runtime_error("Script stopped by user".to_string()));
                         }
@@ -139,6 +175,69 @@ impl ScriptEntry {
                     )
                     .unwrap();
 
+                let callback_registry = Rc::clone(&callbacks);
+                let on_message = vm.new_function(
+                    "on_message",
+                    move |pattern: PyObjectRef,
+                          vm: &VirtualMachine|
+                          -> vm::PyResult<PyObjectRef> {
+                        let pattern = parse_message_pattern(pattern, vm)?;
+                        let callback_registry = Rc::clone(&callback_registry);
+                        let decorator = vm.new_function(
+                            "register_message_handler",
+                            move |callback: PyObjectRef,
+                                  vm: &VirtualMachine|
+                                  -> vm::PyResult<PyObjectRef> {
+                                if !callback.is_callable() {
+                                    return Err(vm.new_type_error(
+                                        "on_message decorator requires a callable".to_string(),
+                                    ));
+                                }
+                                callback_registry
+                                    .borrow_mut()
+                                    .push((pattern, callback.clone()));
+                                Ok(callback)
+                            },
+                        );
+                        Ok(decorator.into())
+                    },
+                );
+                let bus_module = vm.new_module("bus", vm.ctx.new_dict(), None);
+                if let Err(exc) = bus_module.set_attr("on_message", on_message, vm) {
+                    return python_error_message!(vm, exc);
+                }
+                let bus_object: PyObjectRef = bus_module.into();
+                let sys_modules = match vm.sys_module.get_attr("modules", vm) {
+                    Ok(sys_modules) => sys_modules,
+                    Err(exc) => return python_error_message!(vm, exc),
+                };
+                if let Err(exc) = sys_modules.set_item("bus", bus_object.clone(), vm) {
+                    return python_error_message!(vm, exc);
+                }
+                if let Err(exc) = scope.globals.set_item("bus", bus_object, vm) {
+                    return python_error_message!(vm, exc);
+                }
+
+                let message_class_code = r#"
+class _CANMessage:
+    def __init__(self, id, dlc, data, channel):
+        self.id = id
+        self.dlc = dlc
+        self.data = data
+        self.channel = channel
+"#;
+                if let Err(exc) = vm.run_code_string(
+                    scope.clone(),
+                    message_class_code,
+                    "<CAN message type>".to_string(),
+                ) {
+                    return python_error_message!(vm, exc);
+                }
+                let message_class = match scope.globals.get_item("_CANMessage", vm) {
+                    Ok(message_class) => message_class,
+                    Err(exc) => return python_error_message!(vm, exc),
+                };
+
                 let sleep_cancel = Arc::clone(&stop_flag);
                 let sleep_fn = move |ms: u64, vm: &VirtualMachine| -> vm::PyResult<()> {
                     let mut remaining = ms;
@@ -162,11 +261,85 @@ impl ScriptEntry {
                     .unwrap();
 
                 match vm.run_code_string(scope, &script, script_name) {
-                    Ok(_) => "Finished successfully".to_string(),
-                    Err(exc) => {
-                        let mut err_str = String::new();
-                        let _ = vm.write_exception(&mut err_str, &exc);
-                        format!("Python Error:\n{err_str}")
+                    Err(exc) => python_error_message!(vm, exc),
+                    Ok(_) => {
+                        let handler_count = callbacks.borrow().len();
+                        if handler_count == 0 {
+                            return "Finished successfully".to_string();
+                        }
+
+                        let (subscription_id, dropped_frames) = match stats
+                            .subscribe_script_messages(message_tx.clone())
+                        {
+                            Ok(subscription) => subscription,
+                            Err(error) => return format!("Message subscription failed: {error}"),
+                        };
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status =
+                                format!("Listening for CAN messages ({handler_count} handler(s))");
+                        }
+
+                        let mut listener_status = "Stopped by user".to_string();
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            match message_rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(message) => {
+                                    let dropped = dropped_frames.swap(0, Ordering::Relaxed);
+                                    if dropped > 0 {
+                                        if let Ok(mut current_status) = status.lock() {
+                                            *current_status = format!(
+                                                "Listening for CAN messages ({dropped} queued frame(s) dropped)"
+                                            );
+                                        }
+                                    }
+
+                                    let handlers: Vec<PyObjectRef> = callbacks
+                                        .borrow()
+                                        .iter()
+                                        .filter(|(pattern, _)| pattern.matches(message.id))
+                                        .map(|(_, callback)| callback.clone())
+                                        .collect();
+                                    if handlers.is_empty() {
+                                        continue;
+                                    }
+
+                                    let message_object = match make_python_message(
+                                        vm,
+                                        &message_class,
+                                        &message,
+                                    ) {
+                                        Ok(message_object) => message_object,
+                                        Err(exc) => {
+                                            if let Ok(mut current_status) = status.lock() {
+                                                *current_status = python_error_message!(vm, exc);
+                                            }
+                                            continue;
+                                        }
+                                    };
+
+                                    for callback in handlers {
+                                        callback_active_for_bus.store(true, Ordering::Relaxed);
+                                        let result =
+                                            callback.call((message_object.clone(),), vm);
+                                        callback_active_for_bus.store(false, Ordering::Relaxed);
+                                        if let Err(exc) = result {
+                                            if let Ok(mut current_status) = status.lock() {
+                                                *current_status = python_error_message!(vm, exc);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                                    listener_status = "CAN message subscription closed".to_string();
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
+                            return format!("Message subscription cleanup failed: {error}");
+                        }
+                        listener_status
                     }
                 }
             });
@@ -181,6 +354,46 @@ impl ScriptEntry {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
+}
+
+fn parse_message_pattern(
+    pattern: PyObjectRef,
+    vm: &VirtualMachine,
+) -> vm::PyResult<MessagePattern> {
+    if let Ok(id) = pattern.clone().try_into_value::<u32>(vm) {
+        if id <= 0x1FFF_FFFF {
+            return Ok(MessagePattern::Id(id));
+        }
+        return Err(vm.new_value_error("CAN message ID must fit in 29 bits".to_string()));
+    }
+
+    match pattern.try_into_value::<String>(vm) {
+        Ok(pattern) if pattern == "*" => Ok(MessagePattern::Any),
+        _ => Err(vm.new_value_error(
+            "on_message pattern must be a CAN ID or the wildcard '*'".to_string(),
+        )),
+    }
+}
+
+fn make_python_message(
+    vm: &VirtualMachine,
+    message_class: &PyObjectRef,
+    message: &CanMessage,
+) -> vm::PyResult<PyObjectRef> {
+    let data = vm.ctx.new_list(
+        message
+            .data
+            .iter()
+            .map(|byte| vm.ctx.new_int(*byte as u32).into())
+            .collect(),
+    );
+    let args = vec![
+        vm.ctx.new_int(message.id).into(),
+        vm.ctx.new_int(message.dlc as u32).into(),
+        data.into(),
+        vm.ctx.new_int(message.channel as u32).into(),
+    ];
+    message_class.call(args, vm)
 }
 
 pub struct ScriptController {
@@ -273,6 +486,75 @@ impl ScriptController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn wait_for_status(script: &ScriptEntry, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if script.last_status.lock().unwrap().contains(expected) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("script status did not contain {expected:?}");
+    }
+
+    #[test]
+    fn message_handler_receives_structured_frame_and_cannot_transmit() {
+        let script = ScriptEntry::new(
+            "message_handler.py",
+            None,
+            r#"
+import bus
+
+@bus.on_message(0x100)
+def handle_message(message):
+    if (message.id, message.dlc, message.data, message.channel) != (0x100, 2, [0x12, 0x34], 2):
+        raise RuntimeError("message fields mismatch")
+    send_can1(message.id, [0x00])
+
+@bus.on_message("*")
+def handle_any_message(message):
+    if message.id == 0x101:
+        raise RuntimeError("wildcard matched")
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::clone(&stats));
+
+        wait_for_status(&script, "Listening for CAN messages");
+        stats
+            .publish_script_message(CanMessage {
+                id: 0x100,
+                dlc: 2,
+                data: vec![0x12, 0x34],
+                channel: 2,
+            })
+            .unwrap();
+        wait_for_status(
+            &script,
+            "CAN transmission is disabled inside on_message handlers",
+        );
+
+        assert!(cmd_rx.try_recv().is_err());
+        stats
+            .publish_script_message(CanMessage {
+                id: 0x101,
+                dlc: 1,
+                data: vec![0xAA],
+                channel: 1,
+            })
+            .unwrap();
+        wait_for_status(&script, "wildcard matched");
+        script.stop();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.is_running.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn supports_multiple_scripts_add_reload_and_remove() {

@@ -3,7 +3,8 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+    mpsc::{SyncSender, TrySendError},
+    Arc, Mutex,
 };
 use std::time::Instant;
 
@@ -110,6 +111,20 @@ pub struct UdsLogEntry {
     pub can_id: u32,
     pub pdu: Vec<u8>,
     pub summary: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CanMessage {
+    pub id: u32,
+    pub dlc: usize,
+    pub data: Vec<u8>,
+    pub channel: u8,
+}
+
+struct ScriptMessageSubscriber {
+    id: u64,
+    sender: SyncSender<CanMessage>,
+    dropped_frames: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +465,8 @@ pub struct SharedStats {
     pub can2_tx: AtomicU64,
     pub last_error: Mutex<Option<String>>,
     pub trace_frames: Mutex<Vec<TraceFrame>>,
+    script_message_subscribers: Mutex<Vec<ScriptMessageSubscriber>>,
+    next_script_message_subscriber_id: AtomicU64,
     pub measurement_start: Mutex<Option<Instant>>,
     pub tx_list: Mutex<ChannelTxList>,
     pub diagnostics: Mutex<DiagnosticsState>,
@@ -481,6 +498,54 @@ impl SharedStats {
             trace.push(frame);
         }
     }
+
+    pub fn subscribe_script_messages(
+        &self,
+        sender: SyncSender<CanMessage>,
+    ) -> Result<(u64, Arc<AtomicU64>), String> {
+        let id = self
+            .next_script_message_subscriber_id
+            .fetch_add(1, Ordering::Relaxed);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let mut subscribers = self
+            .script_message_subscribers
+            .lock()
+            .map_err(|_| "Script message subscriber lock is poisoned".to_string())?;
+        subscribers.push(ScriptMessageSubscriber {
+            id,
+            sender,
+            dropped_frames: Arc::clone(&dropped_frames),
+        });
+        Ok((id, dropped_frames))
+    }
+
+    pub fn unsubscribe_script_messages(&self, id: u64) -> Result<(), String> {
+        let mut subscribers = self
+            .script_message_subscribers
+            .lock()
+            .map_err(|_| "Script message subscriber lock is poisoned".to_string())?;
+        subscribers.retain(|subscriber| subscriber.id != id);
+        Ok(())
+    }
+
+    pub fn publish_script_message(&self, message: CanMessage) -> Result<(), String> {
+        let mut subscribers = self
+            .script_message_subscribers
+            .lock()
+            .map_err(|_| "Script message subscriber lock is poisoned".to_string())?;
+        subscribers.retain_mut(
+            |subscriber| match subscriber.sender.try_send(message.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    subscriber.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            },
+        );
+        Ok(())
+    }
+
     pub fn elapsed_sec(&self) -> f64 {
         self.measurement_start
             .lock()

@@ -93,7 +93,7 @@ mod windows_pcan {
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
     use crate::state::{
-        decode_uds_summary, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
+        decode_uds_summary, CanMessage, ChannelProtocol, SharedStats, UdsLogEntry, WorkerCommand,
     };
     use crate::pcan_basic as pcan;
     use crate::plin::{LinManager, LinReceivedMessage};
@@ -354,6 +354,14 @@ mod windows_pcan {
             let is_extended = (msg.MSGTYPE & pcan::PCAN_MESSAGE_EXTENDED as u8) != 0;
             let len = dlc_to_len(msg.DLC);
             let payload = msg.DATA[..len].to_vec();
+            if let Err(error) = stats.publish_script_message(CanMessage {
+                id: msg.ID,
+                dlc: len,
+                data: payload.clone(),
+                channel,
+            }) {
+                stats.set_error(Some(error));
+            }
 
             if channel == 1 {
                 stats.can1_rx.fetch_add(1, Ordering::Relaxed);
@@ -496,6 +504,7 @@ mod unix_automotive {
     };
     use tokio::sync::mpsc;
     use super::handle_rx_uds_check;
+    use crate::state::CanMessage;
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
     use crate::state::{
@@ -562,6 +571,14 @@ mod unix_automotive {
                                         Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
                                     };
                                     let payload = frame.data().to_vec();
+                                    if let Err(error) = stats.publish_script_message(CanMessage {
+                                        id,
+                                        dlc: payload.len(),
+                                        data: payload.clone(),
+                                        channel: 1,
+                                    }) {
+                                        stats.set_error(Some(error));
+                                    }
                                     if let Some((fc_ch, fc_id, fc_ext, fc_fd, fc_data)) =
                                     handle_rx_uds_check(1, id, &payload, &mut isotp, &stats)
                                     {
