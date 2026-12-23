@@ -34,6 +34,16 @@ pub(crate) struct GraphWindowState {
     pub title: String,
     pub signal_search: String,
     pub signals: Vec<GraphSignalSelection>,
+    pub paused: bool,
+    pub paused_series: Option<Vec<GraphSeries>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GraphSeries {
+    pub label: String,
+    pub points: Vec<[f64; 2]>,
+    pub latest_value: Option<String>,
+    pub value_labels: Vec<(f64, String)>,
 }
 
 pub struct TraceUiState {

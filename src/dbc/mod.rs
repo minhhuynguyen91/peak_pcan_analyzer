@@ -176,6 +176,34 @@ impl DbcDatabase {
         )
     }
 
+    pub fn signal_value_descriptions(
+        &self,
+        id: u32,
+        is_extended: bool,
+        signal_name: &str,
+    ) -> Vec<(f64, String)> {
+        self.message_signals
+            .get(&(id, is_extended))
+            .and_then(|signals| {
+                signals
+                    .iter()
+                    .find(|signal| signal.definition.name() == signal_name)
+            })
+            .map(|signal| {
+                signal
+                    .value_descriptions
+                    .iter()
+                    .map(|(raw_value, description)| {
+                        (
+                            raw_value * signal.definition.factor + signal.definition.offset,
+                            description.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn resolve_id_or_name(&self, query: &str) -> Option<u32> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -343,14 +371,14 @@ NS_ :
 BS_:
 BU_: Node
 BO_ 291 TestMessage: 1 Node
- SG_ Mode : 0|2@1+ (1,0) [0|3] "" Node
+ SG_ Mode : 0|2@1+ (2,1) [0|7] "" Node
 VAL_ 291 Mode 0 "Off" 1 "On";
 "#,
         )
         .unwrap();
         let message = &dbc.messages()[0];
         let signal = &message.signals()[0];
-        let value_descriptions = dbc
+        let value_descriptions: Vec<(f64, String)> = dbc
             .value_descriptions_for_signal(*message.id(), signal.name())
             .unwrap()
             .iter()
@@ -362,13 +390,28 @@ VAL_ 291 Mode 0 "Off" 1 "On";
             &DbcSignal {
                 definition: signal.clone(),
                 extended_value_type: None,
-                value_descriptions,
+                value_descriptions: value_descriptions.clone(),
             },
         )
         .unwrap();
 
-        assert_eq!(decoded.numeric_value, 1.0);
+        assert_eq!(decoded.numeric_value, 3.0);
         assert_eq!(decoded.value_description.as_deref(), Some("On"));
+
+        let mut database = DbcDatabase::default();
+        database.insert_message(
+            (291, false),
+            message.name().clone(),
+            vec![DbcSignal {
+                definition: signal.clone(),
+                extended_value_type: None,
+                value_descriptions,
+            }],
+        );
+        assert_eq!(
+            database.signal_value_descriptions(291, false, "Mode"),
+            vec![(1.0, "Off".to_string()), (3.0, "On".to_string())]
+        );
     }
 
     #[test]

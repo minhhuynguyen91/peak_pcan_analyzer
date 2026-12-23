@@ -3,22 +3,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, RichText};
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints};
 
 use super::super::theme::{self, AppColors};
-use super::super::{GraphSignalSelection, GraphWindowState, TraceUiState};
+use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceProtocol};
 use crate::state::SharedStats;
 
 const MAX_GRAPH_POINTS: usize = 5_000;
-
-struct GraphSeries {
-    label: String,
-    points: Vec<[f64; 2]>,
-    latest_value: Option<String>,
-    value_labels: Vec<(f64, String)>,
-}
 
 pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
     let id = trace_ui.next_graph_window_id;
@@ -28,6 +21,8 @@ pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
         title: format!("Signal Graph {id}"),
         signal_search: String::new(),
         signals: Vec::new(),
+        paused: false,
+        paused_series: None,
     });
 }
 
@@ -106,8 +101,19 @@ fn render_graph_contents(
     let graph = &mut graph_windows[window_index];
     let catalog_can1 = dbc_can1.signal_catalog();
     let catalog_can2 = dbc_can2.signal_catalog();
-    let series = collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2);
+    let mut series = if graph.paused {
+        graph
+            .paused_series
+            .clone()
+            .unwrap_or_else(|| collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2))
+    } else {
+        collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2)
+    };
+    if graph.paused && graph.paused_series.is_none() {
+        graph.paused_series = Some(series.clone());
+    }
 
+    let mut pause_clicked = false;
     egui::TopBottomPanel::top(format!("graph_title_bar_{id}")).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Graph title:");
@@ -116,8 +122,28 @@ fn render_graph_contents(
                     .desired_width(300.0)
                     .hint_text("Enter a graph window title"),
             );
+            let pause_label = if graph.paused {
+                "▶ Resume Plot"
+            } else {
+                "⏸ Pause Plot"
+            };
+            if ui
+                .add(egui::Button::new(pause_label).selected(graph.paused))
+                .on_hover_text("Pause or resume updates to the plotted signal data")
+                .clicked()
+            {
+                pause_clicked = true;
+            }
         });
     });
+    if pause_clicked {
+        if graph.paused {
+            set_graph_paused(graph, false, &[]);
+            series = collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2);
+        } else {
+            set_graph_paused(graph, true, &series);
+        }
+    }
 
     egui::SidePanel::left(format!("graph_signals_{id}"))
         .resizable(true)
@@ -125,6 +151,13 @@ fn render_graph_contents(
         .min_width(260.0)
         .show(ctx, |ui| {
             ui.heading("Signals");
+            if graph.paused {
+                ui.label(
+                    RichText::new("Plot updates paused")
+                        .strong()
+                        .color(AppColors::TX_BADGE),
+                );
+            }
             ui.separator();
 
             ui.label(RichText::new("Selected signals").strong());
@@ -143,7 +176,10 @@ fn render_graph_contents(
                     .and_then(|item| item.latest_value.as_deref())
                     .unwrap_or("No data");
                 ui.horizontal(|ui| {
-                    if ui.small_button("✖").clicked() {
+                    if ui
+                        .add_enabled(!graph.paused, egui::Button::new("✖"))
+                        .clicked()
+                    {
                         remove_index = Some(index);
                     }
                     ui.label(RichText::new(label.clone()).color(AppColors::DBC_NAME))
@@ -157,7 +193,8 @@ fn render_graph_contents(
 
             ui.separator();
             ui.label(RichText::new("Add from DBC").strong());
-            ui.add(
+            ui.add_enabled(
+                !graph.paused,
                 egui::TextEdit::singleline(&mut graph.signal_search)
                     .hint_text("Search messages and signals"),
             );
@@ -177,40 +214,96 @@ fn render_graph_contents(
             return;
         }
 
-        if series.iter().all(|item| item.points.is_empty()) {
-            ui.label(
-                RichText::new("Waiting for frames matching the selected signals.")
-                    .color(AppColors::TEXT_MUTED),
-            );
-        }
-
-        Plot::new(format!("signal_graph_plot_{id}"))
-            .legend(Legend::default())
-            .x_axis_label("Time (s)")
-            .y_axis_label("Signal value")
-            .label_formatter(|name, point| {
-                let value = series
-                    .iter()
-                    .find(|item| item.label == name)
-                    .and_then(|item| {
-                        item.value_labels
-                            .iter()
-                            .find(|(numeric, _)| (*numeric - point.y).abs() < 1e-6)
-                    })
-                    .map(|(_, description)| description.clone())
-                    .unwrap_or_else(|| format!("{:.3}", point.y));
-                format!("{name}\nTime: {:.3} s\nValue: {value}", point.x)
-            })
-            .show(ui, |plot_ui| {
-                for item in &series {
-                    if !item.points.is_empty() {
-                        plot_ui.line(
-                            Line::new(PlotPoints::from(item.points.clone())).name(&item.label),
-                        );
+        let plot_height = (ui.available_height() - 58.0).max(240.0);
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, item) in series.iter().enumerate() {
+                        render_signal_column(ui, id, index, item, plot_height);
                     }
-                }
+                });
             });
     });
+}
+
+fn render_signal_column(
+    ui: &mut egui::Ui,
+    graph_id: u64,
+    index: usize,
+    series: &GraphSeries,
+    plot_height: f32,
+) {
+    ui.vertical(|ui| {
+        ui.set_min_width(380.0);
+        ui.label(
+            RichText::new(&series.label)
+                .strong()
+                .color(AppColors::DBC_NAME),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Value: {}",
+                series.latest_value.as_deref().unwrap_or("No data")
+            ))
+            .color(AppColors::TEXT_MUTED),
+        );
+        if series.points.is_empty() {
+            ui.label(RichText::new("Waiting for matching frames").color(AppColors::TEXT_MUTED));
+        }
+
+        let mut plot = Plot::new(format!("signal_graph_plot_{graph_id}_{index}"))
+            .width(370.0)
+            .height(plot_height)
+            .x_axis_label("Time (s)")
+            .y_axis_label("Value")
+            .y_axis_min_width(100.0);
+
+        if !series.value_labels.is_empty() {
+            let grid_labels = series.value_labels.clone();
+            let axis_labels = series.value_labels.clone();
+            plot = plot
+                .y_grid_spacer(move |input| enum_grid_marks(input, &grid_labels))
+                .y_axis_formatter(move |mark, _range| enum_axis_label(mark.value, &axis_labels));
+        }
+
+        plot.show(ui, |plot_ui| {
+            if !series.points.is_empty() {
+                plot_ui.line(Line::new(PlotPoints::from(series.points.clone())));
+            }
+        });
+    });
+}
+
+fn enum_grid_marks(input: GridInput, labels: &[(f64, String)]) -> Vec<GridMark> {
+    let mut marks = labels
+        .iter()
+        .filter(|(value, _)| *value >= input.bounds.0 && *value <= input.bounds.1)
+        .map(|(value, _)| GridMark {
+            value: *value,
+            step_size: 1.0,
+        })
+        .collect::<Vec<_>>();
+    marks.sort_by(|left, right| left.value.total_cmp(&right.value));
+    marks.dedup_by(|left, right| axis_values_match(left.value, right.value));
+    marks
+}
+
+fn enum_axis_label(value: f64, labels: &[(f64, String)]) -> String {
+    labels
+        .iter()
+        .find(|(numeric, _)| axis_values_match(*numeric, value))
+        .map(|(_, description)| description.clone())
+        .unwrap_or_else(|| format!("{value:.3}"))
+}
+
+fn axis_values_match(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 1e-6 * left.abs().max(right.abs()).max(1.0)
+}
+
+fn set_graph_paused(graph: &mut GraphWindowState, paused: bool, series: &[GraphSeries]) {
+    graph.paused = paused;
+    graph.paused_series = paused.then(|| series.to_vec());
 }
 
 fn render_signal_catalog(
@@ -256,7 +349,7 @@ fn render_signal_catalog(
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !selected,
+                            !selected && !graph.paused,
                             egui::Button::new(if selected { "Added" } else { "Add" }),
                         )
                         .clicked()
@@ -286,6 +379,15 @@ fn collect_graph_series(
         .collect::<Vec<_>>();
     if series.is_empty() {
         return series;
+    }
+    for (index, signal) in signals.iter().enumerate() {
+        let dbc = if signal.channel == 1 {
+            dbc_can1
+        } else {
+            dbc_can2
+        };
+        series[index].value_labels =
+            dbc.signal_value_descriptions(signal.id, signal.is_extended, &signal.signal_name);
     }
 
     let mut signal_indexes: HashMap<(u8, u32, bool), Vec<usize>> = HashMap::new();
@@ -339,17 +441,6 @@ fn collect_graph_series(
             series[index]
                 .points
                 .push([frame.timestamp_sec, value.numeric_value]);
-            if let Some(description) = &value.value_description {
-                if !series[index]
-                    .value_labels
-                    .iter()
-                    .any(|(numeric, _)| (*numeric - value.numeric_value).abs() < 1e-6)
-                {
-                    series[index]
-                        .value_labels
-                        .push((value.numeric_value, description.clone()));
-                }
-            }
             if series[index].latest_value.is_none() {
                 series[index].latest_value = Some(
                     value
@@ -397,6 +488,7 @@ mod tests {
         assert_eq!(trace_ui.graph_windows.len(), 2);
         assert_eq!(trace_ui.graph_windows[0].id, 1);
         assert_eq!(trace_ui.graph_windows[0].title, "Signal Graph 1");
+        assert!(!trace_ui.graph_windows[0].paused);
         assert_eq!(trace_ui.graph_windows[1].id, 2);
         assert_eq!(trace_ui.graph_windows[1].title, "Signal Graph 2");
     }
@@ -412,5 +504,52 @@ mod tests {
         };
 
         assert_eq!(graph_signal_label(&signal), "Ch B — EngineStatus.Speed");
+    }
+
+    #[test]
+    fn pausing_graph_freezes_the_current_series_snapshot() {
+        let mut trace_ui = TraceUiState::default();
+        add_graph_window(&mut trace_ui);
+        let graph = &mut trace_ui.graph_windows[0];
+        let mut live_series = vec![GraphSeries {
+            label: "Ch A — EngineStatus.Speed".to_string(),
+            points: vec![[1.0, 20.0]],
+            latest_value: Some("20 km/h".to_string()),
+            value_labels: Vec::new(),
+        }];
+
+        set_graph_paused(graph, true, &live_series);
+        live_series[0].points.push([2.0, 40.0]);
+
+        assert!(graph.paused);
+        assert_eq!(
+            graph.paused_series.as_ref().unwrap()[0].points,
+            vec![[1.0, 20.0]]
+        );
+
+        set_graph_paused(graph, false, &[]);
+        assert!(!graph.paused);
+        assert!(graph.paused_series.is_none());
+    }
+
+    #[test]
+    fn enum_y_axis_uses_descriptions_for_visible_values() {
+        let labels = vec![
+            (1.0, "On".to_string()),
+            (0.0, "Off".to_string()),
+            (1.0, "On".to_string()),
+        ];
+        let marks = enum_grid_marks(
+            GridInput {
+                bounds: (-0.5, 1.5),
+                base_step_size: 0.1,
+            },
+            &labels,
+        );
+
+        assert_eq!(marks.len(), 2);
+        assert_eq!(enum_axis_label(marks[0].value, &labels), "Off");
+        assert_eq!(enum_axis_label(marks[1].value, &labels), "On");
+        assert_eq!(enum_axis_label(0.5, &labels), "0.500");
     }
 }
