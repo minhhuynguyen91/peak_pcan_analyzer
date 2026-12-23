@@ -41,6 +41,7 @@ pub(crate) struct GraphWindowState {
 #[derive(Clone, Debug)]
 pub(crate) struct GraphSeries {
     pub label: String,
+    pub color: egui::Color32,
     pub points: Vec<[f64; 2]>,
     pub latest_value: Option<String>,
     pub value_labels: Vec<(f64, String)>,

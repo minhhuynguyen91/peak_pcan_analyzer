@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints};
 
 use super::super::theme::{self, AppColors};
@@ -12,6 +12,18 @@ use crate::filter::{TraceEventKind, TraceProtocol};
 use crate::state::SharedStats;
 
 const MAX_GRAPH_POINTS: usize = 5_000;
+const SIGNAL_COLORS: [Color32; 10] = [
+    Color32::from_rgb(46, 134, 193),
+    Color32::from_rgb(230, 126, 34),
+    Color32::from_rgb(39, 174, 96),
+    Color32::from_rgb(190, 75, 145),
+    Color32::from_rgb(183, 142, 35),
+    Color32::from_rgb(126, 94, 190),
+    Color32::from_rgb(214, 75, 75),
+    Color32::from_rgb(25, 150, 155),
+    Color32::from_rgb(185, 91, 52),
+    Color32::from_rgb(70, 145, 105),
+];
 
 pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
     let id = trace_ui.next_graph_window_id;
@@ -182,6 +194,9 @@ fn render_graph_contents(
                     {
                         remove_index = Some(index);
                     }
+                    if let Some(item) = series.get(index) {
+                        ui.colored_label(item.color, "●");
+                    }
                     ui.label(RichText::new(label.clone()).color(AppColors::DBC_NAME))
                         .on_hover_text(label);
                     ui.label(value);
@@ -236,11 +251,14 @@ fn render_signal_column(
 ) {
     ui.vertical(|ui| {
         ui.set_min_width(380.0);
-        ui.label(
-            RichText::new(&series.label)
-                .strong()
-                .color(AppColors::DBC_NAME),
-        );
+        ui.horizontal(|ui| {
+            ui.colored_label(series.color, "●");
+            ui.label(
+                RichText::new(&series.label)
+                    .strong()
+                    .color(AppColors::DBC_NAME),
+            );
+        });
         ui.label(
             RichText::new(format!(
                 "Value: {}",
@@ -269,7 +287,8 @@ fn render_signal_column(
 
         plot.show(ui, |plot_ui| {
             if !series.points.is_empty() {
-                plot_ui.line(Line::new(PlotPoints::from(series.points.clone())));
+                plot_ui
+                    .line(Line::new(PlotPoints::from(series.points.clone())).color(series.color));
             }
         });
     });
@@ -299,6 +318,10 @@ fn enum_axis_label(value: f64, labels: &[(f64, String)]) -> String {
 
 fn axis_values_match(left: f64, right: f64) -> bool {
     (left - right).abs() <= 1e-6 * left.abs().max(right.abs()).max(1.0)
+}
+
+fn signal_color(index: usize) -> Color32 {
+    SIGNAL_COLORS[index % SIGNAL_COLORS.len()]
 }
 
 fn set_graph_paused(graph: &mut GraphWindowState, paused: bool, series: &[GraphSeries]) {
@@ -370,8 +393,10 @@ fn collect_graph_series(
 ) -> Vec<GraphSeries> {
     let mut series = signals
         .iter()
-        .map(|signal| GraphSeries {
+        .enumerate()
+        .map(|(index, signal)| GraphSeries {
             label: graph_signal_label(signal),
+            color: signal_color(index),
             points: Vec::new(),
             latest_value: None,
             value_labels: Vec::new(),
@@ -513,6 +538,7 @@ mod tests {
         let graph = &mut trace_ui.graph_windows[0];
         let mut live_series = vec![GraphSeries {
             label: "Ch A — EngineStatus.Speed".to_string(),
+            color: SIGNAL_COLORS[0],
             points: vec![[1.0, 20.0]],
             latest_value: Some("20 km/h".to_string()),
             value_labels: Vec::new(),
