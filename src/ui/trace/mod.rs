@@ -116,7 +116,9 @@ fn render_launcher_bar(
             ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
         }
 
-        ui.toggle_value(&mut app.script.show_window, "🐍 Python Script");
+        if let Ok(mut script) = app.script.lock() {
+            ui.toggle_value(&mut script.show_window, "🐍 Python Script");
+        }
 
         if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
             ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::mpsc;
 
+use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
-use crate::script_engine::ScriptController;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -116,11 +116,15 @@ pub struct PcanProFdApp {
     pub(crate) lin2_bitrate: u16,
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
     pub(crate) dark_mode: bool,
-    pub(crate) script: ScriptController,
+    pub(crate) script: SharedScriptController,
 }
 
 impl PcanProFdApp {
-    pub fn new(cmd_tx: mpsc::UnboundedSender<WorkerCommand>, stats: Arc<SharedStats>) -> Self {
+    pub fn new(
+        cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+        stats: Arc<SharedStats>,
+        script: SharedScriptController,
+    ) -> Self {
         Self {
             cmd_tx,
             stats,
@@ -135,7 +139,7 @@ impl PcanProFdApp {
             lin2_bitrate: 19_200,
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
             dark_mode: true,
-            script: ScriptController::default(),
+            script,
         }
     }
 }

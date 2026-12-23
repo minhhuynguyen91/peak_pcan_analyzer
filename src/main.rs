@@ -11,6 +11,7 @@
 mod pcan_basic;
 
 mod cdd;
+mod control_api;
 mod dbc;
 mod export;
 mod filter;
@@ -24,19 +25,125 @@ mod tx_generator;
 mod ui;
 mod worker;
 
-use std::sync::Arc;
+use std::error::Error;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use tokio::sync::mpsc;
 
+use control_api::{ControlApiState, SharedScriptController, VirtualCanBackend};
+use script_engine::ScriptController;
 use state::SharedStats;
 use ui::PcanProFdApp;
 
-fn main() -> eframe::Result<()> {
+struct CliArgs {
+    control_port: Option<u16>,
+    control_token: Option<String>,
+    headless: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String> {
+    let mut args = args.into_iter();
+    let mut parsed = CliArgs {
+        control_port: None,
+        control_token: None,
+        headless: false,
+    };
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--control-port" => {
+                let port = args
+                    .next()
+                    .ok_or_else(|| "--control-port requires a port number".to_string())?
+                    .parse::<u16>()
+                    .map_err(|_| "--control-port must be between 1 and 65535".to_string())?;
+                if port == 0 {
+                    return Err("--control-port must be between 1 and 65535".to_string());
+                }
+                parsed.control_port = Some(port);
+            }
+            "--control-token" => {
+                let token = args
+                    .next()
+                    .ok_or_else(|| "--control-token requires a value".to_string())?;
+                if token.is_empty() {
+                    return Err("--control-token must not be empty".to_string());
+                }
+                parsed.control_token = Some(token);
+            }
+            "--headless" => parsed.headless = true,
+            "--help" | "-h" => {
+                println!(
+                    "Usage: pcan_pro_fd_analysis [--control-port PORT] [--control-token TOKEN] [--headless]"
+                );
+                std::process::exit(0);
+            }
+            _ => return Err(format!("unknown argument: {argument}")),
+        }
+    }
+    if parsed.headless && parsed.control_port.is_none() {
+        return Err("--headless requires --control-port".to_string());
+    }
+    if parsed.control_token.is_some() && parsed.control_port.is_none() {
+        return Err("--control-token requires --control-port".to_string());
+    }
+    Ok(parsed)
+}
+
+fn resolve_control_token(token: Option<String>) -> Result<(String, bool), rand::Error> {
+    match token {
+        Some(token) => Ok((token, false)),
+        None => Ok((control_api::generate_token()?, true)),
+    }
+}
+
+fn log_control_server(port: u16, token: &str, generated: bool) {
+    println!("Control API listening at http://127.0.0.1:{port}");
+    if generated {
+        println!("Control API bearer token: {token}");
+    } else {
+        println!("Control API bearer token was supplied via --control-token.");
+    }
+    println!("Remote CAN commands are isolated to the software-only virtual backend.");
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = parse_args().map_err(std::io::Error::other)?;
+    let scripts: SharedScriptController = Arc::new(Mutex::new(ScriptController::default()));
+
+    if args.headless {
+        let port = args.control_port.expect("validated control port");
+        let listener = control_api::bind_loopback(port)?;
+        let (token, generated) = resolve_control_token(args.control_token)?;
+        log_control_server(port, &token, generated);
+        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        control_api::serve_blocking(listener, ControlApiState { scripts, backend }, token)?;
+        return Ok(());
+    }
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let stats = Arc::new(SharedStats::default());
 
     worker::spawn_can_worker(cmd_rx, Arc::clone(&stats));
+
+    if let Some(port) = args.control_port {
+        let listener = control_api::bind_loopback(port)?;
+        let (token, generated) = resolve_control_token(args.control_token)?;
+        log_control_server(port, &token, generated);
+        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        control_api::spawn_server(
+            listener,
+            ControlApiState {
+                scripts: Arc::clone(&scripts),
+                backend,
+            },
+            token,
+        );
+    }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -48,6 +155,32 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PCAN-USB Pro FD Analysis",
         native_options,
-        Box::new(|_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats)))),
-    )
+        Box::new(move |_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_api_is_disabled_without_flags() {
+        let args = parse_args_from(Vec::<String>::new()).unwrap();
+        assert_eq!(args.control_port, None);
+        assert_eq!(args.control_token, None);
+        assert!(!args.headless);
+    }
+
+    #[test]
+    fn headless_requires_control_port() {
+        assert!(parse_args_from(vec!["--headless".to_string()]).is_err());
+    }
+
+    #[test]
+    fn token_requires_control_port() {
+        assert!(
+            parse_args_from(vec!["--control-token".to_string(), "secret".to_string()]).is_err()
+        );
+    }
 }

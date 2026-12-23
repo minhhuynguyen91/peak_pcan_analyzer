@@ -75,13 +75,14 @@ impl SessionConfig {
         let ui_guard = app.trace_ui.lock().unwrap();
         let tx_list = app.stats.tx_list.lock().unwrap().clone();
         let diagnostics = app.stats.diagnostics.lock().unwrap();
-        let script_paths: Vec<PathBuf> = app
-            .script
+        let script = app.script.lock().unwrap();
+        let script_paths: Vec<PathBuf> = script
             .scripts
             .iter()
             .filter_map(|s| s.path.clone())
             .collect();
-        let active_script_path = app.script.active_script().and_then(|s| s.path.clone());
+        let active_script_path = script.active_script().and_then(|s| s.path.clone());
+        let show_script_window = script.show_window;
 
         Self {
             version: 1,
@@ -122,7 +123,7 @@ impl SessionConfig {
             tx_list,
             script_paths,
             active_script_path,
-            show_script_window: app.script.show_window,
+            show_script_window,
             graph_windows: ui_guard
                 .graph_windows
                 .iter()
@@ -247,17 +248,20 @@ impl SessionConfig {
         }
         drop(diagnostics);
 
-        app.script.show_window = self.show_script_window;
+        let mut script = app
+            .script
+            .lock()
+            .map_err(|_| "Script controller lock is poisoned".to_string())?;
+        script.show_window = self.show_script_window;
         if !self.script_paths.is_empty() {
-            app.script.load_from_paths(self.script_paths);
+            script.load_from_paths(self.script_paths);
             if let Some(active_path) = self.active_script_path {
-                if let Some(idx) = app
-                    .script
+                if let Some(idx) = script
                     .scripts
                     .iter()
                     .position(|s| s.path.as_ref() == Some(&active_path))
                 {
-                    app.script.active_idx = idx;
+                    script.active_idx = idx;
                 }
             }
         }
@@ -420,7 +424,13 @@ mod tests {
 
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let stats = Arc::new(crate::state::SharedStats::default());
-        let app = PcanProFdApp::new(cmd_tx, Arc::clone(&stats));
+        let app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(
+                crate::script_engine::ScriptController::default(),
+            )),
+        );
         {
             let mut trace_ui = app.trace_ui.lock().unwrap();
             trace_ui.graph_windows.push(GraphWindowState {
@@ -462,7 +472,13 @@ mod tests {
 
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let restored_stats = Arc::new(crate::state::SharedStats::default());
-        let mut restored_app = PcanProFdApp::new(cmd_tx, Arc::clone(&restored_stats));
+        let mut restored_app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&restored_stats),
+            Arc::new(std::sync::Mutex::new(
+                crate::script_engine::ScriptController::default(),
+            )),
+        );
         config.apply_to_app(&mut restored_app).unwrap();
 
         let trace_ui = restored_app.trace_ui.lock().unwrap();
