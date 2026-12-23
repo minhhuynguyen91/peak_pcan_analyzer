@@ -528,6 +528,26 @@ pub fn parse_hex_bytes(raw: &str) -> Vec<u8> {
         .collect()
 }
 
+pub fn normalize_hex_bytes_input(raw: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    for token in raw
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|token| !token.is_empty())
+    {
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = u8::from_str_radix(hex, 16).ok()?;
+        bytes.push(format!("{byte:02X}"));
+    }
+
+    Some(bytes.join(" "))
+}
+
 pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
     if pdu.is_empty() {
         return "Empty PDU".to_string();
@@ -754,6 +774,20 @@ mod tests {
         channel.functional_req_id_input = "0x18DB33F1".to_string();
         channel.sync_ids_from_inputs();
         assert_eq!(channel.outgoing_request_target(), (0x18DB33F1, true));
+    }
+
+    #[test]
+    fn normalizes_prefixed_hex_request_bytes() {
+        assert_eq!(
+            normalize_hex_bytes_input("0x11 22 0x33"),
+            Some("11 22 33".to_string())
+        );
+        assert_eq!(
+            normalize_hex_bytes_input("0Xf, 0x01; a"),
+            Some("0F 01 0A".to_string())
+        );
+        assert_eq!(normalize_hex_bytes_input("0x11 0x"), None);
+        assert_eq!(normalize_hex_bytes_input("0x111"), None);
     }
 
     #[test]

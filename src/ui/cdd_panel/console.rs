@@ -3,8 +3,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::send_current_uds_request;
 use crate::state::{
-    classify_uds_response, parse_hex_bytes, DiagnosticsState, UdsFeedbackStatus, UdsLogEntry,
-    UdsResponseKind, WorkerCommand,
+    classify_uds_response, normalize_hex_bytes_input, parse_hex_bytes, DiagnosticsState,
+    UdsFeedbackStatus, UdsLogEntry, UdsResponseKind, WorkerCommand,
 };
 use crate::ui::theme::AppColors;
 
@@ -60,13 +60,18 @@ fn render_request_composer(
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         let input_width = ui.available_width().min(360.0);
-        ui.add(
+        let input_response = ui.add(
             egui::TextEdit::multiline(&mut diag.custom_pdu_input)
                 .font(egui::TextStyle::Monospace)
-                .hint_text("e.g. 10 01 or multi-frame 2E F1 90 ...")
+                .hint_text("e.g. 0x10 01 or 0x2E, 0xF1, 0x90")
                 .desired_rows(2)
                 .desired_width(input_width),
         );
+        if input_response.lost_focus() {
+            if let Some(normalized) = normalize_hex_bytes_input(&diag.custom_pdu_input) {
+                diag.custom_pdu_input = normalized;
+            }
+        }
 
         let send_btn = egui::Button::new(
             RichText::new("⚡ Send UDS Request")

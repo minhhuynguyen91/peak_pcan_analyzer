@@ -10,7 +10,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::theme;
 use super::PcanProFdApp;
-use crate::state::{parse_hex_bytes, ChannelProtocol, DiagnosticsState, WorkerCommand};
+use crate::state::{
+    normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagnosticsState, WorkerCommand,
+};
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let show_diag = app
@@ -72,6 +74,9 @@ pub(super) fn send_current_uds_request(
     service_idx: Option<usize>,
     cmd_tx: &UnboundedSender<WorkerCommand>,
 ) {
+    if let Some(normalized) = normalize_hex_bytes_input(&diag.custom_pdu_input) {
+        diag.custom_pdu_input = normalized;
+    }
     let pdu = parse_hex_bytes(&diag.custom_pdu_input);
     let Some(&req_sid) = pdu.first() else {
         return;
