@@ -184,6 +184,8 @@ impl SessionConfig {
                     signals: config.signals,
                     paused: false,
                     paused_series: None,
+                    measure_time_enabled: false,
+                    time_markers: [None, None],
                 }
             })
             .collect();
@@ -434,6 +436,8 @@ mod tests {
                 }],
                 paused: false,
                 paused_series: None,
+                measure_time_enabled: false,
+                time_markers: [None, None],
             });
         }
         {

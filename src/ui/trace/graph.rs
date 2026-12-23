@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotBounds, PlotPoints, VLine};
 
 use super::super::theme::{self, AppColors};
 use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
@@ -35,6 +35,8 @@ pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
         signals: Vec::new(),
         paused: false,
         paused_series: None,
+        measure_time_enabled: false,
+        time_markers: [None, None],
     });
 }
 
@@ -126,8 +128,9 @@ fn render_graph_contents(
     }
 
     let mut pause_clicked = false;
+    let mut clear_time_markers = false;
     egui::TopBottomPanel::top(format!("graph_title_bar_{id}")).show(ctx, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Graph title:");
             ui.add(
                 egui::TextEdit::singleline(&mut graph.title)
@@ -146,8 +149,36 @@ fn render_graph_contents(
             {
                 pause_clicked = true;
             }
+
+            ui.separator();
+            ui.checkbox(&mut graph.measure_time_enabled, "Measure Δt")
+                .on_hover_text(
+                    "Click the graph twice to place time markers and measure the interval.",
+                );
+            if graph.measure_time_enabled {
+                ui.label("Click once for T1, then again for T2");
+            }
+            if let Some((t1, t2, delta)) = time_measurement(graph.time_markers) {
+                ui.strong(format!(
+                    "T1 {t1:.6}s   T2 {t2:.6}s   Δt {delta:.6}s ({:.3}ms)",
+                    delta * 1_000.0
+                ));
+            } else if let Some(t1) = graph.time_markers[0] {
+                ui.strong(format!("T1 {t1:.6}s"));
+            }
+            if graph.time_markers[0].is_some() && ui.button("Clear marks").clicked() {
+                clear_time_markers = true;
+            }
+            ui.label(
+                RichText::new("Wheel/drag: pan X · Ctrl+wheel: zoom · double-click: fit")
+                    .small()
+                    .color(AppColors::TEXT_MUTED),
+            );
         });
     });
+    if clear_time_markers {
+        graph.time_markers = [None, None];
+    }
     if pause_clicked {
         if graph.paused {
             set_graph_paused(graph, false, &[]);
@@ -230,15 +261,29 @@ fn render_graph_contents(
         }
 
         let plot_height = (ui.available_height() - 58.0).max(240.0);
+        let mut clicked_time = None;
         egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (index, item) in series.iter().enumerate() {
-                        render_signal_column(ui, id, index, item, plot_height);
+                        if let Some(time) = render_signal_column(
+                            ui,
+                            id,
+                            index,
+                            item,
+                            plot_height,
+                            graph.time_markers,
+                            graph.measure_time_enabled,
+                        ) {
+                            clicked_time = Some(time);
+                        }
                     }
                 });
             });
+        if let Some(time) = clicked_time {
+            add_time_marker(&mut graph.time_markers, time);
+        }
     });
 }
 
@@ -248,7 +293,10 @@ fn render_signal_column(
     index: usize,
     series: &GraphSeries,
     plot_height: f32,
-) {
+    time_markers: [Option<f64>; 2],
+    measure_time_enabled: bool,
+) -> Option<f64> {
+    let mut clicked_time = None;
     ui.vertical(|ui| {
         ui.set_min_width(380.0);
         ui.horizontal(|ui| {
@@ -273,6 +321,13 @@ fn render_signal_column(
         let mut plot = Plot::new(format!("signal_graph_plot_{graph_id}_{index}"))
             .width(370.0)
             .height(plot_height)
+            .link_axis(
+                format!("signal_graph_time_axis_{graph_id}"),
+                egui::Vec2b::new(true, false),
+            )
+            .allow_zoom(egui::Vec2b::new(true, false))
+            .allow_scroll(false)
+            .allow_drag(egui::Vec2b::new(true, false))
             .x_axis_label("Time (s)")
             .y_axis_label("Value")
             .y_axis_min_width(100.0);
@@ -290,8 +345,63 @@ fn render_signal_column(
                 plot_ui
                     .line(Line::new(PlotPoints::from(series.points.clone())).color(series.color));
             }
+            for (index, time) in time_markers.iter().enumerate() {
+                if let Some(time) = time {
+                    plot_ui.vline(
+                        VLine::new(*time)
+                            .name(format!("T{}", index + 1))
+                            .color(if index == 0 {
+                                Color32::from_rgb(255, 190, 40)
+                            } else {
+                                Color32::from_rgb(30, 210, 230)
+                            })
+                            .width(2.0_f32),
+                    );
+                }
+            }
+            if measure_time_enabled && plot_ui.response().clicked() {
+                clicked_time = plot_ui.pointer_coordinate().map(|point| point.x);
+            }
+            if plot_ui.response().hovered() {
+                let scroll_y = plot_ui.ctx().input(|input| {
+                    if input.modifiers.ctrl || input.modifiers.command {
+                        0.0
+                    } else {
+                        input.smooth_scroll_delta.y
+                    }
+                });
+                let bounds = plot_ui.plot_bounds();
+                let width = plot_ui.response().rect.width();
+                if scroll_y != 0.0 && width > 0.0 && bounds.is_valid_x() {
+                    let shift = -f64::from(scroll_y) * bounds.width() / f64::from(width);
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                        [bounds.min()[0] + shift, bounds.min()[1]],
+                        [bounds.max()[0] + shift, bounds.max()[1]],
+                    ));
+                    plot_ui.set_auto_bounds(egui::Vec2b::new(false, true));
+                }
+            }
         });
     });
+    clicked_time
+}
+
+fn add_time_marker(markers: &mut [Option<f64>; 2], time: f64) {
+    if !time.is_finite() {
+        return;
+    }
+    match markers {
+        [None, _] => *markers = [Some(time), None],
+        [Some(_), None] => markers[1] = Some(time),
+        [Some(_), Some(_)] => *markers = [Some(time), None],
+    }
+}
+
+fn time_measurement(markers: [Option<f64>; 2]) -> Option<(f64, f64, f64)> {
+    match markers {
+        [Some(t1), Some(t2)] => Some((t1, t2, (t2 - t1).abs())),
+        _ => None,
+    }
 }
 
 fn enum_grid_marks(input: GridInput, labels: &[(f64, String)]) -> Vec<GridMark> {
@@ -556,6 +666,20 @@ mod tests {
         set_graph_paused(graph, false, &[]);
         assert!(!graph.paused);
         assert!(graph.paused_series.is_none());
+    }
+
+    #[test]
+    fn time_markers_measure_an_absolute_delta_and_restart_after_two_points() {
+        let mut markers = [None, None];
+        add_time_marker(&mut markers, 4.25);
+        assert_eq!(time_measurement(markers), None);
+
+        add_time_marker(&mut markers, 1.5);
+        assert_eq!(time_measurement(markers), Some((4.25, 1.5, 2.75)));
+
+        add_time_marker(&mut markers, 8.0);
+        assert_eq!(markers, [Some(8.0), None]);
+        assert_eq!(time_measurement(markers), None);
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub(crate) struct GraphWindowState {
     pub signals: Vec<GraphSignalSelection>,
     pub paused: bool,
     pub paused_series: Option<Vec<GraphSeries>>,
+    pub measure_time_enabled: bool,
+    pub time_markers: [Option<f64>; 2],
 }
 
 #[derive(Clone, Debug)]

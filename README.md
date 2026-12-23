@@ -11,7 +11,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - LIN capture uses monitor-only mode, with an independently selectable baud rate (default `19,200 bit/s`).
   - Separate native OS popup windows show the selected protocol, including LIN frame IDs and payloads; DBC decoding applies to CAN only.
   - Load an independent Vector `.dbc` database per CAN channel to resolve symbolic message names.
-  - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists.
+  - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists. Pan and zoom the shared time axis, then place two time markers to measure Δt.
   - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
 - **CDD / UDS Diagnostics:** Load one CDD per CAN channel, choose physical or functional addressing with separate request IDs, and enter hex bytes with optional `0x` prefixes (normalized when leaving the field or sending). Optionally enable periodic Tester Present (`3E 00` or `3E 80`) while measuring, with a configurable interval in milliseconds (default `2,000 ms`). These settings are saved with the session.
