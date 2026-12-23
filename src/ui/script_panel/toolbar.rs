@@ -133,6 +133,11 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                     );
                     ui.label("Handlers receive message.id, message.dlc, message.data, and message.channel; message.byte(index) returns one payload byte.");
                     ui.label("After setup, scripts with handlers listen until Stop Script. Handlers are receive-only; CAN transmit functions are disabled inside them.");
+                    ui.add_space(4.0);
+                    ui.label("Wait synchronously for a CAN message ID within a timeout (in ms); returns 1 when received or -1 on timeout/error:");
+                    ui.code(
+                        "@bus.wait_for_message(0x100, 1000)\ndef on_wait(result):\n    if result == 1:\n        send_can1(0x200, [0x01])",
+                    );
 
                     ui.separator();
                     ui.heading("Useful Python built-ins");

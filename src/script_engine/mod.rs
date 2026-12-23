@@ -7,7 +7,7 @@ use std::sync::{
     mpsc as std_mpsc, Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustpython_vm as vm;
 use tokio::sync::mpsc;
@@ -342,6 +342,50 @@ impl ScriptEntry {
                 if let Err(exc) = bus_module.set_attr("on_message", on_message, vm) {
                     return python_error_message!(vm, exc, &import_path_hint);
                 }
+
+                let wait_stats = Arc::clone(&stats);
+                let wait_cancel = Arc::clone(&stop_flag);
+                let wait_for_message = vm.new_function(
+                    "wait_for_message",
+                    move |message_id: PyObjectRef,
+                          timeout_ms: PyObjectRef,
+                          vm: &VirtualMachine|
+                          -> vm::PyResult<PyObjectRef> {
+                        let parsed_id = parse_wait_message_id(message_id, vm);
+                        let parsed_timeout = parse_wait_timeout_ms(timeout_ms, vm);
+                        let stats = Arc::clone(&wait_stats);
+                        let cancel = Arc::clone(&wait_cancel);
+
+                        let decorator = vm.new_function(
+                            "wait_for_message_decorator",
+                            move |callback: PyObjectRef,
+                                  vm: &VirtualMachine|
+                                  -> vm::PyResult<PyObjectRef> {
+                                if !callback.is_callable() {
+                                    return Err(vm.new_type_error(
+                                        "wait_for_message decorator requires a callable"
+                                            .to_string(),
+                                    ));
+                                }
+
+                                let result = match (parsed_id, parsed_timeout) {
+                                    (Some(id), Some(ms)) => {
+                                        wait_for_can_message(&stats, &cancel, id, ms)
+                                    }
+                                    _ => -1,
+                                };
+
+                                let status_obj: PyObjectRef = vm.ctx.new_int(result).into();
+                                invoke_wait_callback(&callback, &status_obj, vm)?;
+                                Ok(status_obj)
+                            },
+                        );
+                        Ok(decorator.into())
+                    },
+                );
+                if let Err(exc) = bus_module.set_attr("wait_for_message", wait_for_message, vm) {
+                    return python_error_message!(vm, exc, &import_path_hint);
+                }
                 let bus_object: PyObjectRef = bus_module.into();
                 let sys_modules = match vm.sys_module.get_attr("modules", vm) {
                     Ok(sys_modules) => sys_modules,
@@ -495,6 +539,81 @@ class _CANMessage:
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
+}
+
+fn parse_wait_message_id(message_id: PyObjectRef, vm: &VirtualMachine) -> Option<u32> {
+    let id = message_id.try_into_value::<u32>(vm).ok()?;
+    (id <= 0x1FFF_FFFF).then_some(id)
+}
+
+fn parse_wait_timeout_ms(timeout_ms: PyObjectRef, vm: &VirtualMachine) -> Option<f64> {
+    let ms = if let Ok(value) = timeout_ms.clone().try_into_value::<f64>(vm) {
+        value
+    } else {
+        timeout_ms.try_into_value::<i64>(vm).ok()? as f64
+    };
+    (ms.is_finite() && ms >= 0.0).then_some(ms)
+}
+
+fn wait_for_can_message(
+    stats: &SharedStats,
+    stop_flag: &AtomicBool,
+    message_id: u32,
+    timeout_ms: f64,
+) -> i32 {
+    let (wait_tx, wait_rx) = std_mpsc::sync_channel(256);
+    let Ok((sub_id, _)) = stats.subscribe_script_messages(wait_tx) else {
+        return -1;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_ms / 1000.0);
+    let mut result = -1;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+
+        match wait_rx.recv_timeout(slice) {
+            Ok(msg) if msg.id == message_id => {
+                result = 1;
+                break;
+            }
+            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if stats.unsubscribe_script_messages(sub_id).is_err() {
+        return -1;
+    }
+    result
+}
+
+fn invoke_wait_callback(
+    callback: &PyObjectRef,
+    status_obj: &PyObjectRef,
+    vm: &VirtualMachine,
+) -> vm::PyResult<()> {
+    let arg_count = callback
+        .get_attr("__code__", vm)
+        .and_then(|code| code.get_attr("co_argcount", vm))
+        .and_then(|count| count.try_into_value::<usize>(vm))
+        .ok();
+
+    match arg_count {
+        Some(0) => {
+            callback.call((), vm)?;
+        }
+        _ => {
+            callback.call((status_obj.clone(),), vm)?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_message_pattern(
@@ -831,5 +950,70 @@ def handle_any_message(message):
         ctrl.remove_script(0);
         assert_eq!(ctrl.scripts.len(), 2);
         assert_eq!(ctrl.active_idx, 0);
+    }
+
+    #[test]
+    fn wait_for_message_decorator_returns_one_when_received() {
+        let script = ScriptEntry::new(
+            "wait_ok.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x321, 1000)
+def on_wait(result):
+    assert result == 1
+
+assert on_wait == 1
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::clone(&stats));
+
+        let publisher_stats = Arc::clone(&stats);
+        let stop_pub = Arc::new(AtomicBool::new(false));
+        let stop_pub_thread = Arc::clone(&stop_pub);
+        thread::spawn(move || {
+            while !stop_pub_thread.load(Ordering::Relaxed) {
+                let _ = publisher_stats.publish_script_message(CanMessage {
+                    id: 0x321,
+                    dlc: 2,
+                    data: vec![0xAA, 0xBB],
+                    channel: 1,
+                });
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        wait_for_status(&script, "Finished successfully");
+        stop_pub.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn wait_for_message_decorator_returns_minus_one_on_timeout_or_error() {
+        let script = ScriptEntry::new(
+            "wait_timeout_and_error.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x456, 30)
+def on_timeout(result):
+    assert result == -1
+
+assert on_timeout == -1
+
+@bus.wait_for_message(-5, 100)
+def on_invalid_id(result):
+    assert result == -1
+
+assert on_invalid_id == -1
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::new(SharedStats::default()));
+
+        wait_for_status(&script, "Finished successfully");
     }
 }
