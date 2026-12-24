@@ -44,6 +44,23 @@ fn render_request_composer(
                 .color(AppColors::TEXT_MUTED),
         );
     }
+    let (request_id, _) = diag.outgoing_request_target();
+    let addressing = match diag.uds_addressing {
+        crate::state::UdsAddressing::Physical => "Physical",
+        crate::state::UdsAddressing::Functional => "Functional",
+    };
+    let request_target = if diag.services.get(diag.selected_idx).is_some() {
+        "Selected service"
+    } else {
+        "Next request"
+    };
+    ui.label(
+        RichText::new(format!(
+            "{request_target} will use {addressing} request ID 0x{request_id:X}"
+        ))
+        .strong()
+        .color(AppColors::TX_BADGE),
+    );
 
     ui.add_space(4.0);
     let parsed_pdu = parse_hex_bytes(&diag.custom_pdu_input);
