@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
-use crate::state::{ChannelProtocol, TesterPresentConfig, UdsAddressing};
+use crate::state::{parse_hex_bytes, ChannelProtocol, TesterPresentConfig, UdsAddressing, UdsServiceEntry};
 use crate::tx_generator::ChannelTxList;
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
 
@@ -15,6 +15,16 @@ pub struct GraphWindowConfig {
     pub title: String,
     #[serde(default)]
     pub signals: Vec<GraphSignalSelection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomCddServiceConfig {
+    #[serde(default)]
+    pub category: String,
+    pub name: String,
+    pub request_hex: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +56,14 @@ pub struct SessionConfig {
     pub tester_present_can1: TesterPresentConfig,
     #[serde(default)]
     pub tester_present_can2: TesterPresentConfig,
+    #[serde(default)]
+    pub custom_cdd_services_can1: Vec<CustomCddServiceConfig>,
+    #[serde(default)]
+    pub custom_cdd_services_can2: Vec<CustomCddServiceConfig>,
+    #[serde(default)]
+    pub custom_pdu_can1: String,
+    #[serde(default)]
+    pub custom_pdu_can2: String,
     #[serde(default)]
     pub dbc_can1_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -114,6 +132,16 @@ impl SessionConfig {
             tester_present_can2: diagnostics
                 .channel_state(2)
                 .map_or_else(TesterPresentConfig::default, |state| state.tester_present),
+            custom_cdd_services_can1: collect_custom_cdd_services(diagnostics.channel_state(1)),
+            custom_cdd_services_can2: collect_custom_cdd_services(diagnostics.channel_state(2)),
+            custom_pdu_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.custom_pdu_input.clone())
+                .unwrap_or_default(),
+            custom_pdu_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.custom_pdu_input.clone())
+                .unwrap_or_default(),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             filter_can1: ui_guard.filter_can1.clone(),
@@ -154,6 +182,10 @@ impl SessionConfig {
         let uds_addressing_can2 = self.uds_addressing_can2;
         let tester_present_can1 = self.tester_present_can1;
         let tester_present_can2 = self.tester_present_can2;
+        let custom_cdd_services_can1 = self.custom_cdd_services_can1;
+        let custom_cdd_services_can2 = self.custom_cdd_services_can2;
+        let custom_pdu_can1 = self.custom_pdu_can1;
+        let custom_pdu_can2 = self.custom_pdu_can2;
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -236,8 +268,22 @@ impl SessionConfig {
             .diagnostics
             .lock()
             .map_err(|_| "Diagnostics state lock is poisoned".to_string())?;
-        restore_channel_cdd(&mut diagnostics, 1, cdd_can1_path, &mut cdd_errors);
-        restore_channel_cdd(&mut diagnostics, 2, cdd_can2_path, &mut cdd_errors);
+        restore_channel_cdd(
+            &mut diagnostics,
+            1,
+            cdd_can1_path,
+            custom_cdd_services_can1,
+            custom_pdu_can1,
+            &mut cdd_errors,
+        );
+        restore_channel_cdd(
+            &mut diagnostics,
+            2,
+            cdd_can2_path,
+            custom_cdd_services_can2,
+            custom_pdu_can2,
+            &mut cdd_errors,
+        );
         if let Some(state) = diagnostics.channel_state_mut(1) {
             state.uds_addressing = uds_addressing_can1;
             state.tester_present = tester_present_can1;
@@ -277,16 +323,38 @@ impl SessionConfig {
     }
 }
 
+fn collect_custom_cdd_services(
+    channel_state: Option<&crate::state::ChannelDiagnosticsState>,
+) -> Vec<CustomCddServiceConfig> {
+    let Some(state) = channel_state else {
+        return Vec::new();
+    };
+    state
+        .services
+        .iter()
+        .filter(|service| service.is_custom)
+        .map(|service| CustomCddServiceConfig {
+            category: service.category.clone(),
+            name: service.name.clone(),
+            request_hex: service.request_hex.clone(),
+            description: service.description.clone(),
+        })
+        .collect()
+}
+
 fn restore_channel_cdd(
     diagnostics: &mut crate::state::DiagnosticsState,
     channel: u8,
     path: Option<PathBuf>,
+    custom_services: Vec<CustomCddServiceConfig>,
+    custom_pdu_input: String,
     errors: &mut Vec<String>,
 ) {
     let Some(channel_state) = diagnostics.channel_state_mut(channel) else {
         return;
     };
     channel_state.clear_loaded_cdd();
+    channel_state.services.clear();
     if let Some(path) = path {
         match CddDatabase::load_from_path(&path) {
             Ok(database) => channel_state.apply_cdd_database(database),
@@ -295,6 +363,47 @@ fn restore_channel_cdd(
                 path.display()
             )),
         }
+    }
+
+    for custom in custom_services {
+        let parsed = parse_hex_bytes(&custom.request_hex);
+        let request_hex = if parsed.is_empty() {
+            custom.request_hex.trim().to_string()
+        } else {
+            parsed
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let category = if custom.category.trim().is_empty() {
+            "Custom".to_string()
+        } else {
+            custom.category
+        };
+        let description = if custom.description.is_empty() {
+            format!("Custom ISO-TP dataset ({} B)", parsed.len())
+        } else {
+            custom.description
+        };
+        channel_state.services.push(UdsServiceEntry {
+            category,
+            name: custom.name,
+            request_hex,
+            description,
+            status: None,
+            is_custom: true,
+        });
+    }
+
+    if !custom_pdu_input.trim().is_empty() {
+        channel_state.custom_pdu_input = custom_pdu_input;
+    } else if channel_state.custom_pdu_input.is_empty() {
+        channel_state.custom_pdu_input = channel_state
+            .services
+            .first()
+            .map(|first| first.request_hex.clone())
+            .unwrap_or_default();
     }
 }
 
@@ -328,6 +437,15 @@ mod tests {
                 interval_ms: 1_500,
             },
             tester_present_can2: TesterPresentConfig::default(),
+            custom_cdd_services_can1: vec![CustomCddServiceConfig {
+                category: "Custom".to_string(),
+                name: "Write VIN".to_string(),
+                request_hex: "2E F1 90 31 32 33".to_string(),
+                description: "Custom ISO-TP dataset (6 B)".to_string(),
+            }],
+            custom_cdd_services_can2: Vec::new(),
+            custom_pdu_can1: "2E F1 90 31 32 33".to_string(),
+            custom_pdu_can2: String::new(),
             dbc_can1_paths: vec![
                 PathBuf::from("/tmp/can1/first.dbc"),
                 PathBuf::from("/tmp/can1/second.dbc"),
@@ -370,6 +488,10 @@ mod tests {
         assert_eq!(loaded.uds_addressing_can2, cfg.uds_addressing_can2);
         assert_eq!(loaded.tester_present_can1, cfg.tester_present_can1);
         assert_eq!(loaded.tester_present_can2, cfg.tester_present_can2);
+        assert_eq!(loaded.custom_cdd_services_can1, cfg.custom_cdd_services_can1);
+        assert_eq!(loaded.custom_cdd_services_can2, cfg.custom_cdd_services_can2);
+        assert_eq!(loaded.custom_pdu_can1, cfg.custom_pdu_can1);
+        assert_eq!(loaded.custom_pdu_can2, cfg.custom_pdu_can2);
         assert_eq!(loaded.graph_windows, cfg.graph_windows);
         assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
         assert_eq!(loaded.can2_protocol, cfg.can2_protocol);
@@ -391,6 +513,10 @@ mod tests {
         legacy_object.remove("uds_addressing_can2");
         legacy_object.remove("tester_present_can1");
         legacy_object.remove("tester_present_can2");
+        legacy_object.remove("custom_cdd_services_can1");
+        legacy_object.remove("custom_cdd_services_can2");
+        legacy_object.remove("custom_pdu_can1");
+        legacy_object.remove("custom_pdu_can2");
         legacy_object.remove("graph_windows");
         let legacy: SessionConfig = serde_json::from_value(legacy_json).unwrap();
         assert!(legacy.dbc_can1_paths.is_empty());
@@ -407,6 +533,10 @@ mod tests {
         assert_eq!(legacy.uds_addressing_can2, UdsAddressing::Physical);
         assert_eq!(legacy.tester_present_can1, TesterPresentConfig::default());
         assert_eq!(legacy.tester_present_can2, TesterPresentConfig::default());
+        assert!(legacy.custom_cdd_services_can1.is_empty());
+        assert!(legacy.custom_cdd_services_can2.is_empty());
+        assert!(legacy.custom_pdu_can1.is_empty());
+        assert!(legacy.custom_pdu_can2.is_empty());
         assert!(legacy.graph_windows.is_empty());
     }
 
@@ -460,6 +590,11 @@ mod tests {
                 interval_ms: 1_000,
                 ..Default::default()
             };
+            diagnostics
+                .channel_state_mut(1)
+                .unwrap()
+                .add_custom_service("Custom", "Write VIN", &[0x2E, 0xF1, 0x90, 0x31, 0x32]);
+            diagnostics.channel_state_mut(2).unwrap().custom_pdu_input = "3E 00".to_string();
         }
 
         let config = SessionConfig::from_app(&app);
@@ -500,11 +635,29 @@ mod tests {
             UdsAddressing::Functional
         );
         assert!(diagnostics.channel_state(1).unwrap().tester_present.enabled);
+        let ch1_custom: Vec<_> = diagnostics
+            .channel_state(1)
+            .unwrap()
+            .services
+            .iter()
+            .filter(|s| s.is_custom)
+            .collect();
+        assert_eq!(ch1_custom.len(), 1);
+        assert_eq!(ch1_custom[0].name, "Write VIN");
+        assert_eq!(ch1_custom[0].request_hex, "2E F1 90 31 32");
+        assert_eq!(
+            diagnostics.channel_state(1).unwrap().custom_pdu_input,
+            "2E F1 90 31 32"
+        );
         assert_eq!(
             diagnostics.channel_state(2).unwrap().cdd_file_path,
             Some(cdd_path.clone())
         );
         assert_eq!(diagnostics.channel_state(2).unwrap().transport.channel, 2);
+        assert_eq!(
+            diagnostics.channel_state(2).unwrap().custom_pdu_input,
+            "3E 00"
+        );
         drop(diagnostics);
         fs::remove_file(cdd_path).unwrap();
     }
