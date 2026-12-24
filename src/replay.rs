@@ -1,0 +1,419 @@
+use std::path::Path;
+
+use crate::filter::TraceFrame;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayFrame {
+    pub timestamp_s: f64,
+    pub channel: u8,
+    pub id: u32,
+    pub is_extended: bool,
+    pub is_fd: bool,
+    pub is_rx: bool,
+    pub dlc: u8,
+    pub data: Vec<u8>,
+}
+
+impl ReplayFrame {
+    pub fn to_trace_frame(&self) -> TraceFrame {
+        TraceFrame::new_can_frame(
+            self.timestamp_s,
+            self.channel,
+            self.id,
+            self.is_extended,
+            self.is_fd,
+            self.is_rx,
+            self.data.clone(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParseReport {
+    pub frames: Vec<ReplayFrame>,
+    pub lines: usize,
+    pub skipped_lines: usize,
+    pub warnings: Vec<String>,
+}
+
+impl ParseReport {
+    fn warn(&mut self, line: usize, message: impl Into<String>) {
+        self.skipped_lines += 1;
+        if self.warnings.len() < 100 {
+            self.warnings
+                .push(format!("Line {line}: {}", message.into()));
+        }
+    }
+
+    fn normalize_timestamps(&mut self) {
+        let Some(origin) = self.frames.first().map(|frame| frame.timestamp_s) else {
+            return;
+        };
+        for frame in &mut self.frames {
+            frame.timestamp_s = (frame.timestamp_s - origin).max(0.0);
+        }
+    }
+}
+
+pub fn load_trace_file(path: &Path) -> Result<ParseReport, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("Failed to read trace file {}: {error}", path.display()))?;
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    parse_trace_text(&text, extension)
+}
+
+pub fn parse_trace_text(text: &str, extension: &str) -> Result<ParseReport, String> {
+    match extension.to_ascii_lowercase().as_str() {
+        "csv" => Ok(parse_csv(text)),
+        "asc" => Ok(parse_asc(text)),
+        _ => {
+            let first_content = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if first_content.contains("time_s") && first_content.contains("direction") {
+                Ok(parse_csv(text))
+            } else {
+                Ok(parse_asc(text))
+            }
+        }
+    }
+}
+
+fn parse_asc(text: &str) -> ParseReport {
+    let mut report = ParseReport::default();
+    let mut base = 16;
+    for (line_index, line) in text.lines().enumerate() {
+        report.lines += 1;
+        let content = line.trim();
+        if content.is_empty()
+            || content.starts_with("//")
+            || content.starts_with("date ")
+            || content.eq_ignore_ascii_case("internal events logged")
+            || content.eq_ignore_ascii_case("begin triggerblock")
+            || content.eq_ignore_ascii_case("end triggerblock")
+            || content.starts_with("timestamps ")
+        {
+            continue;
+        }
+        if let Some(header_base) = content.strip_prefix("base ") {
+            base = if header_base
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("dec"))
+            {
+                10
+            } else {
+                16
+            };
+            continue;
+        }
+
+        let fields: Vec<_> = content.split_whitespace().collect();
+        let Some(timestamp) = fields.first().and_then(|value| value.parse::<f64>().ok()) else {
+            continue;
+        };
+        if !timestamp.is_finite() {
+            report.warn(line_index + 1, "invalid timestamp");
+            continue;
+        }
+        match parse_asc_frame(&fields, timestamp, base) {
+            Ok(frame) => report.frames.push(frame),
+            Err(error) => report.warn(line_index + 1, error),
+        }
+    }
+    report.normalize_timestamps();
+    report
+}
+
+fn parse_asc_frame(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFrame, String> {
+    if fields
+        .get(1)
+        .is_some_and(|field| field.eq_ignore_ascii_case("CANFD"))
+    {
+        return parse_asc_fd(fields, timestamp_s, base);
+    }
+    parse_asc_classic(fields, timestamp_s, base)
+}
+
+fn parse_asc_classic(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFrame, String> {
+    if fields.len() < 5 {
+        return Err("incomplete classic CAN record".to_string());
+    }
+    let channel = parse_channel(fields[1])?;
+    let (id, is_extended) = parse_id(fields[2], base)?;
+    let is_rx = parse_direction(fields[3])?;
+    let data_marker_index = fields
+        .iter()
+        .position(|field| field.eq_ignore_ascii_case("d"))
+        .ok_or_else(|| "classic CAN record is missing the data marker".to_string())?;
+    let dlc = fields
+        .get(data_marker_index + 1)
+        .ok_or_else(|| "classic CAN record is missing DLC".to_string())?
+        .parse::<u8>()
+        .map_err(|_| "invalid classic CAN DLC".to_string())?;
+    if dlc > 8 {
+        return Err("classic CAN DLC exceeds 8".to_string());
+    }
+    let data = parse_data(fields.get(data_marker_index + 2..).unwrap_or_default())?;
+    if data.len() < dlc as usize {
+        return Err("classic CAN payload has fewer bytes than its DLC".to_string());
+    }
+    let data = data.into_iter().take(dlc as usize).collect();
+    Ok(ReplayFrame {
+        timestamp_s,
+        channel,
+        id,
+        is_extended,
+        is_fd: false,
+        is_rx,
+        dlc,
+        data,
+    })
+}
+
+fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFrame, String> {
+    let channel = fields
+        .get(2)
+        .ok_or_else(|| "CAN-FD record is missing channel".to_string())
+        .and_then(|value| parse_channel(value))?;
+    let direction_index = fields
+        .iter()
+        .position(|field| is_direction(field))
+        .ok_or_else(|| "CAN-FD record is missing direction".to_string())?;
+    let is_rx = parse_direction(fields[direction_index])?;
+    let (id, is_extended) = fields
+        .get(direction_index + 1)
+        .ok_or_else(|| "CAN-FD record is missing CAN ID".to_string())
+        .and_then(|value| parse_id(value, base))?;
+
+    for data_len_index in direction_index + 6..fields.len() {
+        let Ok(data_len) = fields[data_len_index].parse::<usize>() else {
+            continue;
+        };
+        if data_len > 64 || data_len_index + data_len + 1 != fields.len() {
+            continue;
+        }
+        let Some(dlc_index) = data_len_index.checked_sub(1) else {
+            continue;
+        };
+        let Ok(dlc) = fields[dlc_index].parse::<u8>() else {
+            continue;
+        };
+        if dlc > 64 {
+            continue;
+        }
+        let Ok(data) = parse_data(&fields[data_len_index + 1..]) else {
+            continue;
+        };
+        return Ok(ReplayFrame {
+            timestamp_s,
+            channel,
+            id,
+            is_extended,
+            is_fd: true,
+            is_rx,
+            dlc,
+            data,
+        });
+    }
+    Err("CAN-FD record has invalid DLC, data length, or payload".to_string())
+}
+
+fn parse_csv(text: &str) -> ParseReport {
+    let mut report = ParseReport::default();
+    let mut has_header = false;
+    for (line_index, line) in text.lines().enumerate() {
+        report.lines += 1;
+        let content = line.trim();
+        if content.is_empty() || content.starts_with("//") {
+            continue;
+        }
+        let fields: Vec<_> = content.split(',').map(str::trim).collect();
+        if !has_header
+            && fields
+                .first()
+                .is_some_and(|field| field.eq_ignore_ascii_case("time_s"))
+        {
+            has_header = true;
+            continue;
+        }
+        match parse_csv_frame(&fields) {
+            Ok(frame) => report.frames.push(frame),
+            Err(error) => report.warn(line_index + 1, error),
+        }
+    }
+    report.normalize_timestamps();
+    report
+}
+
+fn parse_csv_frame(fields: &[&str]) -> Result<ReplayFrame, String> {
+    if fields.len() < 8 {
+        return Err("CSV record must have at least 8 columns".to_string());
+    }
+    let timestamp_s = fields[0]
+        .parse::<f64>()
+        .map_err(|_| "invalid CSV timestamp".to_string())?;
+    if !timestamp_s.is_finite() {
+        return Err("invalid CSV timestamp".to_string());
+    }
+    let protocol = fields[1].to_ascii_lowercase();
+    let channel = parse_channel(fields[2])?;
+    let is_rx = parse_direction(fields[3])?;
+    let (id, id_extended) = parse_id(fields[4], 16)?;
+    let dlc = fields[6]
+        .parse::<u8>()
+        .map_err(|_| "invalid CSV DLC".to_string())?;
+    if dlc > 64 {
+        return Err("CSV DLC exceeds 64".to_string());
+    }
+    let data = parse_data(&fields[7].split_whitespace().collect::<Vec<_>>())?;
+    if data.len() < dlc as usize {
+        return Err("CSV payload has fewer bytes than its DLC".to_string());
+    }
+    let is_fd = matches!(protocol.as_str(), "canfd" | "can-fd" | "fd") || dlc > 8;
+    if !matches!(protocol.as_str(), "can" | "canfd" | "can-fd" | "fd") {
+        return Err(format!("unsupported CSV protocol '{}'", fields[1]));
+    }
+    Ok(ReplayFrame {
+        timestamp_s,
+        channel,
+        id,
+        is_extended: id_extended || id > 0x7FF,
+        is_fd,
+        is_rx,
+        dlc,
+        data: data.into_iter().take(dlc as usize).collect(),
+    })
+}
+
+fn parse_channel(value: &str) -> Result<u8, String> {
+    let channel = value
+        .parse::<u8>()
+        .map_err(|_| format!("invalid channel '{value}'"))?;
+    if !(1..=2).contains(&channel) {
+        return Err(format!("unsupported CAN channel '{channel}'"));
+    }
+    Ok(channel)
+}
+
+fn is_direction(value: &str) -> bool {
+    value.eq_ignore_ascii_case("rx") || value.eq_ignore_ascii_case("tx")
+}
+
+fn parse_direction(value: &str) -> Result<bool, String> {
+    if value.eq_ignore_ascii_case("rx") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("tx") {
+        Ok(false)
+    } else {
+        Err(format!("invalid direction '{value}'"))
+    }
+}
+
+fn parse_id(value: &str, base: u32) -> Result<(u32, bool), String> {
+    let (value, is_extended) = value
+        .strip_suffix('x')
+        .or_else(|| value.strip_suffix('X'))
+        .map_or((value, false), |value| (value, true));
+    let value = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    let id = u32::from_str_radix(value, base).map_err(|_| format!("invalid CAN ID '{value}'"))?;
+    if id > 0x1FFF_FFFF {
+        return Err(format!("CAN ID '{value}' exceeds 29 bits"));
+    }
+    Ok((id, is_extended))
+}
+
+fn parse_data(fields: &[&str]) -> Result<Vec<u8>, String> {
+    if fields.len() > 64 {
+        return Err("CAN payload exceeds 64 bytes".to_string());
+    }
+    fields
+        .iter()
+        .map(|field| {
+            let value = field
+                .strip_prefix("0x")
+                .or_else(|| field.strip_prefix("0X"))
+                .unwrap_or(field);
+            u8::from_str_radix(value, 16).map_err(|_| format!("invalid payload byte '{field}'"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_asc_classic_hex_and_normalizes_timestamp() {
+        let text = "\
+date Mon Dec 21 08:15:00 PM 2026
+base hex timestamps absolute
+Begin Triggerblock
+  10.250000 1 123 Rx d 2 11 22
+  10.500000 2 1ABCDEFx Tx d 1 FF
+End TriggerBlock
+";
+        let report = parse_trace_text(text, "asc").unwrap();
+        assert_eq!(report.frames.len(), 2);
+        assert_eq!(report.frames[0].timestamp_s, 0.0);
+        assert_eq!(report.frames[1].timestamp_s, 0.25);
+        assert_eq!(report.frames[0].id, 0x123);
+        assert!(report.frames[1].is_extended);
+        assert_eq!(report.frames[1].channel, 2);
+        assert!(!report.frames[1].is_rx);
+    }
+
+    #[test]
+    fn parses_asc_decimal_ids_and_can_fd_frames() {
+        let text = "\
+base dec timestamps relative
+0.0 1 291 Rx d 2 AA BB
+0.5 CANFD 2 Tx 123 0 0 0 3 3 11 22 00
+";
+        let report = parse_trace_text(text, "asc").unwrap();
+        assert_eq!(report.frames.len(), 2);
+        assert_eq!(report.frames[0].id, 291);
+        assert_eq!(report.frames[1].id, 123);
+        assert!(report.frames[1].is_fd);
+        assert_eq!(report.frames[1].dlc, 3);
+        assert_eq!(report.frames[1].data, vec![0x11, 0x22, 0x00]);
+        assert_eq!(report.frames[1].timestamp_s, 0.5);
+    }
+
+    #[test]
+    fn parses_exported_csv_and_skips_malformed_rows_with_warnings() {
+        let text = "\
+Time_s,Protocol,Channel,Direction,ID_Hex,Message_Name,DLC,Data_Hex
+4.000000,CAN,1,Rx,0x123,Engine,2,11 22
+4.250000,CAN-FD,2,Tx,0x1ABCDE,,3,AA BB CC
+bad,CAN,1,Rx,0x123,Engine,1,FF
+";
+        let report = parse_trace_text(text, "csv").unwrap();
+        assert_eq!(report.frames.len(), 2);
+        assert_eq!(report.frames[0].timestamp_s, 0.0);
+        assert_eq!(report.frames[1].timestamp_s, 0.25);
+        assert!(report.frames[1].is_fd);
+        assert_eq!(report.frames[1].data, vec![0xAA, 0xBB, 0xCC]);
+        assert_eq!(report.skipped_lines, 1);
+        assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn malformed_asc_frames_are_reported_without_aborting_parse() {
+        let report = parse_trace_text(
+            "base hex\n0.0 1 123 Rx d 2 11\n0.1 3 123 Rx d 1 22\n0.2 1 124 Rx d 1 33\n",
+            "asc",
+        )
+        .unwrap();
+        assert_eq!(report.frames.len(), 1);
+        assert_eq!(report.skipped_lines, 2);
+    }
+}

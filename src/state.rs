@@ -644,6 +644,12 @@ impl SharedStats {
         }
     }
 
+    pub fn replace_trace_frames(&self, frames: Vec<TraceFrame>) {
+        if let Ok(mut trace) = self.trace_frames.lock() {
+            *trace = frames;
+        }
+    }
+
     pub fn subscribe_script_messages(
         &self,
         sender: SyncSender<CanMessage>,

@@ -11,7 +11,7 @@ use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceProtocol};
 use crate::state::SharedStats;
 
-const MAX_GRAPH_POINTS: usize = 5_000;
+const MAX_GRAPH_POINTS: usize = 100_000;
 const SIGNAL_COLORS: [Color32; 10] = [
     Color32::from_rgb(46, 134, 193),
     Color32::from_rgb(230, 126, 34),
@@ -544,12 +544,6 @@ fn collect_graph_series(
         else {
             continue;
         };
-        if indexes
-            .iter()
-            .all(|&index| series[index].points.len() >= MAX_GRAPH_POINTS)
-        {
-            continue;
-        }
         let dbc = if frame.channel == 1 {
             dbc_can1
         } else {
@@ -561,9 +555,6 @@ fn collect_graph_series(
         };
 
         for &index in indexes {
-            if series[index].points.len() >= MAX_GRAPH_POINTS {
-                continue;
-            }
             let Some(value) = decoded
                 .iter()
                 .find(|value| value.name == signals[index].signal_name)
@@ -589,8 +580,54 @@ fn collect_graph_series(
 
     for item in &mut series {
         item.points.reverse();
+        if item.points.len() > MAX_GRAPH_POINTS {
+            item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
+        }
     }
     series
+}
+
+fn min_max_decimate(points: &[[f64; 2]], max_points: usize) -> Vec<[f64; 2]> {
+    if points.len() <= max_points || max_points < 4 {
+        return points.to_vec();
+    }
+
+    let bucket_count = (max_points - 2) / 2;
+    let bucket_width = (points.len() - 2) as f64 / bucket_count as f64;
+    let mut selected = Vec::with_capacity(max_points);
+    selected.push(0);
+    for bucket in 0..bucket_count {
+        let start = 1 + (bucket as f64 * bucket_width).floor() as usize;
+        let end = (1 + ((bucket + 1) as f64 * bucket_width).ceil() as usize).min(points.len() - 1);
+        if start >= end {
+            continue;
+        }
+        let mut min_index = start;
+        let mut max_index = start;
+        for index in start + 1..end {
+            if points[index][1] < points[min_index][1] {
+                min_index = index;
+            }
+            if points[index][1] > points[max_index][1] {
+                max_index = index;
+            }
+        }
+        if min_index < max_index {
+            selected.push(min_index);
+            if max_index != min_index {
+                selected.push(max_index);
+            }
+        } else {
+            selected.push(max_index);
+            if min_index != max_index {
+                selected.push(min_index);
+            }
+        }
+    }
+    selected.push(points.len() - 1);
+    selected.sort_unstable();
+    selected.dedup();
+    selected.into_iter().map(|index| points[index]).collect()
 }
 
 fn graph_signal_label(signal: &GraphSignalSelection) -> String {
@@ -639,6 +676,28 @@ mod tests {
         };
 
         assert_eq!(graph_signal_label(&signal), "Ch B — EngineStatus.Speed");
+    }
+
+    #[test]
+    fn graph_decimation_preserves_endpoints_and_signal_extrema() {
+        let points: Vec<_> = (0..1_000)
+            .map(|index| {
+                let value = match index {
+                    501 => 100.0,
+                    502 => -100.0,
+                    _ => 0.0,
+                };
+                [index as f64, value]
+            })
+            .collect();
+
+        let reduced = min_max_decimate(&points, 100);
+
+        assert!(reduced.len() <= 100);
+        assert_eq!(reduced.first(), points.first());
+        assert_eq!(reduced.last(), points.last());
+        assert!(reduced.iter().any(|point| point[1] == 100.0));
+        assert!(reduced.iter().any(|point| point[1] == -100.0));
     }
 
     #[test]

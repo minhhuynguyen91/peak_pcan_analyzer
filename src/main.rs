@@ -18,6 +18,7 @@ mod filter;
 mod isotp;
 #[cfg(target_os = "windows")]
 mod plin;
+mod replay;
 mod script_engine;
 mod session;
 mod state;
