@@ -4,6 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::theme::AppColors;
 use super::PcanProFdApp;
+use crate::replay::{load_trace_file, ReplayFrame};
 use crate::session::SessionConfig;
 use crate::state::{ChannelProtocol, WorkerCommand};
 
@@ -24,7 +25,22 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         ui.separator();
 
         // START MEASUREMENT
-        let can_start = !is_running && (app.can1_enabled || app.can2_enabled);
+        ui.label("Mode:");
+        ui.selectable_value(&mut app.offline_mode, false, "Live Hardware");
+        ui.add_enabled_ui(!is_running, |ui| {
+            ui.selectable_value(&mut app.offline_mode, true, "Offline Log");
+        });
+        if ui
+            .add_enabled(!is_running, egui::Button::new("📂 Open Trace"))
+            .on_hover_text("Load an ASC or CSV trace for offline inspection")
+            .clicked()
+        {
+            open_offline_trace(app);
+        }
+
+        ui.separator();
+
+        let can_start = !app.offline_mode && !is_running && (app.can1_enabled || app.can2_enabled);
         let start_btn = egui::Button::new(RichText::new("⚡ Start").strong().color(if can_start {
             Color32::WHITE
         } else {
@@ -47,6 +63,12 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
                 lin2_bitrate: app.lin2_bitrate,
             });
             app.start_time = Some(Instant::now());
+        }
+        if app.offline_mode {
+            ui.label(
+                RichText::new("Offline mode — hardware transmission disabled")
+                    .color(Color32::LIGHT_BLUE),
+            );
         }
 
         // STOP MEASUREMENT
@@ -71,7 +93,10 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         // Quick Test Frame Triggers
         if ui
             .add_enabled(
-                is_running && app.can1_enabled && app.can1_protocol == ChannelProtocol::Can,
+                !app.offline_mode
+                    && is_running
+                    && app.can1_enabled
+                    && app.can1_protocol == ChannelProtocol::Can,
                 egui::Button::new("📤 TX CAN 1 (0x101)"),
             )
             .clicked()
@@ -81,7 +106,10 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         if ui
             .add_enabled(
-                is_running && app.can2_enabled && app.can2_protocol == ChannelProtocol::Can,
+                !app.offline_mode
+                    && is_running
+                    && app.can2_enabled
+                    && app.can2_protocol == ChannelProtocol::Can,
                 egui::Button::new("📤 TX CAN 2 (0x102)"),
             )
             .clicked()
@@ -148,7 +176,7 @@ fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
     ];
     let lin_bitrates = [1_000, 2_400, 4_800, 9_600, 10_400, 19_200, 20_000];
 
-    ui.add_enabled_ui(!is_running, |ui| {
+    ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut app.can1_enabled, RichText::new("Ch A").strong());
             egui::ComboBox::from_id_salt("channel1_protocol")
@@ -219,6 +247,60 @@ fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
             }
         });
     });
+}
+
+fn open_offline_trace(app: &mut PcanProFdApp) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("CAN Trace", &["asc", "csv"])
+        .pick_file()
+    else {
+        return;
+    };
+
+    match load_trace_file(&path) {
+        Ok(report) if !report.frames.is_empty() => {
+            let duration_s = report
+                .frames
+                .iter()
+                .map(|frame| frame.timestamp_s)
+                .fold(0.0_f64, f64::max);
+            let trace_frames = report
+                .frames
+                .iter()
+                .map(ReplayFrame::to_trace_frame)
+                .collect();
+            app.stats.replace_trace_frames(trace_frames);
+            app.offline_mode = true;
+            app.offline_file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            app.offline_frame_count = report.frames.len();
+            app.offline_duration_s = duration_s;
+            app.stats.set_error(if report.skipped_lines == 0 {
+                None
+            } else {
+                Some(format!(
+                    "Offline trace loaded with {} malformed line(s): {}",
+                    report.skipped_lines,
+                    report.warnings.join("; ")
+                ))
+            });
+            if let Ok(mut trace_ui) = app.trace_ui.lock() {
+                trace_ui.paused_can1 = false;
+                trace_ui.paused_can2 = false;
+                trace_ui.paused_frames_can1 = None;
+                trace_ui.paused_frames_can2 = None;
+                trace_ui.expanded_rows.clear();
+            }
+        }
+        Ok(report) => {
+            app.stats.set_error(Some(format!(
+                "No valid CAN frames found in offline trace ({} skipped lines).",
+                report.skipped_lines
+            )));
+        }
+        Err(error) => app.stats.set_error(Some(error)),
+    }
 }
 
 fn protocol_label(protocol: ChannelProtocol) -> &'static str {

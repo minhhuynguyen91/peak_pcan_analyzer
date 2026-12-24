@@ -43,12 +43,14 @@ pub struct TraceFrame {
     pub kind: TraceEventKind,
     pub id: u32,
     pub is_extended: bool,
+    pub is_fd: bool,
     pub is_rx: bool,
     pub data: Vec<u8>,
     pub error_detail: Option<CanErrorDetail>,
 }
 
 impl TraceFrame {
+    #[cfg(test)]
     pub fn new_frame(
         timestamp_sec: f64,
         channel: u8,
@@ -64,6 +66,30 @@ impl TraceFrame {
             kind: TraceEventKind::Frame,
             id,
             is_extended,
+            is_fd: false,
+            is_rx,
+            data,
+            error_detail: None,
+        }
+    }
+
+    pub fn new_can_frame(
+        timestamp_sec: f64,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        is_fd: bool,
+        is_rx: bool,
+        data: Vec<u8>,
+    ) -> Self {
+        Self {
+            timestamp_sec,
+            channel,
+            protocol: TraceProtocol::Can,
+            kind: TraceEventKind::Frame,
+            id,
+            is_extended,
+            is_fd,
             is_rx,
             data,
             error_detail: None,
@@ -79,6 +105,7 @@ impl TraceFrame {
             kind: TraceEventKind::Frame,
             id,
             is_extended: false,
+            is_fd: false,
             is_rx: true,
             data,
             error_detail: None,
@@ -98,6 +125,7 @@ impl TraceFrame {
             kind: TraceEventKind::CanError,
             id: detail.related_id.unwrap_or(0),
             is_extended: false,
+            is_fd: false,
             is_rx: is_rx_err,
             data: detail.related_data.clone().unwrap_or_default(),
             error_detail: Some(detail),

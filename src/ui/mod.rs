@@ -117,6 +117,10 @@ pub struct PcanProFdApp {
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
     pub(crate) dark_mode: bool,
     pub(crate) script: SharedScriptController,
+    pub(crate) offline_mode: bool,
+    pub(crate) offline_file_name: Option<String>,
+    pub(crate) offline_frame_count: usize,
+    pub(crate) offline_duration_s: f64,
 }
 
 impl PcanProFdApp {
@@ -140,6 +144,10 @@ impl PcanProFdApp {
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
             dark_mode: true,
             script,
+            offline_mode: false,
+            offline_file_name: None,
+            offline_frame_count: 0,
+            offline_duration_s: 0.0,
         }
     }
 }
