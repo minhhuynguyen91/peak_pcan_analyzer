@@ -113,6 +113,11 @@ fn parse_asc(text: &str) -> ParseReport {
             continue;
         }
 
+        // Ignore CANoe environment variable assignments and bus status lines
+        if content.contains(":=") || content.contains("Status:") {
+            continue;
+        }
+
         let fields: Vec<_> = content.split_whitespace().collect();
         let Some(timestamp) = fields.first().and_then(|value| value.parse::<f64>().ok()) else {
             continue;
@@ -121,6 +126,14 @@ fn parse_asc(text: &str) -> ParseReport {
             report.warn(line_index + 1, "invalid timestamp");
             continue;
         }
+
+        // Skip Vector CAN / CANFD ErrorFrame events without counting them as malformed lines
+        if fields.get(2).is_some_and(|f| f.eq_ignore_ascii_case("ErrorFrame"))
+            || fields.get(4).is_some_and(|f| f.eq_ignore_ascii_case("ErrorFrame"))
+        {
+            continue;
+        }
+        
         match parse_asc_frame(&fields, timestamp, base) {
             Ok(frame) => report.frames.push(frame),
             Err(error) => report.warn(line_index + 1, error),
@@ -129,6 +142,7 @@ fn parse_asc(text: &str) -> ParseReport {
     report.normalize_timestamps();
     report
 }
+
 
 fn parse_asc_frame(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFrame, String> {
     if fields
@@ -191,38 +205,54 @@ fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFr
         .ok_or_else(|| "CAN-FD record is missing CAN ID".to_string())
         .and_then(|value| parse_id(value, base))?;
 
-    for data_len_index in direction_index + 6..fields.len() {
-        let Ok(data_len) = fields[data_len_index].parse::<usize>() else {
-            continue;
-        };
-        if data_len > 64 || data_len_index + data_len + 1 != fields.len() {
-            continue;
-        }
-        let Some(dlc_index) = data_len_index.checked_sub(1) else {
-            continue;
-        };
-        let Ok(dlc) = fields[dlc_index].parse::<u8>() else {
-            continue;
-        };
-        if dlc > 64 {
+    // After CAN ID, there is an optional symbolic name (or extra flag) before:
+    // <BRS> <ESI> <DLC_hex> <DataLength_dec> <Byte0> ... <ByteN-1> [trailing CANoe stats...]
+    let search_start = direction_index + 2;
+    let search_end = fields.len().saturating_sub(4).min(direction_index + 6);
+
+    for brs_idx in search_start..=search_end {
+        let Some(brs_str) = fields.get(brs_idx) else { continue };
+        let Some(esi_str) = fields.get(brs_idx + 1) else { continue };
+        if !matches!(*brs_str, "0" | "1") || !matches!(*esi_str, "0" | "1") {
             continue;
         }
-        let Ok(data) = parse_data(&fields[data_len_index + 1..]) else {
+
+        let Some(dlc_str) = fields.get(brs_idx + 2) else { continue };
+        let Some(len_str) = fields.get(brs_idx + 3) else { continue };
+
+        // DLC in CANoe CANFD is hex (0..=f), while DataLength is decimal (0..=64)
+        let Ok(dlc) = u8::from_str_radix(dlc_str, 16) else { continue };
+        let Ok(data_len) = len_str.parse::<usize>() else { continue };
+        if dlc > 15 || data_len > 64 {
+            continue;
+        }
+
+        let data_start = brs_idx + 4;
+        let data_end = data_start + data_len;
+        if fields.len() < data_end {
+            continue;
+        }
+
+        // Parse strictly `data_len` bytes so trailing CANoe diagnostic numbers are ignored
+        let Ok(data) = parse_data(&fields[data_start..data_end]) else {
             continue;
         };
+
         return Ok(ReplayFrame {
             timestamp_s,
             channel,
             id,
-            is_extended,
+            is_extended: is_extended || id > 0x7FF,
             is_fd: true,
             is_rx,
             dlc,
             data,
         });
     }
+
     Err("CAN-FD record has invalid DLC, data length, or payload".to_string())
 }
+
 
 fn parse_csv(text: &str) -> ParseReport {
     let mut report = ParseReport::default();

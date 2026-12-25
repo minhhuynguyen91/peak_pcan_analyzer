@@ -3,8 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::dbc::DbcDatabase;
-use crate::filter::{TraceFrame, TraceProtocol};
-
+use crate::filter::{TraceFrame, TraceProtocol, TraceEventKind};
 pub enum ExportFormat {
     Csv,
     Asc,
@@ -32,7 +31,7 @@ pub fn export_trace_frames(
 
     match format {
         ExportFormat::Csv => write_csv(&mut writer, frames, dbc_can1, dbc_can2)?,
-        ExportFormat::Asc => write_asc(&mut writer, frames)?,
+        ExportFormat::Asc => write_asc(&mut writer, frames, dbc_can1, dbc_can2)?,
     }
 
     writer
@@ -83,52 +82,102 @@ fn write_csv<W: Write>(
     Ok(())
 }
 
-fn write_asc<W: Write>(w: &mut W, frames: &[TraceFrame]) -> Result<(), String> {
-    // Standard Vector ASC header
-    writeln!(w, "date Mon Dec 21 08:15:00 PM 2026").map_err(|e| e.to_string())?;
+fn write_asc<W: Write>(
+    w: &mut W,
+    frames: &[TraceFrame],
+    dbc_can1: &DbcDatabase,
+    dbc_can2: &DbcDatabase,
+) -> Result<(), String> {
+    // Vector CANoe ASC header
+    writeln!(w, "date Thu Dec 10 11:01:50.390 am 2026").map_err(|e| e.to_string())?;
     writeln!(w, "base hex  timestamps absolute").map_err(|e| e.to_string())?;
     writeln!(w, "internal events logged").map_err(|e| e.to_string())?;
-    writeln!(w, "Begin Triggerblock").map_err(|e| e.to_string())?;
+    writeln!(w, "// version 11.0.0").map_err(|e| e.to_string())?;
 
     for f in frames {
         let dir = if f.is_rx { "Rx" } else { "Tx" };
-        let id_str = if f.is_extended {
-            format!("{:X}x", f.id) // Vector ASC appends 'x' for 29-bit Extended IDs
-        } else {
-            format!("{:X}", f.id)
-        };
 
-        if f.is_fd {
+        // Handle CAN Error Frames cleanly in Vector format
+        if f.kind == TraceEventKind::CanError {
+            let proto = if f.is_fd { "CANFD" } else { "CAN" };
             writeln!(
                 w,
-                "   {:.6} CANFD {} {} {} 0 0 0 {} {} {}",
+                "{:>11.6} {:<7} {:>1} {:<4} ErrorFrame",
+                f.timestamp_sec, proto, f.channel, dir
+            )
+            .map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        let dbc = if f.channel == 1 { dbc_can1 } else { dbc_can2 };
+        let sym_name = dbc.lookup_name(f.id, f.is_extended).unwrap_or("");
+
+        // CANoe uses lowercase hex for IDs and appends 'x' for 29-bit extended IDs
+        let id_str = if f.is_extended {
+            format!("{:x}x", f.id)
+        } else {
+            format!("{:x}", f.id)
+        };
+
+        // CANoe uses lowercase hex for payload bytes
+        let data_hex_lower = f
+            .data
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if f.is_fd {
+            let brs = if f.data.len() > 8 { 1 } else { 0 };
+            let esi = 0;
+            let dlc_hex = canfd_len_to_dlc(f.data.len());
+
+            writeln!(
+                w,
+                "{:>11.6} CANFD {:>3} {:<4} {:>9} {:<32} {} {} {:x} {:>2} {}",
                 f.timestamp_sec,
                 f.channel,
                 dir,
                 id_str,
+                sym_name,
+                brs,
+                esi,
+                dlc_hex,
                 f.data.len(),
-                f.data.len(),
-                f.data_hex()
+                data_hex_lower
             )
             .map_err(|e| e.to_string())?;
         } else {
             writeln!(
                 w,
-                "   {:.6} {}  {:<15} {}   d {} {}",
+                "{:>11.6} {:>3} {:>15} {:<4} d {} {}",
                 f.timestamp_sec,
                 f.channel,
                 id_str,
                 dir,
                 f.data.len(),
-                f.data_hex()
+                data_hex_lower
             )
             .map_err(|e| e.to_string())?;
         }
     }
 
-    writeln!(w, "End TriggerBlock").map_err(|e| e.to_string())?;
     Ok(())
 }
+
+fn canfd_len_to_dlc(len: usize) -> u8 {
+    match len {
+        0..=8 => len as u8,
+        9..=12 => 9,
+        13..=16 => 10, // 0xA
+        17..=20 => 11, // 0xB
+        21..=24 => 12, // 0xC
+        25..=32 => 13, // 0xD
+        33..=48 => 14, // 0xE
+        _ => 15,       // 0xF (up to 64 bytes)
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
