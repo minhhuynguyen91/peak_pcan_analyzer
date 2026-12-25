@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// ============================================================================
+// 1. LIVE HARDWARE & BUS PROTOCOLS
+// ============================================================================
 #[cfg(target_os = "windows")]
 #[allow(
     non_snake_case,
@@ -9,22 +12,33 @@
     unused_parens
 )]
 mod pcan_basic;
+#[cfg(target_os = "windows")]
+mod plin;
+mod isotp;
+mod worker;
 
+// ============================================================================
+// 2. OFFLINE ANALYSIS, DECODING & REPLAY
+// ============================================================================
 mod cdd;
-mod control_api;
 mod dbc;
 mod export;
 mod filter;
-mod isotp;
-#[cfg(target_os = "windows")]
-mod plin;
 mod replay;
-mod script_engine;
 mod session;
 mod state;
+
+// ============================================================================
+// 3. SIMULATION, AUTOMATION & VIRTUAL API
+// ============================================================================
+mod control_api;
+mod script_engine;
 mod tx_generator;
+
+// ============================================================================
+// 4. DESKTOP UI
+// ============================================================================
 mod ui;
-mod worker;
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -37,6 +51,83 @@ use script_engine::ScriptController;
 use state::SharedStats;
 use ui::PcanProFdApp;
 
+// ============================================================================
+// 5. ENTRY POINT (OFFLINE/VIRTUAL MODE vs. LIVE HARDWARE GUI MODE)
+// ============================================================================
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = parse_args().map_err(std::io::Error::other)?;
+    let scripts: SharedScriptController = Arc::new(Mutex::new(ScriptController::default()));
+
+    // --- Mode A: Offline / Headless Virtual Backend ---
+    if args.headless {
+        let port = args.control_port.expect("validated control port");
+        let listener = control_api::bind_loopback(port)?;
+        let (token, generated) = resolve_control_token(args.control_token)?;
+        log_control_server(port, &token, generated);
+        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        control_api::serve_blocking(listener, ControlApiState { scripts, backend }, token)?;
+        return Ok(());
+    }
+
+    // --- Mode B: Live Hardware + GUI Mode ---
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let stats = Arc::new(SharedStats::default());
+
+    worker::spawn_can_worker(cmd_rx, Arc::clone(&stats));
+
+    if let Some(port) = args.control_port {
+        let listener = control_api::bind_loopback(port)?;
+        let (token, generated) = resolve_control_token(args.control_token)?;
+        log_control_server(port, &token, generated);
+        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        control_api::spawn_server(
+            listener,
+            ControlApiState {
+                scripts: Arc::clone(&scripts),
+                backend,
+            },
+            token,
+        );
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1150.0, 500.0])
+            .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PCAN-USB Pro FD Analysis",
+        native_options,
+        Box::new(move |_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))),
+    )?;
+    Ok(())
+}
+
+// ============================================================================
+// 6. VIRTUAL CONTROL API HELPERS
+// ============================================================================
+fn resolve_control_token(token: Option<String>) -> Result<(String, bool), rand::Error> {
+    match token {
+        Some(token) => Ok((token, false)),
+        None => Ok((control_api::generate_token()?, true)),
+    }
+}
+
+fn log_control_server(port: u16, token: &str, generated: bool) {
+    println!("Control API listening at http://127.0.0.1:{port}");
+    if generated {
+        println!("Control API bearer token: {token}");
+    } else {
+        println!("Control API bearer token was supplied via --control-token.");
+    }
+    println!("Remote CAN commands are isolated to the software-only virtual backend.");
+}
+
+// ============================================================================
+// 7. CLI ARGUMENTS PARSING
+// ============================================================================
 struct CliArgs {
     control_port: Option<u16>,
     control_token: Option<String>,
@@ -95,72 +186,9 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<CliArgs, St
     Ok(parsed)
 }
 
-fn resolve_control_token(token: Option<String>) -> Result<(String, bool), rand::Error> {
-    match token {
-        Some(token) => Ok((token, false)),
-        None => Ok((control_api::generate_token()?, true)),
-    }
-}
-
-fn log_control_server(port: u16, token: &str, generated: bool) {
-    println!("Control API listening at http://127.0.0.1:{port}");
-    if generated {
-        println!("Control API bearer token: {token}");
-    } else {
-        println!("Control API bearer token was supplied via --control-token.");
-    }
-    println!("Remote CAN commands are isolated to the software-only virtual backend.");
-}
-
-fn main() -> Result<(), Box<dyn Error>> {
-    let args = parse_args().map_err(std::io::Error::other)?;
-    let scripts: SharedScriptController = Arc::new(Mutex::new(ScriptController::default()));
-
-    if args.headless {
-        let port = args.control_port.expect("validated control port");
-        let listener = control_api::bind_loopback(port)?;
-        let (token, generated) = resolve_control_token(args.control_token)?;
-        log_control_server(port, &token, generated);
-        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
-        control_api::serve_blocking(listener, ControlApiState { scripts, backend }, token)?;
-        return Ok(());
-    }
-
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let stats = Arc::new(SharedStats::default());
-
-    worker::spawn_can_worker(cmd_rx, Arc::clone(&stats));
-
-    if let Some(port) = args.control_port {
-        let listener = control_api::bind_loopback(port)?;
-        let (token, generated) = resolve_control_token(args.control_token)?;
-        log_control_server(port, &token, generated);
-        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
-        control_api::spawn_server(
-            listener,
-            ControlApiState {
-                scripts: Arc::clone(&scripts),
-                backend,
-            },
-            token,
-        );
-    }
-
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 230.0])
-            .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "PCAN-USB Pro FD Analysis",
-        native_options,
-        Box::new(move |_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))),
-    )?;
-    Ok(())
-}
-
+// ============================================================================
+// 8. UNIT TESTS
+// ============================================================================
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use super::theme::AppColors;
 use super::PcanProFdApp;
@@ -9,29 +9,87 @@ use crate::session::SessionConfig;
 use crate::state::{ChannelProtocol, WorkerCommand};
 
 pub fn render_toolbar(app: &mut PcanProFdApp, ctx: &egui::Context, is_running: bool) {
-    egui::TopBottomPanel::top("canoe_analysis_ribbon").show(ctx, |ui| {
-        ui.add_space(6.0);
-        render_action_buttons(app, ui, is_running);
-        ui.add_space(4.0);
-        ui.separator();
-        render_channel_config(app, ui, is_running);
-        ui.add_space(4.0);
-    });
+    let panel_bg = if app.dark_mode {
+        Color32::from_rgb(24, 26, 31)
+    } else {
+        Color32::from_rgb(242, 244, 248)
+    };
+
+    let border_color = if app.dark_mode {
+        Color32::from_rgb(46, 50, 58)
+    } else {
+        Color32::from_rgb(210, 215, 224)
+    };
+
+    egui::TopBottomPanel::top("canoe_analysis_ribbon")
+        .frame(
+            egui::Frame::new()
+                .fill(panel_bg)
+                .inner_margin(Margin::symmetric(12, 8))
+                .stroke(Stroke::new(1.0_f32, border_color)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+
+            render_top_header(app, ui, is_running);
+            ui.add_space(4.0);
+            render_control_and_channel_deck(app, ui, is_running);
+        });
 }
 
-fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
+/// Top bar: Brand title, live status badge, mode pill toggle, and file/theme utilities
+fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
     ui.horizontal_wrapped(|ui| {
-        ui.heading(RichText::new("PCAN-USB Pro FD — Analysis").strong());
+        // Brand & Title
+        ui.label(
+            RichText::new("PCAN-USB Pro FD")
+                .size(16.0)
+                .strong()
+                .color(if app.dark_mode {
+                    Color32::from_rgb(235, 240, 248)
+                } else {
+                    Color32::from_rgb(25, 30, 38)
+                }),
+        );
+        ui.label(
+            RichText::new("ANALYSIS")
+                .size(11.0)
+                .strong()
+                .color(Color32::from_rgb(120, 130, 145)),
+        );
+
+        // Live Status Pill Badge
+        render_status_badge(app, ui, is_running);
+
         ui.separator();
 
-        // START MEASUREMENT
-        ui.label("Mode:");
-        ui.selectable_value(&mut app.offline_mode, false, "Live Hardware");
-        ui.add_enabled_ui(!is_running, |ui| {
-            ui.selectable_value(&mut app.offline_mode, true, "Offline Log");
-        });
+        // Segmented Mode Selector
+        let pill_bg = if app.dark_mode {
+            Color32::from_rgb(34, 37, 44)
+        } else {
+            Color32::from_rgb(225, 229, 236)
+        };
+
+        egui::Frame::new()
+            .fill(pill_bg)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.selectable_value(&mut app.offline_mode, false, "🔌 Live Hardware");
+                    ui.add_enabled_ui(!is_running, |ui| {
+                        ui.selectable_value(&mut app.offline_mode, true, "📁 Offline Log");
+                    });
+                });
+            });
+
         if ui
-            .add_enabled(!is_running, egui::Button::new("📂 Open Trace"))
+            .add_enabled(
+                !is_running,
+                egui::Button::new("📂 Open Trace").corner_radius(CornerRadius::same(5)),
+            )
             .on_hover_text("Load an ASC or CSV trace for offline inspection")
             .clicked()
         {
@@ -40,87 +98,11 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
 
         ui.separator();
 
-        let can_start = !app.offline_mode && !is_running && (app.can1_enabled || app.can2_enabled);
-        let start_btn = egui::Button::new(RichText::new("⚡ Start").strong().color(if can_start {
-            Color32::WHITE
-        } else {
-            Color32::GRAY
-        }))
-        .fill(if can_start {
-            AppColors::START_GREEN
-        } else {
-            Color32::from_rgb(45, 55, 48)
-        });
-
-        if ui.add_enabled(can_start, start_btn).clicked() {
-            app.stats.set_error(None);
-            let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
-                can1_enabled: app.can1_enabled,
-                can2_enabled: app.can2_enabled,
-                can1_protocol: app.can1_protocol,
-                can2_protocol: app.can2_protocol,
-                lin1_bitrate: app.lin1_bitrate,
-                lin2_bitrate: app.lin2_bitrate,
-            });
-            app.start_time = Some(Instant::now());
-        }
-        if app.offline_mode {
-            ui.label(
-                RichText::new("Offline mode — hardware transmission disabled")
-                    .color(Color32::LIGHT_BLUE),
-            );
-        }
-
-        // STOP MEASUREMENT
-        let stop_btn = egui::Button::new(RichText::new("⏹ Stop").strong().color(if is_running {
-            Color32::WHITE
-        } else {
-            Color32::GRAY
-        }))
-        .fill(if is_running {
-            AppColors::STOP_RED
-        } else {
-            Color32::from_rgb(65, 45, 45)
-        });
-
-        if ui.add_enabled(is_running, stop_btn).clicked() {
-            let _ = app.cmd_tx.send(WorkerCommand::StopMeasurement);
-            app.start_time = None;
-        }
-
-        ui.separator();
-
-        // Quick Test Frame Triggers
+        // Session Config & Theme Controls (wrapped cleanly on narrow windows)
         if ui
-            .add_enabled(
-                !app.offline_mode
-                    && is_running
-                    && app.can1_enabled
-                    && app.can1_protocol == ChannelProtocol::Can,
-                egui::Button::new("📤 TX CAN 1 (0x101)"),
-            )
+            .add(egui::Button::new("💾 Save Config").corner_radius(CornerRadius::same(5)))
             .clicked()
         {
-            let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 1 });
-        }
-
-        if ui
-            .add_enabled(
-                !app.offline_mode
-                    && is_running
-                    && app.can2_enabled
-                    && app.can2_protocol == ChannelProtocol::Can,
-                egui::Button::new("📤 TX CAN 2 (0x102)"),
-            )
-            .clicked()
-        {
-            let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 2 });
-        }
-
-        ui.separator();
-
-        // Session Configuration Buttons
-        if ui.button("💾 Save Config").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .set_file_name("can_session.json")
                 .add_filter("CAN Session Config", &["json"])
@@ -134,7 +116,10 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
         }
 
         if ui
-            .add_enabled(!is_running, egui::Button::new("📂 Load Config"))
+            .add_enabled(
+                !is_running,
+                egui::Button::new("📂 Load Config").corner_radius(CornerRadius::same(5)),
+            )
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
@@ -151,15 +136,12 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
             }
         }
 
-        ui.separator();
-
-        // Dark / Light Theme Toggle
-        let theme_label = if app.dark_mode {
-            "☀ Light Mode"
-        } else {
-            "🌙 Dark Mode"
-        };
-        if ui.button(theme_label).clicked() {
+        let theme_label = if app.dark_mode { "☀ Light" } else { "🌙 Dark" };
+        if ui
+            .add(egui::Button::new(theme_label).corner_radius(CornerRadius::same(5)))
+            .on_hover_text("Switch color theme")
+            .clicked()
+        {
             app.dark_mode = !app.dark_mode;
             if let Ok(mut guard) = app.trace_ui.lock() {
                 guard.dark_mode = app.dark_mode;
@@ -168,85 +150,278 @@ fn render_action_buttons(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: 
     });
 }
 
-fn render_channel_config(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
+/// Bottom deck: Measurement execution controls + stacked hardware channel cards with breakline
+fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
+    let card_bg = if app.dark_mode {
+        Color32::from_rgb(31, 34, 40)
+    } else {
+        Color32::WHITE
+    };
+
+    let card_stroke = Stroke::new(
+        1.0_f32,
+        if app.dark_mode {
+            Color32::from_rgb(50, 55, 64)
+        } else {
+            Color32::from_rgb(215, 220, 228)
+        },
+    );
+
+    // 1. EXECUTION & TX CONTROL CARD
+    egui::Frame::new()
+        .fill(card_bg)
+        .stroke(card_stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let can_start =
+                    !app.offline_mode && !is_running && (app.can1_enabled || app.can2_enabled);
+
+                let start_btn = egui::Button::new(
+                    RichText::new("▶ Start")
+                        .strong()
+                        .color(if can_start {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(130, 135, 140)
+                        }),
+                )
+                .fill(if can_start {
+                    AppColors::START_GREEN
+                } else {
+                    Color32::from_rgb(45, 52, 48)
+                })
+                .corner_radius(CornerRadius::same(5));
+
+                if ui.add_enabled(can_start, start_btn).clicked() {
+                    app.stats.set_error(None);
+                    let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
+                        can1_enabled: app.can1_enabled,
+                        can2_enabled: app.can2_enabled,
+                        can1_protocol: app.can1_protocol,
+                        can2_protocol: app.can2_protocol,
+                        lin1_bitrate: app.lin1_bitrate,
+                        lin2_bitrate: app.lin2_bitrate,
+                    });
+                    app.start_time = Some(Instant::now());
+                }
+
+                let stop_btn = egui::Button::new(
+                    RichText::new("⏹ Stop")
+                        .strong()
+                        .color(if is_running {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(130, 135, 140)
+                        }),
+                )
+                .fill(if is_running {
+                    AppColors::STOP_RED
+                } else {
+                    Color32::from_rgb(60, 44, 46)
+                })
+                .corner_radius(CornerRadius::same(5));
+
+                if ui.add_enabled(is_running, stop_btn).clicked() {
+                    let _ = app.cmd_tx.send(WorkerCommand::StopMeasurement);
+                    app.start_time = None;
+                }
+
+                ui.separator();
+
+                // Quick Test Frame Triggers
+                let tx1_ready = !app.offline_mode
+                    && is_running
+                    && app.can1_enabled
+                    && app.can1_protocol == ChannelProtocol::Can;
+
+                if ui
+                    .add_enabled(
+                        tx1_ready,
+                        egui::Button::new("📤 TX 1 (0x101)").corner_radius(CornerRadius::same(5)),
+                    )
+                    .on_hover_text("Transmit test frame 0x101 on Channel A")
+                    .clicked()
+                {
+                    let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 1 });
+                }
+
+                let tx2_ready = !app.offline_mode
+                    && is_running
+                    && app.can2_enabled
+                    && app.can2_protocol == ChannelProtocol::Can;
+
+                if ui
+                    .add_enabled(
+                        tx2_ready,
+                        egui::Button::new("📤 TX 2 (0x102)").corner_radius(CornerRadius::same(5)),
+                    )
+                    .on_hover_text("Transmit test frame 0x102 on Channel B")
+                    .clicked()
+                {
+                    let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 2 });
+                }
+
+                if app.offline_mode {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("ℹ Offline inspection active — hardware TX disabled")
+                            .size(12.0)
+                            .color(Color32::from_rgb(110, 175, 235)),
+                    );
+                }
+            });
+        });
+
+    ui.separator();
+
+    // 2. CHANNEL A & CHANNEL B HARDWARE CARDS (Separated by breakline)
+    ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
+        render_channel_card(
+            ui,
+            card_bg,
+            card_stroke,
+            "Ch A",
+            &mut app.can1_enabled,
+            &mut app.can1_protocol,
+            &mut app.can1_bitrate,
+            &mut app.lin1_bitrate,
+            "channel1_protocol",
+            "can1_baud",
+            "lin1_baud",
+        );
+
+        ui.separator();
+
+        render_channel_card(
+            ui,
+            card_bg,
+            card_stroke,
+            "Ch B",
+            &mut app.can2_enabled,
+            &mut app.can2_protocol,
+            &mut app.can2_bitrate,
+            &mut app.lin2_bitrate,
+            "channel2_protocol",
+            "can2_baud",
+            "lin2_baud",
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_channel_card(
+    ui: &mut egui::Ui,
+    card_bg: Color32,
+    card_stroke: Stroke,
+    label: &str,
+    enabled: &mut bool,
+    protocol: &mut ChannelProtocol,
+    can_bitrate: &mut String,
+    lin_bitrate: &mut u16,
+    proto_id: &str,
+    can_baud_id: &str,
+    lin_baud_id: &str,
+) {
     let bitrates = [
         "500 kbit/s | Data: 2 Mbit/s",
         "500 kbit/s | Data: 5 Mbit/s",
         "250 kbit/s | Classic CAN",
     ];
-    let lin_bitrates = [1_000, 2_400, 4_800, 9_600, 10_400, 19_200, 20_000];
+    let lin_bitrates: [u16; 7] = [1_000, 2_400, 4_800, 9_600, 10_400, 19_200, 20_000];
 
-    ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut app.can1_enabled, RichText::new("Ch A").strong());
-            egui::ComboBox::from_id_salt("channel1_protocol")
-                .selected_text(protocol_label(app.can1_protocol))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut app.can1_protocol,
-                        ChannelProtocol::Can,
-                        "CAN / CAN FD",
-                    );
-                    ui.selectable_value(&mut app.can1_protocol, ChannelProtocol::Lin, "LIN");
+    let active_stroke = if *enabled {
+        Stroke::new(1.0_f32, Color32::from_rgb(65, 130, 210))
+    } else {
+        card_stroke
+    };
+
+    egui::Frame::new()
+        .fill(card_bg)
+        .stroke(active_stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(enabled, RichText::new(label).strong());
+
+                ui.add_enabled_ui(*enabled, |ui| {
+                    egui::ComboBox::from_id_salt(proto_id)
+                        .width(105.0)
+                        .selected_text(protocol_label(*protocol))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(protocol, ChannelProtocol::Can, "CAN / CAN FD");
+                            ui.selectable_value(protocol, ChannelProtocol::Lin, "LIN");
+                        });
+
+                    if *protocol == ChannelProtocol::Can {
+                        egui::ComboBox::from_id_salt(can_baud_id)
+                            .width(175.0)
+                            .selected_text(RichText::new(can_bitrate.as_str()).monospace())
+                            .show_ui(ui, |ui| {
+                                for rate in bitrates {
+                                    ui.selectable_value(
+                                        can_bitrate,
+                                        rate.to_string(),
+                                        RichText::new(rate).monospace(),
+                                    );
+                                }
+                            });
+                    } else {
+                        egui::ComboBox::from_id_salt(lin_baud_id)
+                            .width(100.0)
+                            .selected_text(
+                                RichText::new(format!("{} bit/s", *lin_bitrate)).monospace(),
+                            )
+                            .show_ui(ui, |ui| {
+                                for rate in lin_bitrates {
+                                    ui.selectable_value(
+                                        lin_bitrate,
+                                        rate,
+                                        RichText::new(format!("{rate} bit/s")).monospace(),
+                                    );
+                                }
+                            });
+                    }
                 });
-            if app.can1_protocol == ChannelProtocol::Can {
-                egui::ComboBox::from_id_salt("can1_baud")
-                    .selected_text(&app.can1_bitrate)
-                    .show_ui(ui, |ui| {
-                        for rate in bitrates {
-                            ui.selectable_value(&mut app.can1_bitrate, rate.to_string(), rate);
-                        }
-                    });
-            } else {
-                egui::ComboBox::from_id_salt("lin1_baud")
-                    .selected_text(format!("{} bit/s", app.lin1_bitrate))
-                    .show_ui(ui, |ui| {
-                        for rate in lin_bitrates {
-                            ui.selectable_value(
-                                &mut app.lin1_bitrate,
-                                rate,
-                                format!("{rate} bit/s"),
-                            );
-                        }
-                    });
-            }
-
-            ui.separator();
-
-            ui.checkbox(&mut app.can2_enabled, RichText::new("Ch B").strong());
-            egui::ComboBox::from_id_salt("channel2_protocol")
-                .selected_text(protocol_label(app.can2_protocol))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut app.can2_protocol,
-                        ChannelProtocol::Can,
-                        "CAN / CAN FD",
-                    );
-                    ui.selectable_value(&mut app.can2_protocol, ChannelProtocol::Lin, "LIN");
-                });
-            if app.can2_protocol == ChannelProtocol::Can {
-                egui::ComboBox::from_id_salt("can2_baud")
-                    .selected_text(&app.can2_bitrate)
-                    .show_ui(ui, |ui| {
-                        for rate in bitrates {
-                            ui.selectable_value(&mut app.can2_bitrate, rate.to_string(), rate);
-                        }
-                    });
-            } else {
-                egui::ComboBox::from_id_salt("lin2_baud")
-                    .selected_text(format!("{} bit/s", app.lin2_bitrate))
-                    .show_ui(ui, |ui| {
-                        for rate in lin_bitrates {
-                            ui.selectable_value(
-                                &mut app.lin2_bitrate,
-                                rate,
-                                format!("{rate} bit/s"),
-                            );
-                        }
-                    });
-            }
+            });
         });
-    });
+}
+
+fn render_status_badge(app: &PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
+    let (text, dot_color, bg_color) = if app.offline_mode {
+        (
+            "OFFLINE",
+            Color32::from_rgb(90, 170, 245),
+            Color32::from_rgba_unmultiplied(90, 170, 245, 28),
+        )
+    } else if is_running {
+        (
+            "LIVE",
+            AppColors::START_GREEN,
+            Color32::from_rgba_unmultiplied(46, 160, 67, 32),
+        )
+    } else {
+        (
+            "STANDBY",
+            Color32::from_rgb(145, 152, 165),
+            Color32::from_rgba_unmultiplied(145, 152, 165, 25),
+        )
+    };
+
+    egui::Frame::new()
+        .fill(bg_color)
+        .stroke(Stroke::new(1.0_f32, dot_color.linear_multiply(0.5)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("●").size(9.0).color(dot_color));
+                ui.label(RichText::new(text).size(10.5).strong().color(dot_color));
+            });
+        });
 }
 
 fn open_offline_trace(app: &mut PcanProFdApp) {
