@@ -347,21 +347,19 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 8. Event Send
+                // 8. Event Send (sends zero-padded/clamped payload matching selected DLC)
                 row.col(|ui| {
                     if ui
                         .add_enabled(can_transmit, egui::Button::new("⚡ Send"))
                         .clicked()
                     {
                         *selected = Some((channel, idx));
-                        let max_len = entry.max_data_len();
-                        let payload = entry.data.iter().copied().take(max_len).collect();
                         let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
                             channel,
                             id: entry.id,
                             is_extended: entry.is_extended,
                             is_fd: entry.is_fd,
-                            data: payload,
+                            data: entry.payload_for_tx(),
                         });
                     }
                 });

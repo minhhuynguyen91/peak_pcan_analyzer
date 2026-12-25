@@ -43,7 +43,7 @@ impl TxMessageEntry {
         }
     }
 
-    /// Returns the maximum payload byte length for the current DLC and FD mode.
+    /// Returns the exact payload byte length for the current DLC and FD mode.
     pub fn max_data_len(&self) -> usize {
         if !self.is_fd {
             return self.dlc.min(8) as usize;
@@ -58,6 +58,15 @@ impl TxMessageEntry {
             14 => 48,
             _ => 64,
         }
+    }
+
+    /// Returns the exact payload bytes to transmit on the CAN bus,
+    /// truncated or zero-padded to match `max_data_len()`.
+    pub fn payload_for_tx(&self) -> Vec<u8> {
+        let target_len = self.max_data_len();
+        let mut payload: Vec<u8> = self.data.iter().copied().take(target_len).collect();
+        payload.resize(target_len, 0x00);
+        payload
     }
 
     /// Parses user-edited Hex ID ("0x123" or "123")
@@ -175,7 +184,8 @@ impl ChannelTxList {
         }
     }
 
-    /// Collects all cyclic messages across CAN 1 and CAN 2 whose cycle timer has elapsed
+    /// Collects all cyclic messages across CAN 1 and CAN 2 whose cycle timer has elapsed,
+    /// with each payload padded/truncated to match its configured DLC.
     pub fn collect_due_cyclic(&mut self, now: Instant) -> Vec<(u8, u32, bool, bool, Vec<u8>)> {
         let mut due = Vec::new();
 
@@ -191,14 +201,12 @@ impl ChannelTxList {
                 };
                 if is_due {
                     entry.last_sent = Some(now);
-                    let max_len = entry.max_data_len();
-                    let payload = entry.data.iter().copied().take(max_len).collect();
                     due.push((
                         channel,
                         entry.id,
                         entry.is_extended,
                         entry.is_fd,
-                        payload,
+                        entry.payload_for_tx(),
                     ));
                 }
             }
@@ -240,5 +248,17 @@ mod tests {
 
         entry.normalize_data_input();
         assert_eq!(entry.data_input, "11 22 33 44");
+    }
+
+    #[test]
+    fn payload_for_tx_zero_pads_to_selected_dlc_length() {
+        let mut entry = TxMessageEntry::new(1, 1);
+        entry.is_fd = true;
+        entry.dlc = 10; // 16 bytes in CAN FD
+        entry.data = vec![0xAA, 0xBB];
+
+        let tx_payload = entry.payload_for_tx();
+        assert_eq!(tx_payload.len(), 16);
+        assert_eq!(&tx_payload[..4], &[0xAA, 0xBB, 0x00, 0x00]);
     }
 }
