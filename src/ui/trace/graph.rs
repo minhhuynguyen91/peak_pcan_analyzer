@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, RichText};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, VLine};
+use eframe::egui::{self, Align2, Color32, RichText};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, Text, VLine};
 
 use super::super::theme::{self, AppColors};
 use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
@@ -18,8 +18,10 @@ struct NormalizedSeries<'a> {
     max: f64,
 }
 
-
 const MAX_GRAPH_POINTS: usize = 100_000;
+const MARKER_GRAB_RADIUS_PX: f32 = 8.0;
+const COLOR_T1: Color32 = Color32::from_rgb(255, 190, 40);
+const COLOR_T2: Color32 = Color32::from_rgb(30, 210, 230);
 const SIGNAL_COLORS: [Color32; 10] = [
     Color32::from_rgb(46, 134, 193),
     Color32::from_rgb(230, 126, 34),
@@ -78,7 +80,7 @@ pub(super) fn render_graph_windows(
             egui::ViewportId::from_hash_of(("signal_graph", id)),
             egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([1_000.0, 620.0]),
+                .with_inner_size([1_080.0, 660.0]),
             move |popup_ctx, _class| {
                 theme::apply_theme(popup_ctx, dark_mode);
                 if is_running {
@@ -168,58 +170,116 @@ fn render_graph_contents(
         graph.paused_series = Some(series.clone());
     }
 
+    let drag_state_id = egui::Id::new(("graph_marker_drag", id));
+    let hover_state_id = egui::Id::new(("graph_marker_hover", id));
+    let help_state_id = egui::Id::new(("graph_controls_help_open", id));
+    let mut dragging_marker: Option<usize> = ctx.data(|d| d.get_temp::<usize>(drag_state_id));
+    let prev_hovered_marker: Option<usize> = ctx.data(|d| d.get_temp::<usize>(hover_state_id));
+    let mut show_controls_help: bool = ctx
+        .data(|d| d.get_temp::<bool>(help_state_id))
+        .unwrap_or(false);
+
     let mut pause_clicked = false;
     let mut clear_time_markers = false;
+    let mut fit_view_clicked = false;
+
+    // Global keyboard shortcuts when user is not typing in a text box
+    if !ctx.wants_keyboard_input() {
+        ctx.input(|input| {
+            if input.key_pressed(egui::Key::Space) {
+                pause_clicked = true;
+            }
+            if input.key_pressed(egui::Key::F) {
+                fit_view_clicked = true;
+            }
+            if input.key_pressed(egui::Key::M) {
+                graph.measure_time_enabled = !graph.measure_time_enabled;
+            }
+            if input.key_pressed(egui::Key::Escape) && graph.time_markers[0].is_some() {
+                clear_time_markers = true;
+            }
+        });
+    }
+
     egui::TopBottomPanel::top(format!("graph_title_bar_{id}")).show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Graph title:");
             ui.add(
                 egui::TextEdit::singleline(&mut graph.title)
-                    .desired_width(300.0)
+                    .desired_width(220.0)
                     .hint_text("Enter a graph window title"),
             );
             let pause_label = if graph.paused {
-                "▶ Resume Plot"
+                "▶ Resume [Space]"
             } else {
-                "⏸ Pause Plot"
+                "⏸ Pause [Space]"
             };
             if ui
                 .add(egui::Button::new(pause_label).selected(graph.paused))
-                .on_hover_text("Pause or resume updates to the plotted signal data")
+                .on_hover_text("Pause or resume updates to the plotted signal data (Shortcut: Space)")
                 .clicked()
             {
                 pause_clicked = true;
             }
 
+            if ui
+                .button("⛶ Fit View [F]")
+                .on_hover_text("Reset zoom to fit all signal points (Shortcut: F or Double-Click plot)")
+                .clicked()
+            {
+                fit_view_clicked = true;
+            }
+
             ui.separator();
-            ui.checkbox(&mut graph.measure_time_enabled, "Measure Δt")
+            ui.checkbox(&mut graph.measure_time_enabled, "📏 Measure Δt [M]")
                 .on_hover_text(
-                    "Click the graph twice to place time markers and measure the interval.",
+                    "Click the graph twice to place T1/T2 markers, then drag either line to adjust (Shortcut: M).",
                 );
-            if graph.measure_time_enabled {
-                ui.label("Click once for T1, then again for T2");
-            }
+
             if let Some((t1, t2, delta)) = time_measurement(graph.time_markers) {
-                ui.strong(format!(
-                    "T1 {t1:.6}s   T2 {t2:.6}s   Δt {delta:.6}s ({:.3}ms)",
-                    delta * 1_000.0
-                ));
+                ui.label(
+                    RichText::new(format!("T1: {t1:.4}s"))
+                        .strong()
+                        .color(COLOR_T1),
+                );
+                ui.label(
+                    RichText::new(format!("T2: {t2:.4}s"))
+                        .strong()
+                        .color(COLOR_T2),
+                );
+                ui.strong(format!("Δt: {delta:.6}s ({:.3} ms)", delta * 1_000.0));
             } else if let Some(t1) = graph.time_markers[0] {
-                ui.strong(format!("T1 {t1:.6}s"));
+                ui.label(
+                    RichText::new(format!("T1: {t1:.4}s"))
+                        .strong()
+                        .color(COLOR_T1),
+                );
             }
-            if graph.time_markers[0].is_some() && ui.button("Clear marks").clicked() {
+
+            if graph.time_markers[0].is_some()
+                && ui
+                    .button("Clear [Esc]")
+                    .on_hover_text("Remove T1 and T2 markers (Shortcut: Esc)")
+                    .clicked()
+            {
                 clear_time_markers = true;
             }
-            ui.label(
-                RichText::new("Drag: pan · Wheel: zoom at cursor · double-click: fit")
-                    .small()
-                    .color(AppColors::TEXT_MUTED),
-            );
 
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("⌨ Controls & Shortcuts").selected(show_controls_help))
+                    .on_hover_text("Show or hide full mouse and keyboard guide")
+                    .clicked()
+                {
+                    show_controls_help = !show_controls_help;
+                }
+            });
         });
     });
+    ctx.data_mut(|d| d.insert_temp(help_state_id, show_controls_help));
     if clear_time_markers {
         graph.time_markers = [None, None];
+        dragging_marker = None;
     }
     if pause_clicked {
         if graph.paused {
@@ -232,13 +292,13 @@ fn render_graph_contents(
 
     egui::SidePanel::left(format!("graph_signals_{id}"))
         .resizable(true)
-        .default_width(340.0)
-        .min_width(260.0)
+        .default_width(350.0)
+        .min_width(270.0)
         .show(ctx, |ui| {
             ui.heading("Signals");
             if graph.paused {
                 ui.label(
-                    RichText::new("Plot updates paused")
+                    RichText::new("⏸ Plot updates paused")
                         .strong()
                         .color(AppColors::TX_BADGE),
                 );
@@ -256,23 +316,75 @@ fn render_graph_contents(
             let mut remove_index = None;
             for (index, signal) in graph.signals.iter().enumerate() {
                 let label = graph_signal_label(signal);
-                let value = series
-                    .get(index)
-                    .and_then(|item| item.latest_value.as_deref())
+                let item = series.get(index);
+                let value = item
+                    .and_then(|s| s.latest_value.as_deref())
                     .unwrap_or("No data");
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!graph.paused, egui::Button::new("✖"))
-                        .clicked()
-                    {
-                        remove_index = Some(index);
+
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!graph.paused, egui::Button::new("✖"))
+                            .clicked()
+                        {
+                            remove_index = Some(index);
+                        }
+                        if let Some(s) = item {
+                            ui.colored_label(s.color, "●");
+                        }
+                        ui.label(RichText::new(label.clone()).color(AppColors::DBC_NAME))
+                            .on_hover_text(label);
+                        ui.label(value);
+                    });
+
+                    if let Some(s) = item {
+                        let y1 = graph.time_markers[0]
+                            .and_then(|t| sample_value_at_time(&s.points, t));
+                        let y2 = graph.time_markers[1]
+                            .and_then(|t| sample_value_at_time(&s.points, t));
+
+                        match (y1, y2) {
+                            (Some(v1), Some(v2)) => {
+                                let s1 = format_signal_sample(v1, &s.value_labels);
+                                let s2 = format_signal_sample(v2, &s.value_labels);
+                                let dy = v2 - v1;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(24.0);
+                                    ui.label(
+                                        RichText::new(format!("T1: {s1}"))
+                                            .small()
+                                            .monospace()
+                                            .color(COLOR_T1),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("T2: {s2}"))
+                                            .small()
+                                            .monospace()
+                                            .color(COLOR_T2),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("ΔY: {dy:+.3}"))
+                                            .small()
+                                            .strong()
+                                            .monospace(),
+                                    );
+                                });
+                            }
+                            (Some(v1), None) => {
+                                let s1 = format_signal_sample(v1, &s.value_labels);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    ui.label(
+                                        RichText::new(format!("T1: {s1}"))
+                                            .small()
+                                            .monospace()
+                                            .color(COLOR_T1),
+                                    );
+                                });
+                            }
+                            _ => {}
+                        }
                     }
-                    if let Some(item) = series.get(index) {
-                        ui.colored_label(item.color, "●");
-                    }
-                    ui.label(RichText::new(label.clone()).color(AppColors::DBC_NAME))
-                        .on_hover_text(label);
-                    ui.label(value);
                 });
             }
             if let Some(index) = remove_index {
@@ -294,12 +406,116 @@ fn render_graph_contents(
             });
         });
 
+    // High-visibility bordered keycap bar at the bottom of the window
+    egui::TopBottomPanel::bottom(format!("graph_controls_bar_{id}"))
+        .frame(
+            egui::Frame::side_top_panel(ctx.style().as_ref())
+                .inner_margin(egui::Margin::symmetric(10, 6)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                render_keycap_hint(ui, "Left-Drag", "Pan");
+                render_keycap_hint(ui, "Wheel", "Zoom Time (X)");
+                render_keycap_hint(ui, "Shift + Wheel", "Zoom Value (Y)");
+                render_keycap_hint(ui, "Ctrl/Cmd + Wheel", "Zoom Both");
+                render_keycap_hint(ui, "Right-Drag", "Box Zoom");
+                render_keycap_hint(ui, "Double-Click / F", "Fit All");
+                render_keycap_hint(ui, "Space", "Pause");
+                render_keycap_hint(ui, "M", "Measure Δt");
+            });
+        });
+
     egui::CentralPanel::default().show(ctx, |ui| {
+        // Collapsible full Mouse & Keyboard reference card
+        if show_controls_help {
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("⌨ Graph Navigation & Measurement Guide");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖ Close").clicked() {
+                                show_controls_help = false;
+                                ctx.data_mut(|d| d.insert_temp(help_state_id, false));
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::Grid::new(format!("graph_help_grid_{id}"))
+                        .num_columns(4)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            render_keycap_badge(ui, "Left-Drag");
+                            ui.label("Pan around the graph");
+                            render_keycap_badge(ui, "Space");
+                            ui.label("Pause / Resume live updates");
+                            ui.end_row();
+
+                            render_keycap_badge(ui, "Mouse Wheel");
+                            ui.label("Zoom Time axis (X) at cursor");
+                            render_keycap_badge(ui, "F  /  Double-Click");
+                            ui.label("Reset zoom to fit all data");
+                            ui.end_row();
+
+                            render_keycap_badge(ui, "Shift + Wheel");
+                            ui.label("Zoom Value axis (Y) at cursor");
+                            render_keycap_badge(ui, "M");
+                            ui.label("Toggle Measure Δt marker placement");
+                            ui.end_row();
+
+                            render_keycap_badge(ui, "Ctrl/Cmd + Wheel");
+                            ui.label("Zoom both X and Y axes together");
+                            render_keycap_badge(ui, "Drag T1 / T2");
+                            ui.label("Slide yellow/cyan lines to inspect Δt & ΔY");
+                            ui.end_row();
+
+                            render_keycap_badge(ui, "Right-Drag");
+                            ui.label("Draw a box to zoom into an area");
+                            render_keycap_badge(ui, "Esc");
+                            ui.label("Clear T1 & T2 markers");
+                            ui.end_row();
+                        });
+                });
+            ui.add_space(4.0);
+        }
+
         if graph.signals.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label("Add one or more signals from the CAN 1 or CAN 2 DBC.");
             });
             return;
+        }
+
+        // Contextual instruction banner for T1 / T2 markers
+        if graph.measure_time_enabled || graph.time_markers[0].is_some() {
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let status_text = match (
+                            graph.measure_time_enabled,
+                            graph.time_markers[0],
+                            graph.time_markers[1],
+                        ) {
+                            (true, None, _) => {
+                                "📏 Measure Δt active: Click anywhere on the graph to place marker T1."
+                            }
+                            (true, Some(_), None) => {
+                                "📏 T1 placed: Click again to place T2, or drag the yellow T1 line to adjust."
+                            }
+                            (_, Some(_), Some(_)) => {
+                                "↔ Drag the T1 (yellow) or T2 (cyan) vertical lines left/right to measure Δt and ΔY."
+                            }
+                            (false, Some(_), None) => {
+                                "↔ Drag the T1 (yellow) line to adjust, or enable Measure Δt [M] to place T2."
+                            }
+                            _ => "",
+                        };
+                        ui.label(RichText::new(status_text).small().strong());
+                    });
+                });
         }
 
         let normalize = series.len() > 1;
@@ -315,15 +531,18 @@ fn render_graph_contents(
             .map(|n| (n.series.label.clone(), (n.min, n.max)))
             .collect();
 
+        // Lock plot panning whenever dragging or hovering near a T1/T2 marker
+        let lock_plot_drag = dragging_marker.is_some() || prev_hovered_marker.is_some();
+
         let mut clicked_time = None;
+        let mut current_hovered_marker = None;
         let mut plot = Plot::new(format!("signal_graph_plot_{id}"))
             .legend(egui_plot::Legend::default())
-            .allow_zoom(true)
+            .allow_zoom(false)
             .allow_scroll(false)
-            .allow_drag(true)
+            .allow_drag(!lock_plot_drag)
             .x_axis_label("Time (s)")
             .y_axis_label(if normalize { "Normalized (%)" } else { "Value" });
-
 
         if normalize {
             plot = plot
@@ -352,6 +571,10 @@ fn render_graph_contents(
         }
 
         plot.show(ui, |plot_ui| {
+            if fit_view_clicked {
+                plot_ui.set_auto_bounds(egui::Vec2b::TRUE);
+            }
+
             if normalize {
                 for item in &normalized {
                     if !item.points.is_empty() {
@@ -380,52 +603,230 @@ fn render_graph_contents(
                 }
             }
 
-            for (idx, time) in graph.time_markers.iter().enumerate() {
-                if let Some(time) = time {
-                    plot_ui.vline(
-                        VLine::new(*time)
-                            .name(format!("T{}", idx + 1))
-                            .color(if idx == 0 {
-                                Color32::from_rgb(255, 190, 40)
-                            } else {
-                                Color32::from_rgb(30, 210, 230)
-                            })
-                            .width(2.0_f32),
-                    );
+            // Detect hover over existing T1/T2 markers
+            current_hovered_marker =
+                hovered_marker_index(plot_ui, graph.time_markers, MARKER_GRAB_RADIUS_PX);
+            if current_hovered_marker.is_some() || dragging_marker.is_some() {
+                plot_ui
+                    .ctx()
+                    .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+
+            // Handle marker dragging or placement
+            let (primary_pressed, primary_down) = plot_ui
+                .ctx()
+                .input(|input| (input.pointer.primary_pressed(), input.pointer.primary_down()));
+
+            if primary_pressed {
+                if let Some(idx) = current_hovered_marker {
+                    dragging_marker = Some(idx);
                 }
             }
 
-            if graph.measure_time_enabled && plot_ui.response().clicked() {
+            if let Some(drag_idx) = dragging_marker {
+                if primary_down {
+                    if let Some(ptr) = plot_ui.pointer_coordinate() {
+                        if ptr.x.is_finite() {
+                            graph.time_markers[drag_idx] = Some(ptr.x);
+                        }
+                    }
+                } else {
+                    dragging_marker = None;
+                }
+            } else if graph.measure_time_enabled
+                && current_hovered_marker.is_none()
+                && plot_ui.response().clicked()
+            {
                 clicked_time = plot_ui.pointer_coordinate().map(|point| point.x);
             }
 
-            if plot_ui.response().hovered() {
-                let zoom_factor = plot_ui.ctx().input(|input| {
-                    let z = input.zoom_delta();
-                    if (z - 1.0).abs() > f32::EPSILON {
-                        z
-                    } else if input.smooth_scroll_delta.y != 0.0 {
-                        (input.smooth_scroll_delta.y * 0.003).exp()
-                    } else {
-                        1.0
-                    }
-                });
+            // Draw T1 and T2 vertical lines + floating labels near top of plot
+            let bounds = plot_ui.plot_bounds();
+            let top_y = bounds.max()[1];
+            let span_y = (bounds.max()[1] - bounds.min()[1]).max(1e-9);
+            let label_y = top_y - span_y * 0.03;
 
-                if (zoom_factor - 1.0).abs() > f32::EPSILON {
-                    plot_ui.zoom_bounds_around_hovered(egui::Vec2::splat(zoom_factor));
+            for (idx, time) in graph.time_markers.iter().enumerate() {
+                if let Some(time) = time {
+                    let is_active =
+                        dragging_marker == Some(idx) || current_hovered_marker == Some(idx);
+                    let color = if idx == 0 { COLOR_T1 } else { COLOR_T2 };
+                    let tag = if idx == 0 { "T1" } else { "T2" };
+
+                    plot_ui.vline(
+                        VLine::new(*time)
+                            .name(tag)
+                            .color(color)
+                            .width(if is_active { 3.5_f32 } else { 2.0_f32 }),
+                    );
+
+                    if label_y.is_finite() {
+                        let badge = if is_active {
+                            format!(" ↔ {tag} ({time:.4}s) ")
+                        } else {
+                            format!(" {tag} ({time:.4}s) ")
+                        };
+                        plot_ui.text(
+                            Text::new(
+                                PlotPoint::new(*time, label_y),
+                                RichText::new(badge).strong().monospace(),
+                            )
+                            .color(color)
+                            .anchor(Align2::LEFT_TOP),
+                        );
+                    }
                 }
             }
 
+            // Axis-locked wheel/pinch zoom: X by default, Y with Shift, XY with Ctrl
+            if plot_ui.response().hovered() {
+                let (zoom_delta, scroll_y, modifiers) = plot_ui.ctx().input(|input| {
+                    (
+                        input.zoom_delta(),
+                        input.smooth_scroll_delta.y,
+                        input.modifiers,
+                    )
+                });
 
+                let zoom_factor = if (zoom_delta - 1.0).abs() > f32::EPSILON {
+                    zoom_delta
+                } else if scroll_y != 0.0 {
+                    (scroll_y * 0.003).exp()
+                } else {
+                    1.0
+                };
+
+                if (zoom_factor - 1.0).abs() > f32::EPSILON {
+                    let zoom_vec = if modifiers.ctrl || modifiers.command {
+                        egui::Vec2::splat(zoom_factor)
+                    } else if modifiers.shift {
+                        egui::Vec2::new(1.0, zoom_factor)
+                    } else {
+                        egui::Vec2::new(zoom_factor, 1.0)
+                    };
+                    plot_ui.zoom_bounds_around_hovered(zoom_vec);
+                }
+            }
+        });
+
+        ctx.data_mut(|d| {
+            if let Some(idx) = dragging_marker {
+                d.insert_temp(drag_state_id, idx);
+            } else {
+                d.remove::<usize>(drag_state_id);
+            }
+            if let Some(idx) = current_hovered_marker {
+                d.insert_temp(hover_state_id, idx);
+            } else {
+                d.remove::<usize>(hover_state_id);
+            }
+            d.insert_temp(help_state_id, show_controls_help);
         });
 
         if let Some(time) = clicked_time {
             add_time_marker(&mut graph.time_markers, time);
         }
     });
-
 }
 
+fn render_keycap_badge(ui: &mut egui::Ui, key: &str) {
+    let (bg_fill, bg_stroke, text_color) = {
+        let visuals = ui.visuals();
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.noninteractive.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    };
+
+    egui::Frame::NONE
+        .fill(bg_fill)
+        .stroke(bg_stroke)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(key)
+                    .small()
+                    .strong()
+                    .monospace()
+                    .color(text_color),
+            );
+        });
+}
+
+fn render_keycap_hint(ui: &mut egui::Ui, key: &str, action: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        render_keycap_badge(ui, key);
+        ui.label(RichText::new(action).small());
+    });
+}
+
+fn hovered_marker_index(
+    plot_ui: &egui_plot::PlotUi,
+    markers: [Option<f64>; 2],
+    grab_radius_px: f32,
+) -> Option<usize> {
+    let pointer_screen = plot_ui.ctx().pointer_hover_pos()?;
+    let bounds = plot_ui.plot_bounds();
+    if !bounds.min()[0].is_finite() || !bounds.max()[0].is_finite() {
+        return None;
+    }
+
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, time) in markers.iter().enumerate() {
+        let Some(t) = time else {
+            continue;
+        };
+        let screen_x = plot_ui.screen_from_plot(PlotPoint::new(*t, 0.0)).x;
+        let dist = (pointer_screen.x - screen_x).abs();
+        if dist <= grab_radius_px && best.map_or(true, |(_, d)| dist < d) {
+            best = Some((idx, dist));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn sample_value_at_time(points: &[[f64; 2]], target_t: f64) -> Option<f64> {
+    if points.is_empty() || !target_t.is_finite() {
+        return None;
+    }
+    if target_t <= points[0][0] {
+        return Some(points[0][1]);
+    }
+    let last = points[points.len() - 1];
+    if target_t >= last[0] {
+        return Some(last[1]);
+    }
+
+    match points.binary_search_by(|p| p[0].total_cmp(&target_t)) {
+        Ok(idx) => Some(points[idx][1]),
+        Err(idx) => {
+            let [t0, y0] = points[idx - 1];
+            let [t1, y1] = points[idx];
+            let dt = t1 - t0;
+            if dt.abs() <= f64::EPSILON {
+                Some(y0)
+            } else {
+                let alpha = (target_t - t0) / dt;
+                Some(y0 + alpha * (y1 - y0))
+            }
+        }
+    }
+}
+
+fn format_signal_sample(val: f64, value_labels: &[(f64, String)]) -> String {
+    if !value_labels.is_empty() {
+        if let Some((_, desc)) = value_labels
+            .iter()
+            .find(|(num, _)| axis_values_match(*num, val))
+        {
+            return desc.clone();
+        }
+    }
+    format!("{val:.3}")
+}
 
 fn add_time_marker(markers: &mut [Option<f64>; 2], time: f64) {
     if !time.is_finite() {
@@ -780,6 +1181,18 @@ mod tests {
         add_time_marker(&mut markers, 8.0);
         assert_eq!(markers, [Some(8.0), None]);
         assert_eq!(time_measurement(markers), None);
+    }
+
+    #[test]
+    fn sample_value_at_time_interpolates_and_clamps_endpoints() {
+        let points = vec![[1.0, 10.0], [3.0, 30.0], [5.0, 20.0]];
+
+        assert_eq!(sample_value_at_time(&[], 2.0), None);
+        assert_eq!(sample_value_at_time(&points, 0.5), Some(10.0));
+        assert_eq!(sample_value_at_time(&points, 2.0), Some(20.0));
+        assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
+        assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
+        assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
     }
 
     #[test]
