@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui::{self, Align2, Color32, RichText};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, Text, VLine};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Text, VLine};
 
 use super::super::theme::{self, AppColors};
 use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
@@ -11,28 +11,33 @@ use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceProtocol};
 use crate::state::SharedStats;
 
-struct NormalizedSeries<'a> {
+struct ScaledSeries<'a> {
     series: &'a GraphSeries,
+    unit: String,
     points: Vec<[f64; 2]>,
     min: f64,
     max: f64,
+    is_discrete: bool,
 }
 
 const MAX_GRAPH_POINTS: usize = 100_000;
 const MARKER_GRAB_RADIUS_PX: f32 = 8.0;
-const COLOR_T1: Color32 = Color32::from_rgb(255, 190, 40);
-const COLOR_T2: Color32 = Color32::from_rgb(30, 210, 230);
+const Y_AXIS_STRIP_WIDTH: f32 = 58.0;
+const Y_PAD_FRAC: f64 = 0.05; // 5% top/bottom margin so peaks & enum labels don't clip
+const COLOR_T1: Color32 = Color32::from_rgb(245, 165, 35);
+const COLOR_T2: Color32 = Color32::from_rgb(30, 195, 220);
+
 const SIGNAL_COLORS: [Color32; 10] = [
-    Color32::from_rgb(46, 134, 193),
-    Color32::from_rgb(230, 126, 34),
-    Color32::from_rgb(39, 174, 96),
+    Color32::from_rgb(35, 95, 185),   // Deep Blue (like EngSpeed)
+    Color32::from_rgb(165, 45, 45),   // Crimson Red (like CarSpeed)
+    Color32::from_rgb(40, 135, 55),   // Forest Green (like Gear)
     Color32::from_rgb(190, 75, 145),
-    Color32::from_rgb(183, 142, 35),
+    Color32::from_rgb(210, 125, 25),
     Color32::from_rgb(126, 94, 190),
-    Color32::from_rgb(214, 75, 75),
     Color32::from_rgb(25, 150, 155),
     Color32::from_rgb(185, 91, 52),
     Color32::from_rgb(70, 145, 105),
+    Color32::from_rgb(120, 120, 140),
 ];
 
 pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
@@ -80,7 +85,7 @@ pub(super) fn render_graph_windows(
             egui::ViewportId::from_hash_of(("signal_graph", id)),
             egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([1_080.0, 660.0]),
+                .with_inner_size([1_140.0, 680.0]),
             move |popup_ctx, _class| {
                 theme::apply_theme(popup_ctx, dark_mode);
                 if is_running {
@@ -100,37 +105,109 @@ pub(super) fn render_graph_windows(
     }
 }
 
-fn normalize_series(series: &[GraphSeries]) -> Vec<NormalizedSeries<'_>> {
+fn find_signal_unit(
+    signal: &GraphSignalSelection,
+    cat1: &[DbcSignalInfo],
+    cat2: &[DbcSignalInfo],
+) -> String {
+    let catalog = if signal.channel == 1 { cat1 } else { cat2 };
+    catalog
+        .iter()
+        .find(|info| {
+            info.id == signal.id
+                && info.is_extended == signal.is_extended
+                && info.signal_name == signal.signal_name
+        })
+        .map(|info| info.unit.clone())
+        .unwrap_or_default()
+}
+
+/// Scales every signal independently into [Y_PAD_FRAC .. 1.0 - Y_PAD_FRAC]
+/// so each signal can have its own dedicated Y-axis scale and enum labels.
+fn build_scaled_series<'a>(
+    series: &'a [GraphSeries],
+    signals: &[GraphSignalSelection],
+    cat1: &[DbcSignalInfo],
+    cat2: &[DbcSignalInfo],
+) -> Vec<ScaledSeries<'a>> {
     series
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(idx, item)| {
+            let unit = signals
+                .get(idx)
+                .map(|s| find_signal_unit(s, cat1, cat2))
+                .unwrap_or_default();
+            let is_discrete = !item.value_labels.is_empty();
+
             let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
             for &[_, y] in &item.points {
                 min = min.min(y);
                 max = max.max(y);
             }
+            for &(val, _) in &item.value_labels {
+                min = min.min(val);
+                max = max.max(val);
+            }
 
-            let points = if !min.is_finite() || !max.is_finite() {
+            let usable = 1.0 - 2.0 * Y_PAD_FRAC;
+            let raw_scaled: Vec<[f64; 2]> = if !min.is_finite() || !max.is_finite() {
                 Vec::new()
             } else if (max - min).abs() <= f64::EPSILON {
-                // Flat/constant signal: place cleanly at 50% (0.5)
                 item.points.iter().map(|&[x, _]| [x, 0.5]).collect()
             } else {
                 let span = max - min;
                 item.points
                     .iter()
-                    .map(|&[x, y]| [x, (y - min) / span])
+                    .map(|&[x, y]| [x, Y_PAD_FRAC + ((y - min) / span) * usable])
                     .collect()
             };
 
-            NormalizedSeries {
+            // Convert discrete/enum signals (like Gear) into crisp square steps
+            let points = if is_discrete && raw_scaled.len() > 1 {
+                let mut stepped = Vec::with_capacity(raw_scaled.len() * 2);
+                stepped.push(raw_scaled[0]);
+                for pair in raw_scaled.windows(2) {
+                    let [_, y0] = pair[0];
+                    let [t1, y1] = pair[1];
+                    if (y1 - y0).abs() > f64::EPSILON {
+                        stepped.push([t1, y0]);
+                    }
+                    stepped.push([t1, y1]);
+                }
+                stepped
+            } else {
+                raw_scaled
+            };
+
+            ScaledSeries {
                 series: item,
+                unit,
                 points,
                 min,
                 max,
+                is_discrete,
             }
         })
         .collect()
+}
+
+fn value_to_norm_y(val: f64, min: f64, max: f64) -> f64 {
+    if !min.is_finite() || !max.is_finite() || (max - min).abs() <= f64::EPSILON {
+        0.5
+    } else {
+        let usable = 1.0 - 2.0 * Y_PAD_FRAC;
+        Y_PAD_FRAC + ((val - min) / (max - min)) * usable
+    }
+}
+
+fn norm_y_to_value(norm_y: f64, min: f64, max: f64) -> f64 {
+    if !min.is_finite() || !max.is_finite() || (max - min).abs() <= f64::EPSILON {
+        min
+    } else {
+        let usable = 1.0 - 2.0 * Y_PAD_FRAC;
+        min + ((norm_y - Y_PAD_FRAC) / usable) * (max - min)
+    }
 }
 
 fn render_graph_contents(
@@ -183,7 +260,6 @@ fn render_graph_contents(
     let mut clear_time_markers = false;
     let mut fit_view_clicked = false;
 
-    // Global keyboard shortcuts when user is not typing in a text box
     if !ctx.wants_keyboard_input() {
         ctx.input(|input| {
             if input.key_pressed(egui::Key::Space) {
@@ -206,7 +282,7 @@ fn render_graph_contents(
             ui.label("Graph title:");
             ui.add(
                 egui::TextEdit::singleline(&mut graph.title)
-                    .desired_width(220.0)
+                    .desired_width(210.0)
                     .hint_text("Enter a graph window title"),
             );
             let pause_label = if graph.paused {
@@ -216,7 +292,7 @@ fn render_graph_contents(
             };
             if ui
                 .add(egui::Button::new(pause_label).selected(graph.paused))
-                .on_hover_text("Pause or resume updates to the plotted signal data (Shortcut: Space)")
+                .on_hover_text("Pause or resume updates (Shortcut: Space)")
                 .clicked()
             {
                 pause_clicked = true;
@@ -224,7 +300,7 @@ fn render_graph_contents(
 
             if ui
                 .button("⛶ Fit View [F]")
-                .on_hover_text("Reset zoom to fit all signal points (Shortcut: F or Double-Click plot)")
+                .on_hover_text("Reset zoom to fit all signal points (Shortcut: F or Double-Click)")
                 .clicked()
             {
                 fit_view_clicked = true;
@@ -233,7 +309,7 @@ fn render_graph_contents(
             ui.separator();
             ui.checkbox(&mut graph.measure_time_enabled, "📏 Measure Δt [M]")
                 .on_hover_text(
-                    "Click the graph twice to place T1/T2 markers, then drag either line to adjust (Shortcut: M).",
+                    "Click the graph twice to place T1/T2 markers, then drag either line or tab.",
                 );
 
             if let Some((t1, t2, delta)) = time_measurement(graph.time_markers) {
@@ -276,7 +352,9 @@ fn render_graph_contents(
             });
         });
     });
+
     ctx.data_mut(|d| d.insert_temp(help_state_id, show_controls_help));
+
     if clear_time_markers {
         graph.time_markers = [None, None];
         dragging_marker = None;
@@ -292,8 +370,8 @@ fn render_graph_contents(
 
     egui::SidePanel::left(format!("graph_signals_{id}"))
         .resizable(true)
-        .default_width(350.0)
-        .min_width(270.0)
+        .default_width(340.0)
+        .min_width(260.0)
         .show(ctx, |ui| {
             ui.heading("Signals");
             if graph.paused {
@@ -428,7 +506,6 @@ fn render_graph_contents(
         });
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        // Collapsible full Mouse & Keyboard reference card
         if show_controls_help {
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::same(10))
@@ -468,7 +545,7 @@ fn render_graph_contents(
                             render_keycap_badge(ui, "Ctrl/Cmd + Wheel");
                             ui.label("Zoom both X and Y axes together");
                             render_keycap_badge(ui, "Drag T1 / T2");
-                            ui.label("Slide yellow/cyan lines to inspect Δt & ΔY");
+                            ui.label("Slide yellow/cyan lines or Marker Bar tabs");
                             ui.end_row();
 
                             render_keycap_badge(ui, "Right-Drag");
@@ -488,7 +565,6 @@ fn render_graph_contents(
             return;
         }
 
-        // Contextual instruction banner for T1 / T2 markers
         if graph.measure_time_enabled || graph.time_markers[0].is_some() {
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::symmetric(8, 4))
@@ -503,107 +579,116 @@ fn render_graph_contents(
                                 "📏 Measure Δt active: Click anywhere on the graph to place marker T1."
                             }
                             (true, Some(_), None) => {
-                                "📏 T1 placed: Click again to place T2, or drag the yellow T1 line to adjust."
+                                "📏 T1 placed: Click again to place T2, or drag the yellow T1 line/tab."
                             }
                             (_, Some(_), Some(_)) => {
-                                "↔ Drag the T1 (yellow) or T2 (cyan) vertical lines left/right to measure Δt and ΔY."
+                                "↔ Drag T1 (yellow) or T2 (cyan) lines or Marker Bar tabs to measure Δt and ΔY."
                             }
                             (false, Some(_), None) => {
-                                "↔ Drag the T1 (yellow) line to adjust, or enable Measure Δt [M] to place T2."
+                                "↔ Drag T1 (yellow) to adjust, or enable Measure Δt [M] to place T2."
                             }
                             _ => "",
                         };
                         ui.label(RichText::new(status_text).small().strong());
                     });
                 });
+            ui.add_space(2.0);
         }
 
-        let normalize = series.len() > 1;
-        let normalized = if normalize {
-            normalize_series(&series)
-        } else {
-            Vec::new()
-        };
+        let scaled = build_scaled_series(&series, &graph.signals, &catalog_can1, &catalog_can2);
 
-        // Lookup map so the hover tooltip can unscale Y back to the real value
-        let ranges: HashMap<String, (f64, f64)> = normalized
+        // Split axes like Vector CANoe: discrete/enum signals on the right, numeric signals on the left
+        let mut left_axes: Vec<usize> = Vec::new();
+        let mut right_axes: Vec<usize> = Vec::new();
+        for (idx, item) in scaled.iter().enumerate() {
+            if item.is_discrete && !left_axes.is_empty() {
+                right_axes.push(idx);
+            } else {
+                left_axes.push(idx);
+            }
+        }
+        // Keep left axes ordered outer-to-inner (first signal outermost on the left)
+        left_axes.reverse();
+
+        // Lookup map so hover tooltip unscales normalized Y back to real engineering values/enums
+        let meta_map: HashMap<String, (f64, f64, String, Vec<(f64, String)>)> = scaled
             .iter()
-            .map(|n| (n.series.label.clone(), (n.min, n.max)))
+            .map(|item| {
+                (
+                    item.series.label.clone(),
+                    (
+                        item.min,
+                        item.max,
+                        item.unit.clone(),
+                        item.series.value_labels.clone(),
+                    ),
+                )
+            })
             .collect();
 
-        // Lock plot panning whenever dragging or hovering near a T1/T2 marker
-        let lock_plot_drag = dragging_marker.is_some() || prev_hovered_marker.is_some();
+        let total_avail = ui.available_rect_before_wrap();
+        let marker_bar_h = 24.0;
+        let left_strip_w = left_axes.len() as f32 * Y_AXIS_STRIP_WIDTH;
+        let right_strip_w = right_axes.len() as f32 * Y_AXIS_STRIP_WIDTH;
 
+        let plot_outer_rect = Rect::from_min_max(
+            Pos2::new(total_avail.min.x + left_strip_w, total_avail.min.y),
+            Pos2::new(
+                (total_avail.max.x - right_strip_w).max(total_avail.min.x + left_strip_w + 120.0),
+                (total_avail.max.y - marker_bar_h).max(total_avail.min.y + 120.0),
+            ),
+        );
+        let marker_bar_rect = Rect::from_min_max(
+            Pos2::new(plot_outer_rect.min.x, plot_outer_rect.max.y),
+            Pos2::new(plot_outer_rect.max.x, total_avail.max.y),
+        );
+
+        let lock_plot_drag = dragging_marker.is_some() || prev_hovered_marker.is_some();
         let mut clicked_time = None;
         let mut current_hovered_marker = None;
-        let mut plot = Plot::new(format!("signal_graph_plot_{id}"))
+
+        let plot = Plot::new(format!("signal_graph_plot_{id}"))
             .legend(egui_plot::Legend::default())
+            .show_axes([true, false]) // Hide built-in single Y-axis; we draw dedicated per-signal Y-axes
             .allow_zoom(false)
             .allow_scroll(false)
             .allow_drag(!lock_plot_drag)
-            .x_axis_label("Time (s)")
-            .y_axis_label(if normalize { "Normalized (%)" } else { "Value" });
-
-        if normalize {
-            plot = plot
-                .y_axis_formatter(|mark, _range| format!("{:.0}%", mark.value * 100.0))
-                .label_formatter(move |name, value| {
-                    if name.is_empty() {
-                        return format!("t = {:.4} s", value.x);
-                    }
-                    if let Some(&(min, max)) = ranges.get(name) {
-                        let actual = if (max - min).abs() <= f64::EPSILON {
-                            min
-                        } else {
-                            min + value.y * (max - min)
-                        };
-                        format!("{name}\nt = {:.4} s\nValue = {actual:.3}", value.x)
+            .x_axis_label("Time [s]")
+            .label_formatter(move |name, value| {
+                if name.is_empty() {
+                    return format!("t = {:.6} s", value.x);
+                }
+                if let Some((min, max, unit, labels)) = meta_map.get(name) {
+                    let actual = norm_y_to_value(value.y, *min, *max);
+                    let formatted = format_signal_sample(actual, labels);
+                    if unit.is_empty() {
+                        format!("{name}\nt = {:.6} s\nValue = {formatted}", value.x)
                     } else {
-                        format!("{name}\nt = {:.4} s\ny = {:.3}", value.x, value.y)
+                        format!("{name}\nt = {:.6} s\nValue = {formatted} [{unit}]", value.x)
                     }
-                });
-        } else if !series[0].value_labels.is_empty() {
-            let grid_labels = series[0].value_labels.clone();
-            let axis_labels = series[0].value_labels.clone();
-            plot = plot
-                .y_grid_spacer(move |input| enum_grid_marks(input, &grid_labels))
-                .y_axis_formatter(move |mark, _range| enum_axis_label(mark.value, &axis_labels));
-        }
+                } else {
+                    format!("{name}\nt = {:.6} s", value.x)
+                }
+            });
 
-        plot.show(ui, |plot_ui| {
+        let mut plot_child_ui = ui.new_child(egui::UiBuilder::new().max_rect(plot_outer_rect));
+        let plot_inner = plot.show(&mut plot_child_ui, |plot_ui| {
             if fit_view_clicked {
                 plot_ui.set_auto_bounds(egui::Vec2b::TRUE);
             }
 
-            if normalize {
-                for item in &normalized {
-                    if !item.points.is_empty() {
-                        let legend_name = if item.min.is_finite() && item.max.is_finite() {
-                            format!(
-                                "{} [{:.2} .. {:.2}]",
-                                item.series.label, item.min, item.max
-                            )
-                        } else {
-                            item.series.label.clone()
-                        };
-                        plot_ui.line(
-                            Line::new(PlotPoints::from(item.points.clone()))
-                                .name(legend_name)
-                                .color(item.series.color),
-                        );
-                    }
-                }
-            } else if let Some(single) = series.first() {
-                if !single.points.is_empty() {
+            for item in &scaled {
+                if !item.points.is_empty() {
                     plot_ui.line(
-                        Line::new(PlotPoints::from(single.points.clone()))
-                            .name(&single.label)
-                            .color(single.color),
+                        Line::new(PlotPoints::from(item.points.clone()))
+                            .name(&item.series.label)
+                            .color(item.series.color)
+                            .width(1.6_f32),
                     );
                 }
             }
 
-            // Detect hover over existing T1/T2 markers
+            // Detect hover over existing T1/T2 markers inside plot
             current_hovered_marker =
                 hovered_marker_index(plot_ui, graph.time_markers, MARKER_GRAB_RADIUS_PX);
             if current_hovered_marker.is_some() || dragging_marker.is_some() {
@@ -612,7 +697,6 @@ fn render_graph_contents(
                     .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
 
-            // Handle marker dragging or placement
             let (primary_pressed, primary_down) = plot_ui
                 .ctx()
                 .input(|input| (input.pointer.primary_pressed(), input.pointer.primary_down()));
@@ -640,11 +724,11 @@ fn render_graph_contents(
                 clicked_time = plot_ui.pointer_coordinate().map(|point| point.x);
             }
 
-            // Draw T1 and T2 vertical lines + floating labels near top of plot
+            // Draw T1 and T2 vertical lines + floating callout boxes
             let bounds = plot_ui.plot_bounds();
             let top_y = bounds.max()[1];
             let span_y = (bounds.max()[1] - bounds.min()[1]).max(1e-9);
-            let label_y = top_y - span_y * 0.03;
+            let label_y = top_y - span_y * 0.04;
 
             for (idx, time) in graph.time_markers.iter().enumerate() {
                 if let Some(time) = time {
@@ -657,15 +741,11 @@ fn render_graph_contents(
                         VLine::new(*time)
                             .name(tag)
                             .color(color)
-                            .width(if is_active { 3.5_f32 } else { 2.0_f32 }),
+                            .width(if is_active { 3.0_f32 } else { 1.8_f32 }),
                     );
 
                     if label_y.is_finite() {
-                        let badge = if is_active {
-                            format!(" ↔ {tag} ({time:.4}s) ")
-                        } else {
-                            format!(" {tag} ({time:.4}s) ")
-                        };
+                        let badge = format!(" {tag} = {time:.6}s ");
                         plot_ui.text(
                             Text::new(
                                 PlotPoint::new(*time, label_y),
@@ -707,7 +787,78 @@ fn render_graph_contents(
                     plot_ui.zoom_bounds_around_hovered(zoom_vec);
                 }
             }
+
+            // Capture plot screen rect & Y mapping for custom multi-axes and Marker Bar
+            let plot_rect = plot_ui.response().rect;
+            let bounds = plot_ui.plot_bounds();
+            let y_top_px = plot_ui
+                .screen_from_plot(PlotPoint::new(bounds.min()[0], 1.0))
+                .y;
+            let y_bot_px = plot_ui
+                .screen_from_plot(PlotPoint::new(bounds.min()[0], 0.0))
+                .y;
+            let x_markers_px = [
+                graph.time_markers[0]
+                    .map(|t| plot_ui.screen_from_plot(PlotPoint::new(t, 0.5)).x),
+                graph.time_markers[1]
+                    .map(|t| plot_ui.screen_from_plot(PlotPoint::new(t, 0.5)).x),
+            ];
+            let x_min = bounds.min()[0];
+            let x_max = bounds.max()[0];
+
+            (plot_rect, y_top_px, y_bot_px, x_markers_px, x_min, x_max)
         });
+
+        let (plot_rect, y_top_px, y_bot_px, x_markers_px, x_min, x_max) = plot_inner.inner;
+
+        // Draw dedicated color-coded Y-axis strips on the left
+        for (slot, &sig_idx) in left_axes.iter().enumerate() {
+            let strip_min_x = total_avail.min.x + slot as f32 * Y_AXIS_STRIP_WIDTH;
+            let strip_rect = Rect::from_min_max(
+                Pos2::new(strip_min_x, plot_rect.min.y),
+                Pos2::new(strip_min_x + Y_AXIS_STRIP_WIDTH, plot_rect.max.y),
+            );
+            draw_custom_y_axis(
+                ui.painter(),
+                strip_rect,
+                y_top_px,
+                y_bot_px,
+                &scaled[sig_idx],
+                true,
+            );
+        }
+
+        // Draw dedicated color-coded Y-axis strips on the right (e.g. discrete/enum Gear states)
+        for (slot, &sig_idx) in right_axes.iter().enumerate() {
+            let strip_min_x = plot_outer_rect.max.x + slot as f32 * Y_AXIS_STRIP_WIDTH;
+            let strip_rect = Rect::from_min_max(
+                Pos2::new(strip_min_x, plot_rect.min.y),
+                Pos2::new(strip_min_x + Y_AXIS_STRIP_WIDTH, plot_rect.max.y),
+            );
+            draw_custom_y_axis(
+                ui.painter(),
+                strip_rect,
+                y_top_px,
+                y_bot_px,
+                &scaled[sig_idx],
+                false,
+            );
+        }
+
+        // Draw CANoe-style "Marker Bar" strip underneath the X-axis with draggable T1/T2 tabs
+        draw_marker_bar(
+            ui,
+            marker_bar_rect,
+            plot_rect,
+            &mut graph.time_markers,
+            x_markers_px,
+            x_min,
+            x_max,
+            &mut dragging_marker,
+        );
+
+        // Advance layout cursor past our manually placed canvas + axes
+        ui.allocate_rect(total_avail, Sense::hover());
 
         ctx.data_mut(|d| {
             if let Some(idx) = dragging_marker {
@@ -720,13 +871,216 @@ fn render_graph_contents(
             } else {
                 d.remove::<usize>(hover_state_id);
             }
-            d.insert_temp(help_state_id, show_controls_help);
         });
 
         if let Some(time) = clicked_time {
             add_time_marker(&mut graph.time_markers, time);
         }
     });
+}
+
+/// Renders a CANoe-style dedicated Y-axis column with spine, ticks, values/enums, and vertical title.
+fn draw_custom_y_axis(
+    painter: &egui::Painter,
+    strip_rect: Rect,
+    y_top_px: f32,
+    y_bot_px: f32,
+    item: &ScaledSeries<'_>,
+    is_left: bool,
+) {
+    let color = item.series.color;
+    let spine_x = if is_left {
+        strip_rect.max.x - 4.0
+    } else {
+        strip_rect.min.x + 4.0
+    };
+
+    // Vertical axis spine
+    painter.line_segment(
+        [
+            Pos2::new(spine_x, strip_rect.min.y),
+            Pos2::new(spine_x, strip_rect.max.y),
+        ],
+        Stroke::new(1.5_f32, color),
+    );
+
+    let clipped = painter.with_clip_rect(strip_rect);
+    let tick_font = FontId::monospace(10.5);
+
+    if item.is_discrete {
+        // Draw ticks & enum labels (e.g., Gear_1, Gear_2, Gear_3, Gear_4)
+        let mut sorted_labels = item.series.value_labels.clone();
+        sorted_labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        sorted_labels.dedup_by(|a, b| axis_values_match(a.0, b.0));
+
+        for (val, desc) in &sorted_labels {
+            let norm = value_to_norm_y(*val, item.min, item.max);
+            let py = y_bot_px + (y_top_px - y_bot_px) * (norm as f32);
+            if py < strip_rect.min.y - 2.0 || py > strip_rect.max.y + 2.0 {
+                continue;
+            }
+            let tick_end_x = if is_left { spine_x - 5.0 } else { spine_x + 5.0 };
+            clipped.line_segment(
+                [Pos2::new(spine_x, py), Pos2::new(tick_end_x, py)],
+                Stroke::new(1.2_f32, color),
+            );
+            let text_pos = if is_left {
+                Pos2::new(tick_end_x - 2.0, py)
+            } else {
+                Pos2::new(tick_end_x + 3.0, py)
+            };
+            let align = if is_left {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            };
+            clipped.text(text_pos, align, desc, tick_font.clone(), color);
+        }
+    } else if item.min.is_finite() && item.max.is_finite() {
+        // Draw 6 evenly spaced engineering-unit ticks across the signal's range
+        let tick_count = 6;
+        for step in 0..=tick_count {
+            let frac = step as f64 / tick_count as f64;
+            let val = item.min + frac * (item.max - item.min);
+            let norm = value_to_norm_y(val, item.min, item.max);
+            let py = y_bot_px + (y_top_px - y_bot_px) * (norm as f32);
+            if py < strip_rect.min.y - 2.0 || py > strip_rect.max.y + 2.0 {
+                continue;
+            }
+            let tick_end_x = if is_left { spine_x - 5.0 } else { spine_x + 5.0 };
+            clipped.line_segment(
+                [Pos2::new(spine_x, py), Pos2::new(tick_end_x, py)],
+                Stroke::new(1.2_f32, color),
+            );
+
+            let label_str = format_tick_number(val, item.max - item.min);
+            let text_pos = if is_left {
+                Pos2::new(tick_end_x - 2.0, py)
+            } else {
+                Pos2::new(tick_end_x + 3.0, py)
+            };
+            let align = if is_left {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            };
+            clipped.text(text_pos, align, label_str, tick_font.clone(), color);
+        }
+    }
+
+    // Rotated vertical axis title (e.g., "EngSpeed [rpm]" or "CarSpeed [km/h]")
+    let short_name = item
+        .series
+        .label
+        .split('.')
+        .last()
+        .unwrap_or(&item.series.label);
+    let title = if item.unit.is_empty() {
+        short_name.to_string()
+    } else {
+        format!("{short_name} [{}]", item.unit)
+    };
+
+    let galley = clipped.layout_no_wrap(title, FontId::proportional(11.0), color);
+    let title_pos = if is_left {
+        Pos2::new(strip_rect.min.x + 2.0, strip_rect.center().y + galley.size().x * 0.5)
+    } else {
+        Pos2::new(strip_rect.max.x - 14.0, strip_rect.center().y + galley.size().x * 0.5)
+    };
+    clipped.add(
+        egui::epaint::TextShape::new(title_pos, galley, color)
+            .with_angle(-std::f32::consts::FRAC_PI_2),
+    );
+}
+
+/// Renders the CANoe-style Marker Bar below the X-axis with draggable T1 and T2 tabs.
+#[allow(clippy::too_many_arguments)]
+fn draw_marker_bar(
+    ui: &mut egui::Ui,
+    bar_rect: Rect,
+    plot_rect: Rect,
+    markers: &mut [Option<f64>; 2],
+    x_markers_px: [Option<f32>; 2],
+    x_min: f64,
+    x_max: f64,
+    dragging_marker: &mut Option<usize>,
+) {
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+
+    painter.rect_filled(bar_rect, 2.0, visuals.extreme_bg_color);
+    painter.rect_stroke(
+        bar_rect,
+        2.0,
+        visuals.widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(bar_rect.min.x + 8.0, bar_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Marker Bar",
+        FontId::proportional(11.0),
+        visuals.weak_text_color(),
+    );
+
+    for (idx, marker_px) in x_markers_px.iter().enumerate() {
+        let Some(px) = marker_px else {
+            continue;
+        };
+        if *px < plot_rect.min.x || *px > plot_rect.max.x {
+            continue;
+        }
+        let color = if idx == 0 { COLOR_T1 } else { COLOR_T2 };
+        let tag = if idx == 0 { "T1" } else { "T2" };
+        let tab_rect = Rect::from_center_size(
+            Pos2::new(*px, bar_rect.center().y),
+            Vec2::new(24.0, bar_rect.height() - 4.0),
+        );
+
+        let resp = ui.interact(
+            tab_rect,
+            ui.id().with(("marker_bar_tab", idx)),
+            Sense::drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.dragged() {
+            *dragging_marker = Some(idx);
+            if let Some(ptr) = ui.ctx().pointer_latest_pos() {
+                let frac = ((ptr.x - plot_rect.min.x) / plot_rect.width().max(1.0)) as f64;
+                let new_t = x_min + frac.clamp(0.0, 1.0) * (x_max - x_min);
+                if new_t.is_finite() {
+                    markers[idx] = Some(new_t);
+                }
+            }
+        }
+
+        painter.rect_filled(tab_rect, 3.0, color);
+        painter.rect_stroke(
+            tab_rect,
+            3.0,
+            Stroke::new(1.0_f32, Color32::BLACK),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            tab_rect.center(),
+            Align2::CENTER_CENTER,
+            tag,
+            FontId::monospace(10.5),
+            Color32::BLACK,
+        );
+    }
+}
+
+fn format_tick_number(val: f64, span: f64) -> String {
+    if span.abs() >= 50.0 {
+        format!("{val:.0}")
+    } else if span.abs() >= 5.0 {
+        format!("{val:.1}")
+    } else {
+        format!("{val:.2}")
+    }
 }
 
 fn render_keycap_badge(ui: &mut egui::Ui, key: &str) {
@@ -779,7 +1133,7 @@ fn hovered_marker_index(
         let Some(t) = time else {
             continue;
         };
-        let screen_x = plot_ui.screen_from_plot(PlotPoint::new(*t, 0.0)).x;
+        let screen_x = plot_ui.screen_from_plot(PlotPoint::new(*t, 0.5)).x;
         let dist = (pointer_screen.x - screen_x).abs();
         if dist <= grab_radius_px && best.map_or(true, |(_, d)| dist < d) {
             best = Some((idx, dist));
@@ -844,28 +1198,6 @@ fn time_measurement(markers: [Option<f64>; 2]) -> Option<(f64, f64, f64)> {
         [Some(t1), Some(t2)] => Some((t1, t2, (t2 - t1).abs())),
         _ => None,
     }
-}
-
-fn enum_grid_marks(input: GridInput, labels: &[(f64, String)]) -> Vec<GridMark> {
-    let mut marks = labels
-        .iter()
-        .filter(|(value, _)| *value >= input.bounds.0 && *value <= input.bounds.1)
-        .map(|(value, _)| GridMark {
-            value: *value,
-            step_size: 1.0,
-        })
-        .collect::<Vec<_>>();
-    marks.sort_by(|left, right| left.value.total_cmp(&right.value));
-    marks.dedup_by(|left, right| axis_values_match(left.value, right.value));
-    marks
-}
-
-fn enum_axis_label(value: f64, labels: &[(f64, String)]) -> String {
-    labels
-        .iter()
-        .find(|(numeric, _)| axis_values_match(*numeric, value))
-        .map(|(_, description)| description.clone())
-        .unwrap_or_else(|| format!("{value:.3}"))
 }
 
 fn axis_values_match(left: f64, right: f64) -> bool {
@@ -1177,7 +1509,6 @@ mod tests {
 
         add_time_marker(&mut markers, 1.5);
         assert_eq!(time_measurement(markers), Some((4.25, 1.5, 2.75)));
-
         add_time_marker(&mut markers, 8.0);
         assert_eq!(markers, [Some(8.0), None]);
         assert_eq!(time_measurement(markers), None);
@@ -1185,34 +1516,12 @@ mod tests {
 
     #[test]
     fn sample_value_at_time_interpolates_and_clamps_endpoints() {
-        let points = vec![[1.0, 10.0], [3.0, 30.0], [5.0, 20.0]];
-
-        assert_eq!(sample_value_at_time(&[], 2.0), None);
-        assert_eq!(sample_value_at_time(&points, 0.5), Some(10.0));
-        assert_eq!(sample_value_at_time(&points, 2.0), Some(20.0));
-        assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
-        assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
-        assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
-    }
-
-    #[test]
-    fn enum_y_axis_uses_descriptions_for_visible_values() {
-        let labels = vec![
-            (1.0, "On".to_string()),
-            (0.0, "Off".to_string()),
-            (1.0, "On".to_string()),
-        ];
-        let marks = enum_grid_marks(
-            GridInput {
-                bounds: (-0.5, 1.5),
-                base_step_size: 0.1,
-            },
-            &labels,
-        );
-
-        assert_eq!(marks.len(), 2);
-        assert_eq!(enum_axis_label(marks[0].value, &labels), "Off");
-        assert_eq!(enum_axis_label(marks[1].value, &labels), "On");
-        assert_eq!(enum_axis_label(0.5, &labels), "0.500");
+    let points = vec![[1.0, 10.0], [3.0, 30.0], [5.0, 20.0]];
+    assert_eq!(sample_value_at_time(&[], 2.0), None);
+    assert_eq!(sample_value_at_time(&points, 0.5), Some(10.0));
+    assert_eq!(sample_value_at_time(&points, 2.0), Some(20.0));
+    assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
+    assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
+    assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
     }
 }
