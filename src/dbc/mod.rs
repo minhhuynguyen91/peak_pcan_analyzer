@@ -30,6 +30,20 @@ pub struct DbcSignalInfo {
     pub unit: String,
 }
 
+/// Signal definition used by the TX Generator interactive editor.
+#[derive(Clone, Debug)]
+pub struct EditableDbcSignal {
+    pub name: String,
+    pub start_bit: u64,
+    pub length: u64,
+    pub factor: f64,
+    pub offset: f64,
+    pub unit: String,
+    pub is_big_endian: bool,
+    pub is_signed: bool,
+    pub value_descriptions: Vec<(f64, String)>,
+}
+
 #[derive(Default)]
 pub struct DbcDatabase {
     pub loaded_file_name: Option<String>,
@@ -112,6 +126,37 @@ impl DbcDatabase {
         self.message_names
             .get(&(id, is_extended))
             .map(|s| s.as_str())
+    }
+
+    /// Returns the message name and editable signal definitions if `(id, is_extended)` exists in this DBC.
+    pub fn editable_message(
+        &self,
+        id: u32,
+        is_extended: bool,
+    ) -> Option<(String, Vec<EditableDbcSignal>)> {
+        let key = (id, is_extended);
+        let msg_name = self.message_names.get(&key)?.clone();
+        let signals = self.message_signals.get(&key)?;
+
+        let rows = signals
+            .iter()
+            .map(|sig| {
+                let def = &sig.definition;
+                EditableDbcSignal {
+                    name: def.name().clone(),
+                    start_bit: def.start_bit,
+                    length: def.size,
+                    factor: def.factor,
+                    offset: def.offset,
+                    unit: def.unit().clone(),
+                    is_big_endian: matches!(def.byte_order(), ByteOrder::BigEndian),
+                    is_signed: matches!(def.value_type(), ValueType::Signed),
+                    value_descriptions: sig.value_descriptions.clone(),
+                }
+            })
+            .collect();
+
+        Some((msg_name, rows))
     }
 
     pub fn signal_catalog(&self) -> Vec<DbcSignalInfo> {
@@ -228,6 +273,95 @@ impl DbcDatabase {
     }
 }
 
+/// Extracts raw unsigned bits from `data` using exact DBC Little-Endian / Motorola Big-Endian rules.
+pub fn extract_signal_bits(data: &[u8], start_bit: u64, size: u64, is_big_endian: bool) -> u64 {
+    if size == 0 || size > 64 {
+        return 0;
+    }
+    let total_bits = (data.len() as u64) * 8;
+    let mut raw = 0u64;
+
+    if !is_big_endian {
+        for bit_offset in 0..size {
+            let bit_position = start_bit + bit_offset;
+            if bit_position >= total_bits {
+                break;
+            }
+            let bit = (data[(bit_position / 8) as usize] >> (bit_position % 8)) & 1;
+            raw |= u64::from(bit) << bit_offset;
+        }
+    } else {
+        let mut bit_position = start_bit;
+        for _ in 0..size {
+            if bit_position >= total_bits {
+                break;
+            }
+            let bit = (data[(bit_position / 8) as usize] >> (bit_position % 8)) & 1;
+            raw = (raw << 1) | u64::from(bit);
+            bit_position = if bit_position % 8 == 0 {
+                bit_position + 15
+            } else {
+                bit_position - 1
+            };
+        }
+    }
+    raw
+}
+
+/// Packs `raw` bits into `data` using exact DBC Little-Endian / Motorola Big-Endian rules.
+pub fn pack_signal_bits(
+    data: &mut [u8],
+    start_bit: u64,
+    size: u64,
+    is_big_endian: bool,
+    raw: u64,
+) {
+    if size == 0 || size > 64 {
+        return;
+    }
+    let total_bits = (data.len() as u64) * 8;
+
+    if !is_big_endian {
+        for bit_offset in 0..size {
+            let bit_position = start_bit + bit_offset;
+            if bit_position >= total_bits {
+                break;
+            }
+            let byte_idx = (bit_position / 8) as usize;
+            let bit_in_byte = (bit_position % 8) as u8;
+            if ((raw >> bit_offset) & 1) == 1 {
+                data[byte_idx] |= 1 << bit_in_byte;
+            } else {
+                data[byte_idx] &= !(1 << bit_in_byte);
+            }
+        }
+    } else {
+        let mut bit_position = start_bit;
+        for step in 0..size {
+            if bit_position >= total_bits {
+                break;
+            }
+            let shift = size - 1 - step;
+            let byte_idx = (bit_position / 8) as usize;
+            let bit_in_byte = (bit_position % 8) as u8;
+            if ((raw >> shift) & 1) == 1 {
+                data[byte_idx] |= 1 << bit_in_byte;
+            } else {
+                data[byte_idx] &= !(1 << bit_in_byte);
+            }
+            bit_position = if bit_position % 8 == 0 {
+                bit_position + 15
+            } else {
+                bit_position - 1
+            };
+        }
+    }
+}
+
+pub fn raw_to_signed(raw: u64, size: u64) -> i64 {
+    signed_value(raw, size)
+}
+
 fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
     let raw = decode_raw_value(data, &signal.definition)?;
     let raw_value = match signal.extended_value_type {
@@ -302,7 +436,9 @@ fn decode_raw_value(data: &[u8], signal: &Signal) -> Option<u64> {
 }
 
 fn signed_value(raw: u64, size: u64) -> i64 {
-    if size == 64 {
+    if size == 0 {
+        0
+    } else if size == 64 {
         raw as i64
     } else if raw & (1 << (size - 1)) != 0 {
         (raw | (!0u64 << size)) as i64
@@ -323,6 +459,16 @@ mod tests {
         database.insert_message(message_id, "LaterMessage".to_string(), Vec::new());
 
         assert_eq!(database.lookup_name(0x123, false), Some("FirstMessage"));
+    }
+
+    #[test]
+    fn packs_and_extracts_little_and_big_endian_roundtrip() {
+        let mut data = vec![0u8; 8];
+        pack_signal_bits(&mut data, 0, 12, false, 0xABC);
+        pack_signal_bits(&mut data, 23, 16, true, 0x1234);
+
+        assert_eq!(extract_signal_bits(&data, 0, 12, false), 0xABC);
+        assert_eq!(extract_signal_bits(&data, 23, 16, true), 0x1234);
     }
 
     #[test]

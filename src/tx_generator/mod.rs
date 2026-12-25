@@ -12,6 +12,7 @@ pub struct TxMessageEntry {
     pub data: Vec<u8>,
     pub cycle_ms: u64,
     pub cyclic_active: bool,
+    pub dlc: u8,
     #[serde(skip)]
     pub last_sent: Option<Instant>,
 }
@@ -30,11 +31,29 @@ impl TxMessageEntry {
             id: default_id,
             is_extended: false,
             is_fd: true,
-            data_input: "01 11 22 33 44 55 66 77".to_string(),
+            data_input: format!("{:02X} 11 22 33 44 55 66 77", channel),
             data: default_data,
             cycle_ms: 100,
             cyclic_active: false,
+            dlc: 8,
             last_sent: None,
+        }
+    }
+
+    /// Returns the maximum payload byte length for the current DLC and FD mode.
+    pub fn max_data_len(&self) -> usize {
+        if !self.is_fd {
+            return self.dlc.min(8) as usize;
+        }
+        match self.dlc {
+            0..=8 => self.dlc as usize,
+            9 => 12,
+            10 => 16,
+            11 => 20,
+            12 => 24,
+            13 => 32,
+            14 => 48,
+            _ => 64,
         }
     }
 
@@ -51,29 +70,70 @@ impl TxMessageEntry {
         }
     }
 
-    /// Parses space-separated hex payload ("11 22 33 44" -> [0x11, 0x22, 0x33, 0x44])
-    pub fn sync_data_from_input(&mut self) {
-        if let Some(bytes) = parse_data_input(&self.data_input) {
+    /// Called when FD or DLC is committed: caps DLC for Classic CAN, syncs `self.data`
+    /// up to `max_data_len()`, and trims `data_input` only if `self.data` had to be shortened.
+    pub fn clamp_and_sync_data(&mut self) {
+        if !self.is_fd && self.dlc > 8 {
+            self.dlc = 8;
+        }
+        let max_bytes = self.max_data_len();
+
+        if max_bytes == 0 {
+            self.data.clear();
+            self.data_input.clear();
+            return;
+        }
+
+        // Re-parse from `data_input` up to `max_bytes` so increasing DLC keeps typed bytes
+        if let Some(bytes) = parse_data_input_with_limit(&self.data_input, max_bytes) {
             self.data = bytes;
+        } else if self.data.len() > max_bytes {
+            self.data.truncate(max_bytes);
+        }
+
+        self.normalize_data_input();
+    }
+
+    /// Live-parses `data_input` into `self.data` (capped at `max_data_len()`) WITHOUT modifying
+    /// `self.data_input`, so typing or pasting in the text box is never locked or interrupted.
+    pub fn sync_data_from_input(&mut self) {
+        let max_bytes = self.max_data_len();
+        if max_bytes == 0 {
+            self.data.clear();
+            return;
+        }
+
+        if let Some(bytes) = parse_data_input_with_limit(&self.data_input, max_bytes) {
+            self.data = bytes;
+        } else if self.data_input.trim().is_empty() {
+            self.data.clear();
         }
     }
 
+    /// Formats `self.data` (capped at `max_data_len()`) back into `self.data_input`.
     pub fn normalize_data_input(&mut self) {
-        if let Some(bytes) = parse_data_input(&self.data_input) {
-            self.data_input = bytes
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.data = bytes;
+        let max_bytes = self.max_data_len();
+        if self.data.len() > max_bytes {
+            self.data.truncate(max_bytes);
         }
+        self.data_input = self
+            .data
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
     }
 }
 
-fn parse_data_input(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input
-        .split_whitespace()
-        .take(64)
+fn parse_data_input_with_limit(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    tokens
+        .into_iter()
+        .take(max_bytes)
         .map(|token| {
             let hex = token
                 .strip_prefix("0x")
@@ -81,9 +141,7 @@ fn parse_data_input(input: &str) -> Option<Vec<u8>> {
                 .unwrap_or(token);
             u8::from_str_radix(hex, 16).ok()
         })
-        .collect::<Option<_>>()?;
-
-    (!bytes.is_empty()).then_some(bytes)
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,6 +149,8 @@ pub struct ChannelTxList {
     pub can1_entries: Vec<TxMessageEntry>,
     pub can2_entries: Vec<TxMessageEntry>,
     pub show_tx_window: bool,
+    #[serde(skip)]
+    pub selected_msg: Option<(u8, usize)>,
 }
 
 impl Default for ChannelTxList {
@@ -99,6 +159,7 @@ impl Default for ChannelTxList {
             can1_entries: vec![TxMessageEntry::new(1, 1)],
             can2_entries: vec![TxMessageEntry::new(2, 1)],
             show_tx_window: false,
+            selected_msg: Some((1, 0)),
         }
     }
 }
@@ -128,12 +189,14 @@ impl ChannelTxList {
                 };
                 if is_due {
                     entry.last_sent = Some(now);
+                    let max_len = entry.max_data_len();
+                    let payload = entry.data.iter().copied().take(max_len).collect();
                     due.push((
                         channel,
                         entry.id,
                         entry.is_extended,
                         entry.is_fd,
-                        entry.data.clone(),
+                        payload,
                     ));
                 }
             }
@@ -161,5 +224,21 @@ mod tests {
         assert_eq!(entry.data, vec![0x11, 0x22, 0x00]);
         entry.normalize_data_input();
         assert_eq!(entry.data_input, "11 22 00");
+    }
+
+    #[test]
+    fn keeps_text_unlocked_while_clamping_final_data_to_dlc() {
+        let mut entry = TxMessageEntry::new(1, 1);
+        entry.dlc = 4;
+        entry.data_input = "11 22 33 44 55 66".to_string();
+
+        // Live typing syncs final `data` to DLC (4 bytes) without locking `data_input`
+        entry.sync_data_from_input();
+        assert_eq!(entry.data, vec![0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(entry.data_input, "11 22 33 44 55 66");
+
+        // Committing/normalizing formats `data_input` to match final DLC bytes
+        entry.normalize_data_input();
+        assert_eq!(entry.data_input, "11 22 33 44");
     }
 }
