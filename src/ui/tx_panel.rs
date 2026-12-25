@@ -46,7 +46,7 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         egui::ViewportId::from_hash_of("popup_tx_generator"),
         egui::ViewportBuilder::default()
             .with_title("Interactive Generator — Cyclic & Event TX (CAN channels)")
-            .with_inner_size([1080.0, 560.0]),
+            .with_inner_size([1180.0, 560.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
@@ -168,13 +168,14 @@ fn render_channel_tx_table(
         .striped(true)
         .sense(egui::Sense::click())
         .column(Column::initial(22.0)) // Radio Select
-        .column(Column::initial(62.0)) // ID
+        .column(Column::initial(60.0)) // ID
         .column(Column::initial(24.0)) // FD
         .column(Column::initial(54.0)) // DLC + Vertical Spinner
-        .column(Column::remainder().at_least(95.0)) // Data
-        .column(Column::initial(64.0)) // Cycle (ms)
-        .column(Column::initial(28.0)) // Cyclic On/Off
-        .column(Column::initial(58.0)) // Event Send
+        .column(Column::remainder().at_least(85.0)) // Data
+        .column(Column::initial(85.0)) // Comment
+        .column(Column::initial(62.0)) // Cycle (ms)
+        .column(Column::initial(26.0)) // Cyclic On/Off
+        .column(Column::initial(56.0)) // Event Send
         .column(Column::initial(22.0)) // Delete
         .header(20.0, |mut header| {
             header.col(|ui| {
@@ -191,6 +192,9 @@ fn render_channel_tx_table(
             });
             header.col(|ui| {
                 ui.strong("Data (Hex)");
+            });
+            header.col(|ui| {
+                ui.strong("Comment");
             });
             header.col(|ui| {
                 ui.strong("Cycle");
@@ -223,7 +227,7 @@ fn render_channel_tx_table(
                 // 1. ID (with DBC Message Name tooltip on hover)
                 row.col(|ui| {
                     let resp =
-                        ui.add(egui::TextEdit::singleline(&mut entry.id_input).desired_width(54.0));
+                        ui.add(egui::TextEdit::singleline(&mut entry.id_input).desired_width(52.0));
                     if let Some(msg_name) = dbc.lookup_name(entry.id, entry.is_extended) {
                         resp.clone().on_hover_text(msg_name);
                     }
@@ -243,7 +247,7 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 3. DLC with Vertically Stacked Up/Down Spinner Buttons (capped at 15 for FD, 8 for Classic)
+                // 3. DLC with Vertically Stacked Up/Down Spinner Buttons
                 row.col(|ui| {
                     let max_dlc = if entry.is_fd { 15 } else { 8 };
                     if entry.dlc > max_dlc {
@@ -289,7 +293,7 @@ fn render_channel_tx_table(
                 // 4. Data (Hex) — unlocked while typing; final `entry.data` is capped to DLC
                 row.col(|ui| {
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(100.0),
+                        egui::TextEdit::singleline(&mut entry.data_input).desired_width(90.0),
                     );
                     if resp.gained_focus() || resp.clicked() {
                         *selected = Some((channel, idx));
@@ -305,7 +309,22 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 5. Cycle
+                // 5. Comment / Label
+                row.col(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut entry.comment)
+                            .desired_width(80.0)
+                            .hint_text("Comment..."),
+                    );
+                    if !entry.comment.is_empty() {
+                        resp.clone().on_hover_text(&entry.comment);
+                    }
+                    if resp.gained_focus() || resp.clicked() {
+                        *selected = Some((channel, idx));
+                    }
+                });
+
+                // 6. Cycle
                 row.col(|ui| {
                     let resp = ui.add(
                         egui::DragValue::new(&mut entry.cycle_ms)
@@ -317,7 +336,7 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 6. Cyclic Active
+                // 7. Cyclic Active
                 row.col(|ui| {
                     let resp = ui.add_enabled(
                         can_transmit,
@@ -328,7 +347,7 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 7. Event Send
+                // 8. Event Send
                 row.col(|ui| {
                     if ui
                         .add_enabled(can_transmit, egui::Button::new("⚡ Send"))
@@ -347,7 +366,7 @@ fn render_channel_tx_table(
                     }
                 });
 
-                // 8. Delete
+                // 9. Delete
                 row.col(|ui| {
                     if entries.len() > 1 && ui.small_button("×").clicked() {
                         row_to_remove = Some(idx);
@@ -386,8 +405,7 @@ fn render_vertical_stepper(ui: &mut egui::Ui, can_inc: bool, can_dec: bool) -> (
             } else {
                 &ui.visuals().widgets.noninteractive
             };
-            ui.painter()
-                .rect_filled(up_rect, 2.0, visuals.bg_fill);
+            ui.painter().rect_filled(up_rect, 2.0, visuals.bg_fill);
             ui.painter()
                 .rect_stroke(up_rect, 2.0, visuals.bg_stroke, egui::StrokeKind::Inside);
 
@@ -399,8 +417,11 @@ fn render_vertical_stepper(ui: &mut egui::Ui, can_inc: bool, can_dec: bool) -> (
                 egui::pos2(c.x + dx, c.y + dy),
                 egui::pos2(c.x - dx, c.y + dy),
             ];
-            ui.painter()
-                .add(egui::Shape::convex_polygon(points, visuals.fg_stroke.color, egui::Stroke::NONE));
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                visuals.fg_stroke.color,
+                egui::Stroke::NONE,
+            ));
         }
         if can_inc && up_resp.clicked() {
             inc_clicked = true;
@@ -414,8 +435,7 @@ fn render_vertical_stepper(ui: &mut egui::Ui, can_inc: bool, can_dec: bool) -> (
             } else {
                 &ui.visuals().widgets.noninteractive
             };
-            ui.painter()
-                .rect_filled(dn_rect, 2.0, visuals.bg_fill);
+            ui.painter().rect_filled(dn_rect, 2.0, visuals.bg_fill);
             ui.painter()
                 .rect_stroke(dn_rect, 2.0, visuals.bg_stroke, egui::StrokeKind::Inside);
 
@@ -427,8 +447,11 @@ fn render_vertical_stepper(ui: &mut egui::Ui, can_inc: bool, can_dec: bool) -> (
                 egui::pos2(c.x + dx, c.y - dy),
                 egui::pos2(c.x, c.y + dy),
             ];
-            ui.painter()
-                .add(egui::Shape::convex_polygon(points, visuals.fg_stroke.color, egui::Stroke::NONE));
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                visuals.fg_stroke.color,
+                egui::Stroke::NONE,
+            ));
         }
         if can_dec && dn_resp.clicked() {
             dec_clicked = true;
@@ -482,6 +505,14 @@ fn render_bottom_inspector(
                 .weak(),
             );
         }
+
+        ui.separator();
+        ui.label(RichText::new("Comment:").weak());
+        ui.add(
+            egui::TextEdit::singleline(&mut entry.comment)
+                .desired_width(ui.available_width().max(140.0))
+                .hint_text("Add note to identify this message..."),
+        );
     });
 
     ui.data_mut(|d| d.insert_temp(tab_id, active_tab));

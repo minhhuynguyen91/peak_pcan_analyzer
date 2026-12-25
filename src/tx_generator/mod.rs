@@ -13,6 +13,8 @@ pub struct TxMessageEntry {
     pub cycle_ms: u64,
     pub cyclic_active: bool,
     pub dlc: u8,
+    #[serde(default)]
+    pub comment: String,
     #[serde(skip)]
     pub last_sent: Option<Instant>,
 }
@@ -36,6 +38,7 @@ impl TxMessageEntry {
             cycle_ms: 100,
             cyclic_active: false,
             dlc: 8,
+            comment: String::new(),
             last_sent: None,
         }
     }
@@ -84,7 +87,6 @@ impl TxMessageEntry {
             return;
         }
 
-        // Re-parse from `data_input` up to `max_bytes` so increasing DLC keeps typed bytes
         if let Some(bytes) = parse_data_input_with_limit(&self.data_input, max_bytes) {
             self.data = bytes;
         } else if self.data.len() > max_bytes {
@@ -232,12 +234,10 @@ mod tests {
         entry.dlc = 4;
         entry.data_input = "11 22 33 44 55 66".to_string();
 
-        // Live typing syncs final `data` to DLC (4 bytes) without locking `data_input`
         entry.sync_data_from_input();
         assert_eq!(entry.data, vec![0x11, 0x22, 0x33, 0x44]);
         assert_eq!(entry.data_input, "11 22 33 44 55 66");
 
-        // Committing/normalizing formats `data_input` to match final DLC bytes
         entry.normalize_data_input();
         assert_eq!(entry.data_input, "11 22 33 44");
     }
