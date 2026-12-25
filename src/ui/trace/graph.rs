@@ -3,13 +3,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotBounds, PlotPoints, VLine};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, VLine};
 
 use super::super::theme::{self, AppColors};
 use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceProtocol};
 use crate::state::SharedStats;
+
+struct NormalizedSeries<'a> {
+    series: &'a GraphSeries,
+    points: Vec<[f64; 2]>,
+    min: f64,
+    max: f64,
+}
+
 
 const MAX_GRAPH_POINTS: usize = 100_000;
 const SIGNAL_COLORS: [Color32; 10] = [
@@ -88,6 +96,39 @@ pub(super) fn render_graph_windows(
             },
         );
     }
+}
+
+fn normalize_series(series: &[GraphSeries]) -> Vec<NormalizedSeries<'_>> {
+    series
+        .iter()
+        .map(|item| {
+            let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &[_, y] in &item.points {
+                min = min.min(y);
+                max = max.max(y);
+            }
+
+            let points = if !min.is_finite() || !max.is_finite() {
+                Vec::new()
+            } else if (max - min).abs() <= f64::EPSILON {
+                // Flat/constant signal: place cleanly at 50% (0.5)
+                item.points.iter().map(|&[x, _]| [x, 0.5]).collect()
+            } else {
+                let span = max - min;
+                item.points
+                    .iter()
+                    .map(|&[x, y]| [x, (y - min) / span])
+                    .collect()
+            };
+
+            NormalizedSeries {
+                series: item,
+                points,
+                min,
+                max,
+            }
+        })
+        .collect()
 }
 
 fn render_graph_contents(
@@ -170,10 +211,11 @@ fn render_graph_contents(
                 clear_time_markers = true;
             }
             ui.label(
-                RichText::new("Wheel/drag: pan X · Ctrl+wheel: zoom · double-click: fit")
+                RichText::new("Drag: pan · Wheel: zoom at cursor · double-click: fit")
                     .small()
                     .color(AppColors::TEXT_MUTED),
             );
+
         });
     });
     if clear_time_markers {
@@ -260,97 +302,90 @@ fn render_graph_contents(
             return;
         }
 
-        let plot_height = (ui.available_height() - 58.0).max(240.0);
+        let normalize = series.len() > 1;
+        let normalized = if normalize {
+            normalize_series(&series)
+        } else {
+            Vec::new()
+        };
+
+        // Lookup map so the hover tooltip can unscale Y back to the real value
+        let ranges: HashMap<String, (f64, f64)> = normalized
+            .iter()
+            .map(|n| (n.series.label.clone(), (n.min, n.max)))
+            .collect();
+
         let mut clicked_time = None;
-        egui::ScrollArea::horizontal()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (index, item) in series.iter().enumerate() {
-                        if let Some(time) = render_signal_column(
-                            ui,
-                            id,
-                            index,
-                            item,
-                            plot_height,
-                            graph.time_markers,
-                            graph.measure_time_enabled,
-                        ) {
-                            clicked_time = Some(time);
-                        }
+        let mut plot = Plot::new(format!("signal_graph_plot_{id}"))
+            .legend(egui_plot::Legend::default())
+            .allow_zoom(true)
+            .allow_scroll(false)
+            .allow_drag(true)
+            .x_axis_label("Time (s)")
+            .y_axis_label(if normalize { "Normalized (%)" } else { "Value" });
+
+
+        if normalize {
+            plot = plot
+                .y_axis_formatter(|mark, _range| format!("{:.0}%", mark.value * 100.0))
+                .label_formatter(move |name, value| {
+                    if name.is_empty() {
+                        return format!("t = {:.4} s", value.x);
+                    }
+                    if let Some(&(min, max)) = ranges.get(name) {
+                        let actual = if (max - min).abs() <= f64::EPSILON {
+                            min
+                        } else {
+                            min + value.y * (max - min)
+                        };
+                        format!("{name}\nt = {:.4} s\nValue = {actual:.3}", value.x)
+                    } else {
+                        format!("{name}\nt = {:.4} s\ny = {:.3}", value.x, value.y)
                     }
                 });
-            });
-        if let Some(time) = clicked_time {
-            add_time_marker(&mut graph.time_markers, time);
-        }
-    });
-}
-
-fn render_signal_column(
-    ui: &mut egui::Ui,
-    graph_id: u64,
-    index: usize,
-    series: &GraphSeries,
-    plot_height: f32,
-    time_markers: [Option<f64>; 2],
-    measure_time_enabled: bool,
-) -> Option<f64> {
-    let mut clicked_time = None;
-    ui.vertical(|ui| {
-        ui.set_min_width(380.0);
-        ui.horizontal(|ui| {
-            ui.colored_label(series.color, "●");
-            ui.label(
-                RichText::new(&series.label)
-                    .strong()
-                    .color(AppColors::DBC_NAME),
-            );
-        });
-        ui.label(
-            RichText::new(format!(
-                "Value: {}",
-                series.latest_value.as_deref().unwrap_or("No data")
-            ))
-            .color(AppColors::TEXT_MUTED),
-        );
-        if series.points.is_empty() {
-            ui.label(RichText::new("Waiting for matching frames").color(AppColors::TEXT_MUTED));
-        }
-
-        let mut plot = Plot::new(format!("signal_graph_plot_{graph_id}_{index}"))
-            .width(370.0)
-            .height(plot_height)
-            .link_axis(
-                format!("signal_graph_time_axis_{graph_id}"),
-                egui::Vec2b::new(true, false),
-            )
-            .allow_zoom(egui::Vec2b::new(true, false))
-            .allow_scroll(false)
-            .allow_drag(egui::Vec2b::new(true, false))
-            .x_axis_label("Time (s)")
-            .y_axis_label("Value")
-            .y_axis_min_width(100.0);
-
-        if !series.value_labels.is_empty() {
-            let grid_labels = series.value_labels.clone();
-            let axis_labels = series.value_labels.clone();
+        } else if !series[0].value_labels.is_empty() {
+            let grid_labels = series[0].value_labels.clone();
+            let axis_labels = series[0].value_labels.clone();
             plot = plot
                 .y_grid_spacer(move |input| enum_grid_marks(input, &grid_labels))
                 .y_axis_formatter(move |mark, _range| enum_axis_label(mark.value, &axis_labels));
         }
 
         plot.show(ui, |plot_ui| {
-            if !series.points.is_empty() {
-                plot_ui
-                    .line(Line::new(PlotPoints::from(series.points.clone())).color(series.color));
+            if normalize {
+                for item in &normalized {
+                    if !item.points.is_empty() {
+                        let legend_name = if item.min.is_finite() && item.max.is_finite() {
+                            format!(
+                                "{} [{:.2} .. {:.2}]",
+                                item.series.label, item.min, item.max
+                            )
+                        } else {
+                            item.series.label.clone()
+                        };
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(item.points.clone()))
+                                .name(legend_name)
+                                .color(item.series.color),
+                        );
+                    }
+                }
+            } else if let Some(single) = series.first() {
+                if !single.points.is_empty() {
+                    plot_ui.line(
+                        Line::new(PlotPoints::from(single.points.clone()))
+                            .name(&single.label)
+                            .color(single.color),
+                    );
+                }
             }
-            for (index, time) in time_markers.iter().enumerate() {
+
+            for (idx, time) in graph.time_markers.iter().enumerate() {
                 if let Some(time) = time {
                     plot_ui.vline(
                         VLine::new(*time)
-                            .name(format!("T{}", index + 1))
-                            .color(if index == 0 {
+                            .name(format!("T{}", idx + 1))
+                            .color(if idx == 0 {
                                 Color32::from_rgb(255, 190, 40)
                             } else {
                                 Color32::from_rgb(30, 210, 230)
@@ -359,32 +394,38 @@ fn render_signal_column(
                     );
                 }
             }
-            if measure_time_enabled && plot_ui.response().clicked() {
+
+            if graph.measure_time_enabled && plot_ui.response().clicked() {
                 clicked_time = plot_ui.pointer_coordinate().map(|point| point.x);
             }
+
             if plot_ui.response().hovered() {
-                let scroll_y = plot_ui.ctx().input(|input| {
-                    if input.modifiers.ctrl || input.modifiers.command {
-                        0.0
+                let zoom_factor = plot_ui.ctx().input(|input| {
+                    let z = input.zoom_delta();
+                    if (z - 1.0).abs() > f32::EPSILON {
+                        z
+                    } else if input.smooth_scroll_delta.y != 0.0 {
+                        (input.smooth_scroll_delta.y * 0.003).exp()
                     } else {
-                        input.smooth_scroll_delta.y
+                        1.0
                     }
                 });
-                let bounds = plot_ui.plot_bounds();
-                let width = plot_ui.response().rect.width();
-                if scroll_y != 0.0 && width > 0.0 && bounds.is_valid_x() {
-                    let shift = -f64::from(scroll_y) * bounds.width() / f64::from(width);
-                    plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                        [bounds.min()[0] + shift, bounds.min()[1]],
-                        [bounds.max()[0] + shift, bounds.max()[1]],
-                    ));
-                    plot_ui.set_auto_bounds(egui::Vec2b::new(false, true));
+
+                if (zoom_factor - 1.0).abs() > f32::EPSILON {
+                    plot_ui.zoom_bounds_around_hovered(egui::Vec2::splat(zoom_factor));
                 }
             }
+
+
         });
+
+        if let Some(time) = clicked_time {
+            add_time_marker(&mut graph.time_markers, time);
+        }
     });
-    clicked_time
+
 }
+
 
 fn add_time_marker(markers: &mut [Option<f64>; 2], time: f64) {
     if !time.is_finite() {
