@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-
+use chrono::Local;
 use crate::dbc::DbcDatabase;
 use crate::filter::{TraceFrame, TraceProtocol, TraceEventKind};
 pub enum ExportFormat {
@@ -89,7 +89,14 @@ fn write_asc<W: Write>(
     dbc_can2: &DbcDatabase,
 ) -> Result<(), String> {
     // Vector CANoe ASC header
-    writeln!(w, "date Thu Dec 10 11:01:50.390 am 2026").map_err(|e| e.to_string())?;
+    let now = Local::now();
+    let formatted_date = format!(
+        "{} {} {}",
+        now.format("%a %b %e %I:%M:%S%.3f"),
+        now.format("%P"), // lowercase "am" / "pm"
+        now.format("%Y"),
+    );
+    writeln!(w, "date {formatted_date}").map_err(|e| e.to_string())?;
     writeln!(w, "base hex  timestamps absolute").map_err(|e| e.to_string())?;
     writeln!(w, "internal events logged").map_err(|e| e.to_string())?;
     writeln!(w, "// version 11.0.0").map_err(|e| e.to_string())?;

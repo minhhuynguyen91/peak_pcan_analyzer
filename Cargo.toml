@@ -19,6 +19,7 @@ rustpython-stdlib = "=0.4.0"
 rustpython-pylib = { version = "=0.4.0", features = ["freeze-stdlib"] }
 roxmltree = "0.20"
 egui_plot = "0.31"
+chrono = "0.4"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 automotive = { version = "0.5", features = ["peak"] }

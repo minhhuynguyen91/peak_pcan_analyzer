@@ -3208,6 +3208,7 @@ dependencies = [
  "automotive",
  "axum",
  "can-dbc",
+ "chrono",
  "eframe",
  "egui",
  "egui_extras",
