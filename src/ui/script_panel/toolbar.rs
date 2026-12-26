@@ -152,7 +152,8 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
 
                         ui.label(egui::RichText::new("Event Listener (Async)").strong());
                         ui.label("Trigger on a specific ID or '*' for all IDs. Scripts with handlers keep running until stopped. (Note: CAN transmit is disabled inside handlers).");
-                        ui.code(
+                        render_code_block(
+                            ui,
                             "@bus.on_message(0x100)\n\
                              def on_status(msg):\n    \
                                  # Available: msg.id, msg.dlc, msg.data, msg.channel, msg.byte(idx)\n    \
@@ -163,7 +164,8 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Synchronous Wait").strong());
                         ui.label("Blocks up to timeout (ms). Passes 1 on receipt, or -1 on timeout/error:");
-                        ui.code(
+                        render_code_block(
+                            ui,
                             "@bus.wait_for_message(0x100, 1000)\n\
                              def on_wait(result):\n    \
                                  if result == 1:\n        \
@@ -205,7 +207,8 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                             });
 
                         ui.add_space(4.0);
-                        ui.code(
+                        render_code_block(
+                            ui,
                             "import can_utils\n\
                              crc = can_utils.crc8([0x12, 0x34])\n\
                              payload = can_utils.pack_u16(0x1234, \"little\")\n\
@@ -258,6 +261,26 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
         });
     script.show_help_window = is_open;
 }
+
+fn render_code_block(ui: &mut egui::Ui, code: &str) {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().extreme_bg_color)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(code).monospace())
+                        .selectable(true),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.small_button("📋 Copy").on_hover_text("Copy snippet").clicked() {
+                        ui.ctx().copy_text(code.to_owned());
+                    }
+                });
+            });
+        });
+}
+
 
 
 fn load_scripts_with_dialog(script: &mut ScriptController) {
