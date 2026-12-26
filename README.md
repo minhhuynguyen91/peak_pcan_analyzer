@@ -104,3 +104,22 @@ The packaged release archive is written to `dist/pcan_pro_fd_analysis-v0.1.0-win
         ├── tx_panel.rs      # Interactive Generator (IG) popup window
         └── script_panel.rs  # Embedded Python script editor & runner popup window
 ```
+
+---
+
+## Feature Comparison & Roadmap
+
+A feature-by-feature comparison between **PCAN-USB Pro FD Analysis Tool** and **Vector CANalyzer Pro**, highlighting current capabilities and planned improvements.
+
+| Feature Area | PCAN-USB Pro FD Tool (Current) | Vector CANalyzer Pro | Planned Improvements (Roadmap) |
+| :--- | :--- | :--- | :--- |
+| **Hardware & Channels** | Dual-channel (Ch A / Ch B) via PEAK PCAN-USB Pro FD (`PCANBasic` & `PLinApi`). | Multi-vendor & multi-channel (Vector VN series, XL API; 32+ channels). | Multi-device support (simultaneous connection of multiple PCAN-USB Pro FD adapters). |
+| **Bus Protocols** | Classic CAN, CAN FD, **ISO-TP (multi-frame)**, and LIN (Monitor-only). | CAN, CAN FD, CAN XL, LIN (Master/Slave), FlexRay, Automotive Ethernet, J1939. | **LIN Master Scheduler** (frame header TX & schedule tables via `PLinApi`). |
+| **Database Support** | `.dbc` (CAN signal decoding) and `.cdd` (UDS configuration). | `.dbc`, `.ldf`, `.arxml`, `.cdd`, `.odx`/`.pdx`, `.fibex`. | **`.ldf` parser** for LIN signal decoding/encoding and **`.arxml`** support. |
+| **Workspace & Session** | Full JSON workspace save/restore (channels, bitrates, `.dbc`/`.cdd` paths, graph windows, filters, TX lists, and UDS settings). | Binary/XML configuration files (`.cfg`) saving full measurement setup, window layouts, and panels. | Keep session schema synchronized with new features (e.g., LIN schedules, QoL settings). |
+| **Trace Window** | Native popups, Pass/Stop filter trees, live search, chronological/grouped modes, and inline CAN Error rows. | Trace with customizable columns, per-ID cycle time (Δt) stats, color rules, and error triggers. | Per-ID cycle time tracking (`Δt` min/max/avg) and custom conditional row color highlighting. |
+| **Graphics & Data Analysis** | Multi-window signal plotter, DBC enum labels, shared time axis pan/zoom, and 2-marker `Δt` measurement. | Graphics, State Tracker, XY-plots, math/FFT channels, Statistics window, and Data numeric window. | General UX and quality-of-life (QoL) improvements for smoother graphing workflows. |
+| **Interactive Generator (IG)** | Independent CAN 1 & 2 TX lists, Classic/FD (up to 64B), cyclic (`1–60,000 ms`) & one-shot triggers, and **editable decoded DBC signals**. | CAN & LIN IG with Signal Generators (sine, ramp, toggle) and auto CRC / Alive Counter calculation. | **LIN Interactive Generator** (Master frame/signal TX alongside CAN IG). |
+| **Diagnostics (CDD / UDS)** | Per-channel `.cdd`, physical/functional IDs, **multi-frame ISO-TP**, periodic Tester Present (`3E 00`/`3E 80`), **CDD tree UI**, and **auto-decoded responses**. | Full Diagnostic Console (service/DID browser, auto-decoded responses, DTC viewer, multi-frame ISO-TP). | **Security Access (`0x27`) DLL importer** for automated seed-and-key calculation. |
+| **Scripting & Automation** | Zero-install embedded Python (`rustpython-vm`), `send_can/fd`, `sleep_ms`, `@bus.on_message` RX callbacks, and a **Host-Client architecture** for external Python control (replacing `win32com`). | CAPL (event-driven C-like scripting with timers, signals, diagnostics, file I/O) & .NET/COM API. | Sample test automation templates and example workspaces. |
+| **Logging & Replay** | Export to Vector `.asc` and `.csv` (LIN to `.csv`). Offline mode and replay on trace and graph | Live background logging (`.blf`, `.asc`, `.mf4`), Offline Mode, and Replay Block. | Support more log file's formats. |
