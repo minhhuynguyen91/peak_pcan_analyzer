@@ -1,0 +1,371 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc as std_mpsc, Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+
+use rustpython_vm as vm;
+use vm::{function::OptionalArg, PyObjectRef, VirtualMachine};
+
+use super::format_python_error;
+use crate::state::{CanMessage, SharedStats};
+
+#[derive(Clone, Copy)]
+pub(super) enum MessagePattern {
+    Any,
+    Id(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MessageFilter {
+    pub(super) pattern: MessagePattern,
+    pub(super) channel: Option<u8>,
+}
+
+impl MessageFilter {
+    pub(super) fn matches(self, message: &CanMessage) -> bool {
+        let channel_ok = match self.channel {
+            Some(expected_ch) => message.channel == expected_ch,
+            None => true,
+        };
+        let id_ok = match self.pattern {
+            MessagePattern::Any => true,
+            MessagePattern::Id(expected_id) => message.id == expected_id,
+        };
+        channel_ok && id_ok
+    }
+}
+
+pub(super) fn register_bus_module(
+    vm: &VirtualMachine,
+    scope: &vm::scope::Scope,
+    callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    stats: &Arc<SharedStats>,
+    stop_flag: &Arc<AtomicBool>,
+) -> vm::PyResult<PyObjectRef> {
+    let callback_registry = Rc::clone(callbacks);
+    let on_message = vm.new_function(
+        "on_message",
+        move |pattern: PyObjectRef,
+              channel: OptionalArg<PyObjectRef>,
+              vm: &VirtualMachine|
+              -> vm::PyResult<PyObjectRef> {
+            let parsed_pattern = parse_message_pattern(pattern, vm)?;
+            let parsed_channel = parse_channel_arg(channel, vm)?;
+            let filter = MessageFilter {
+                pattern: parsed_pattern,
+                channel: parsed_channel,
+            };
+            let callback_registry = Rc::clone(&callback_registry);
+            let decorator = vm.new_function(
+                "register_message_handler",
+                move |callback: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                    if !callback.is_callable() {
+                        return Err(vm.new_type_error(
+                            "on_message decorator requires a callable".to_string(),
+                        ));
+                    }
+                    callback_registry
+                        .borrow_mut()
+                        .push((filter, callback.clone()));
+                    Ok(callback)
+                },
+            );
+            Ok(decorator.into())
+        },
+    );
+
+    let bus_module = vm.new_module("bus", vm.ctx.new_dict(), None);
+    bus_module.set_attr("on_message", on_message, vm)?;
+
+    let wait_stats = Arc::clone(stats);
+    let wait_cancel = Arc::clone(stop_flag);
+    let wait_for_message = vm.new_function(
+        "wait_for_message",
+        move |message_id: PyObjectRef,
+              timeout_ms: PyObjectRef,
+              channel: OptionalArg<PyObjectRef>,
+              vm: &VirtualMachine|
+              -> vm::PyResult<PyObjectRef> {
+            let parsed_id = parse_wait_message_id(message_id, vm);
+            let parsed_timeout = parse_wait_timeout_ms(timeout_ms, vm);
+            let parsed_channel = parse_channel_arg(channel, vm)?;
+            let stats = Arc::clone(&wait_stats);
+            let cancel = Arc::clone(&wait_cancel);
+
+            let decorator = vm.new_function(
+                "wait_for_message_decorator",
+                move |callback: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                    if !callback.is_callable() {
+                        return Err(vm.new_type_error(
+                            "wait_for_message decorator requires a callable".to_string(),
+                        ));
+                    }
+
+                    let result = match (parsed_id, parsed_timeout) {
+                        (Some(id), Some(ms)) => {
+                            wait_for_can_message(&stats, &cancel, id, ms, parsed_channel)
+                        }
+                        _ => -1,
+                    };
+
+                    let status_obj: PyObjectRef = vm.ctx.new_int(result).into();
+                    invoke_wait_callback(&callback, &status_obj, vm)?;
+                    Ok(status_obj)
+                },
+            );
+            Ok(decorator.into())
+        },
+    );
+    bus_module.set_attr("wait_for_message", wait_for_message, vm)?;
+
+    let bus_object: PyObjectRef = bus_module.into();
+    let sys_modules = vm.sys_module.get_attr("modules", vm)?;
+    sys_modules.set_item("bus", bus_object.clone(), vm)?;
+    scope.globals.set_item("bus", bus_object, vm)?;
+
+    let message_class_code = r#"
+class _CANMessage:
+    def __init__(self, id, dlc, data, channel):
+        self.id = id
+        self.dlc = dlc
+        self.data = data
+        self.channel = channel
+
+    def byte(self, index):
+        return self.data[index]
+"#;
+    vm.run_code_string(
+        scope.clone(),
+        message_class_code,
+        "<CAN message type>".to_string(),
+    )?;
+    scope.globals.get_item("_CANMessage", vm)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_message_listener_loop(
+    vm: &VirtualMachine,
+    callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    message_class: &PyObjectRef,
+    stats: &SharedStats,
+    stop_flag: &AtomicBool,
+    callback_active: &AtomicBool,
+    status: &Mutex<String>,
+    import_path_hint: &str,
+) -> String {
+    let handler_count = callbacks.borrow().len();
+    if handler_count == 0 {
+        return "Finished successfully".to_string();
+    }
+
+    let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
+    let (subscription_id, dropped_frames) = match stats.subscribe_script_messages(message_tx) {
+        Ok(subscription) => subscription,
+        Err(error) => return format!("Message subscription failed: {error}"),
+    };
+    if let Ok(mut current_status) = status.lock() {
+        *current_status = format!("Listening for CAN messages ({handler_count} handler(s))");
+    }
+
+    let mut listener_status = "Stopped by user".to_string();
+    while !stop_flag.load(Ordering::Relaxed) {
+        match message_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(message) => {
+                let dropped = dropped_frames.swap(0, Ordering::Relaxed);
+                if dropped > 0 {
+                    if let Ok(mut current_status) = status.lock() {
+                        *current_status = format!(
+                            "Listening for CAN messages ({dropped} queued frame(s) dropped)"
+                        );
+                    }
+                }
+
+                let handlers: Vec<PyObjectRef> = callbacks
+                    .borrow()
+                    .iter()
+                    .filter(|(filter, _)| filter.matches(&message))
+                    .map(|(_, callback)| callback.clone())
+                    .collect();
+                if handlers.is_empty() {
+                    continue;
+                }
+
+                let message_object = match make_python_message(vm, message_class, &message) {
+                    Ok(message_object) => message_object,
+                    Err(exc) => {
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                        }
+                        continue;
+                    }
+                };
+
+                for callback in handlers {
+                    callback_active.store(true, Ordering::Relaxed);
+                    let result = callback.call((message_object.clone(),), vm);
+                    callback_active.store(false, Ordering::Relaxed);
+                    if let Err(exc) = result {
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                        }
+                    }
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                listener_status = "CAN message subscription closed".to_string();
+                break;
+            }
+        }
+    }
+
+    if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
+        return format!("Message subscription cleanup failed: {error}");
+    }
+    listener_status
+}
+
+pub(super) fn parse_channel_arg(
+    channel: OptionalArg<PyObjectRef>,
+    vm: &VirtualMachine,
+) -> vm::PyResult<Option<u8>> {
+    match channel {
+        OptionalArg::Missing => Ok(None),
+        OptionalArg::Present(obj) => {
+            if vm.is_none(&obj) {
+                return Ok(None);
+            }
+            let ch: u8 = obj.try_into_value(vm)?;
+            if ch == 1 || ch == 2 {
+                Ok(Some(ch))
+            } else {
+                Err(vm.new_value_error("channel must be 1 or 2".to_string()))
+            }
+        }
+    }
+}
+
+pub(super) fn parse_wait_timeout_ms(
+    timeout_ms: PyObjectRef,
+    vm: &VirtualMachine,
+) -> Option<f64> {
+    let ms = if let Ok(value) = timeout_ms.clone().try_into_value::<f64>(vm) {
+        value
+    } else {
+        timeout_ms.try_into_value::<i64>(vm).ok()? as f64
+    };
+    (ms.is_finite() && ms >= 0.0).then_some(ms)
+}
+
+fn parse_wait_message_id(message_id: PyObjectRef, vm: &VirtualMachine) -> Option<u32> {
+    let id = message_id.try_into_value::<u32>(vm).ok()?;
+    (id <= 0x1FFF_FFFF).then_some(id)
+}
+
+fn wait_for_can_message(
+    stats: &SharedStats,
+    stop_flag: &AtomicBool,
+    message_id: u32,
+    timeout_ms: f64,
+    channel: Option<u8>,
+) -> i32 {
+    let (wait_tx, wait_rx) = std_mpsc::sync_channel(256);
+    let Ok((sub_id, _)) = stats.subscribe_script_messages(wait_tx) else {
+        return -1;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_ms / 1000.0);
+    let mut result = -1;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+
+        match wait_rx.recv_timeout(slice) {
+            Ok(msg)
+                if msg.id == message_id
+                    && channel.map_or(true, |expected_ch| msg.channel == expected_ch) =>
+            {
+                result = 1;
+                break;
+            }
+            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if stats.unsubscribe_script_messages(sub_id).is_err() {
+        return -1;
+    }
+    result
+}
+
+fn invoke_wait_callback(
+    callback: &PyObjectRef,
+    status_obj: &PyObjectRef,
+    vm: &VirtualMachine,
+) -> vm::PyResult<()> {
+    let arg_count = callback
+        .get_attr("__code__", vm)
+        .and_then(|code| code.get_attr("co_argcount", vm))
+        .and_then(|count| count.try_into_value::<usize>(vm))
+        .ok();
+
+    match arg_count {
+        Some(0) => {
+            callback.call((), vm)?;
+        }
+        _ => {
+            callback.call((status_obj.clone(),), vm)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_message_pattern(
+    pattern: PyObjectRef,
+    vm: &VirtualMachine,
+) -> vm::PyResult<MessagePattern> {
+    if let Ok(id) = pattern.clone().try_into_value::<u32>(vm) {
+        if id <= 0x1FFF_FFFF {
+            return Ok(MessagePattern::Id(id));
+        }
+        return Err(vm.new_value_error("CAN message ID must fit in 29 bits".to_string()));
+    }
+
+    match pattern.try_into_value::<String>(vm) {
+        Ok(pattern) if pattern == "*" => Ok(MessagePattern::Any),
+        _ => Err(vm.new_value_error(
+            "on_message pattern must be a CAN ID or the wildcard '*'".to_string(),
+        )),
+    }
+}
+
+fn make_python_message(
+    vm: &VirtualMachine,
+    message_class: &PyObjectRef,
+    message: &CanMessage,
+) -> vm::PyResult<PyObjectRef> {
+    let data = vm.ctx.new_list(
+        message
+            .data
+            .iter()
+            .map(|byte| vm.ctx.new_int(*byte as u32).into())
+            .collect(),
+    );
+    let args = vec![
+        vm.ctx.new_int(message.id).into(),
+        vm.ctx.new_int(message.dlc as u32).into(),
+        data.into(),
+        vm.ctx.new_int(message.channel as u32).into(),
+    ];
+    message_class.call(args, vm)
+}
