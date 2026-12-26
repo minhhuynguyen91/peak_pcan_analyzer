@@ -14,26 +14,29 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists. Pan and zoom the shared time axis, then place two time markers to measure Δt.
   - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
-- **CDD / UDS Diagnostics:** Load one CDD per CAN channel, choose physical or functional addressing with separate request IDs, and enter hex bytes with optional `0x` prefixes (normalized when leaving the field or sending). Optionally enable periodic Tester Present (`3E 00` or `3E 80`) while measuring, with a configurable interval in milliseconds (default `2,000 ms`). These settings are saved with the session.
+- **CDD / UDS Diagnostics:**
+  - Load one `.cdd` per CAN channel, choose physical or functional addressing with separate request IDs, and enter hex bytes with optional `0x` prefixes (normalized when leaving the field or sending).
+  - Add reusable **Custom Datasets** alongside `.cdd`-defined services (always listed at the end of the tree and preserved across `.cdd` reload/unload and sessions) with automatic Single/Multi-frame ISO-TP support.
+  - Visual UDS feedback in the service tree and console: positive responses (`SID + 0x40`) highlight **green**, `NRC 0x78` stays **pending/amber**, and other negative responses (`0x7F`) highlight **red**.
+  - Optionally enable periodic Tester Present (`3E 00` or `3E 80`) while measuring, with a configurable interval in milliseconds (default `2,000 ms`). These settings are saved with the session.
 - **Interactive Generator (`📡 TX Generator (IG)`):**
   - Configure independent transmit lists for **CAN 1** and **CAN 2**.
   - Supports **Classic CAN** and **CAN FD** frames, custom hex payloads (up to 64 bytes), **one-shot event triggers (`⚡ Send`)**, and **cyclic timers** (`1 ms` – `60,000 ms`).
 - **Embedded Python Test Sequencer (`🐍 Python Script`):**
-  - Zero-install embedded Python VM (`rustpython-vm`)—no external Python installation required on test benches.
-  - Automate sweeps, rolling counters, CRC checks, and multi-channel sequences using built-in functions:
-    - `send_can1(id, [b0, b1, ...])` — Send Classic CAN frame on CAN 1
-    - `send_can2(id, [b0, b1, ...])` — Send Classic CAN frame on CAN 2
-    - `send_fd1(id, [b0, b1, ...])` — Send CAN FD frame on CAN 1
-    - `send_fd2(id, [b0, b1, ...])` — Send CAN FD frame on CAN 2
+  - Zero-install embedded Python VM (`rustpython-vm`) with stdlib (`json`, `struct`, `time`, `math`, etc.), `can_utils` (CRC-8/16/32 and u16/u32 packing), and multi-script tab/list management (`New`, multi-file `Load .py`, `Save .py`).
+  - Automate sweeps, rolling counters, CRC checks, ISO-TP transfers, and multi-channel sequences using built-in functions:
+    - `send_can1(id, [b0, b1, ...])` / `send_can2(id, [b0, b1, ...])` — Classic CAN TX
+    - `send_fd1(id, [b0, b1, ...])` / `send_fd2(id, [b0, b1, ...])` — CAN FD TX
+    - `send_isotp1` / `send_isotp2` / `send_isotp_fd1` / `send_isotp_fd2` — ISO-TP TX (up to 4095 B)
+    - `request_isotp1` / `request_isotp2` / `request_isotp_fd1` / `request_isotp_fd2` — ISO-TP TX + reassembled RX
     - `sleep_ms(ms)` — Interruptible delay in milliseconds
-    - `@bus.on_message(id)` / `@bus.on_message("*")` — Handle a matching CAN frame or all CAN IDs
-      (`bus` is preloaded; `import bus` also works).
-      Callbacks receive `message.id`, `message.dlc`, `message.data`, and `message.channel`.
-  - Scripts with message handlers remain active until stopped. Handlers are receive-only; CAN transmit functions are disabled inside callbacks.
-  - Common Python built-ins and control flow are available, but the Python standard library is not loaded.
-  - Load and save reusable `.py` test scripts directly from the editor.
+    - `@bus.on_message(id, channel=None)` / `@bus.on_message("*")` — Async RX handler
+    - `@bus.wait_for_message(messageID, time, channel=None)` — Synchronous wait returning `1` when received or `-1` on timeout/error.
+  - Scripts with `@bus.on_message` handlers remain active until stopped (transmit functions are disabled inside `on_message` callbacks).
+- **Loopback HTTP Control API (`--control-port` / `--headless`):**
+  - Automate virtual CAN/ISO-TP TX/RX, message waiting (`/can/wait`), and Python script execution over HTTP+JSON with Bearer token authentication. See [CONTROL_API.md](CONTROL_API.md) for the full endpoint reference.
 - **Session Save/Load & Trace Export:**
-  - Save and restore channel protocols, bitrates, `.dbc` and per-channel `.cdd` paths, graph window titles and selected signals, filter trees, and TX Generator lists via `.json` session files.
+  - Save and restore channel protocols, bitrates, `.dbc` and per-channel `.cdd` paths, custom CDD datasets, external `.py` script paths, graph window titles and selected signals, filter trees, and TX Generator lists via `.json` session files.
   - Export per-channel or combined gateway traces to **Vector `.asc`** or **`.csv`**; LIN traces export to CSV.
 
 ---
@@ -83,26 +86,31 @@ The packaged release archive is written to `dist/pcan_pro_fd_analysis-v0.1.0-win
 ├── package_windows.sh       # Cross-compile & zip packaging script for Windows x64
 ├── lib/x64/                 # PEAK PCANBasic.lib (build) & PCANBasic.dll (release bundle)
 └── src/
-    ├── main.rs              # Entry point & Tokio worker bootstrap
-    ├── PCANBasic.rs         # PEAK PCAN-Basic FFI bindings (Windows)
-    ├── state.rs             # Thread-safe shared counters, trace buffer & commands
+    ├── main.rs              # Entry point, CLI flags & Tokio worker bootstrap
+    ├── pcan_basic.rs        # PEAK PCAN-Basic FFI bindings (Windows)
+    ├── state.rs             # Thread-safe shared counters, trace buffer & diagnostics state
     ├── worker.rs            # Background CAN/CAN-FD RX/TX and LIN monitor worker
     ├── plin.rs              # Windows PLIN-API dynamic bindings for LIN capture
+    ├── cdd.rs               # Vector .cdd (CANdelaStudio) XML parser
     ├── dbc.rs               # Vector .dbc parser & ID/name lookup
     ├── filter.rs            # Trace frame model, inline CAN Error details & filter engine
+    ├── replay.rs            # Offline .asc / .csv trace loader
     ├── tx_generator.rs      # Interactive Generator (IG) cyclic & event TX model
-    ├── script_engine.rs     # Embedded RustPython test sequencer
-    ├── session.rs           # JSON workspace session save/load
-    ├── export.rs            # Vector .asc & .csv trace exporter
+    ├── isotp/               # ISO 15765-2 Single/Multi-frame reassembly & TX framing
+    ├── control_api/         # Loopback HTTP+JSON Control API (system, scripts, can, isotp, backend)
+    ├── script_engine/       # Embedded RustPython multi-script sequencer & bus/ISO-TP bindings
+    ├── session/             # JSON workspace session save/load
+    ├── export/              # Vector .asc & .csv trace exporter
     └── ui/
         ├── mod.rs           # Main eframe app state & viewport orchestration
         ├── theme.rs         # Dark/Light theme & color palette
         ├── toolbar.rs       # Hardware controls, channel toggles & session actions
         ├── statusbar.rs     # Live RX/TX counters, bus load & hardware status
         ├── workspace.rs     # Central workspace layout
-        ├── trace.rs         # Dual popup Trace windows & expandable error rows
+        ├── trace/           # Dual popup Trace windows, filter tree, table & signal graphs
+        ├── cdd_panel/       # CDD / UDS Diagnostics console, service tree & custom datasets
         ├── tx_panel.rs      # Interactive Generator (IG) popup window
-        └── script_panel.rs  # Embedded Python script editor & runner popup window
+        └── script_panel/    # Multi-script Python editor, sidebar, toolbar & help popup
 ```
 
 ---
