@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Text, VLine};
@@ -1221,53 +1222,100 @@ fn render_signal_catalog(
     query: &str,
 ) {
     let channel_label = if channel == 1 { "CAN 1" } else { "CAN 2" };
+    let is_searching = !query.is_empty();
+
+    // Group and filter signals first so we know whether this channel has matches
+    let mut grouped: BTreeMap<(u32, bool, &str), Vec<&DbcSignalInfo>> = BTreeMap::new();
+
+    for info in catalog {
+        let full_display = format!(
+            "{}.{}{}  [{}]",
+            info.message_name,
+            info.signal_name,
+            if info.unit.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", info.unit)
+            },
+            format_can_id(info.id, info.is_extended)
+        );
+
+        // `query` is already trimmed and lowercased by the caller
+        if is_searching && !full_display.to_ascii_lowercase().contains(query) {
+            continue;
+        }
+
+        grouped
+            .entry((info.id, info.is_extended, info.message_name.as_str()))
+            .or_default()
+            .push(info);
+    }
+
+    // Only force-open the channel header if we are searching AND it has matching signals
+    let open_channel = if is_searching && !grouped.is_empty() {
+        Some(true)
+    } else {
+        None
+    };
+
     egui::CollapsingHeader::new(format!("{channel_label} — Trace {channel} DBC"))
-        .default_open(true)
+        .id_salt(("dbc_channel", channel))
+        .default_open(false)
+        .open(open_channel)
         .show(ui, |ui| {
             if catalog.is_empty() {
                 ui.label(RichText::new("No DBC signals loaded").color(AppColors::TEXT_MUTED));
                 return;
             }
 
-            for info in catalog {
-                let display = format!(
-                    "{}.{}{}  [{}]",
-                    info.message_name,
-                    info.signal_name,
-                    if info.unit.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", info.unit)
-                    },
-                    format_can_id(info.id, info.is_extended)
-                );
-                if !query.is_empty() && !display.to_ascii_lowercase().contains(query) {
-                    continue;
-                }
+            if grouped.is_empty() {
+                ui.label(RichText::new("No matching signals").color(AppColors::TEXT_MUTED));
+                return;
+            }
 
-                let selection = GraphSignalSelection {
-                    channel,
-                    id: info.id,
-                    is_extended: info.is_extended,
-                    message_name: info.message_name.clone(),
-                    signal_name: info.signal_name.clone(),
-                };
-                let selected = graph.signals.contains(&selection);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !selected && !graph.paused,
-                            egui::Button::new(if selected { "Added" } else { "Add" }),
-                        )
-                        .clicked()
-                    {
-                        graph.signals.push(selection);
-                    }
-                    ui.label(display.clone()).on_hover_text(display);
-                });
+            // Render Message -> Matched Signals hierarchy
+            for ((id, is_extended, msg_name), signals) in grouped {
+                let msg_header = format!("{}  [{}]", msg_name, format_can_id(id, is_extended));
+
+                egui::CollapsingHeader::new(msg_header)
+                    .id_salt(("dbc_msg", channel, id, is_extended))
+                    .default_open(false)
+                    .open(if is_searching { Some(true) } else { None })
+                    .show(ui, |ui| {
+                        for info in signals {
+                            let sig_display = if info.unit.is_empty() {
+                                info.signal_name.clone()
+                            } else {
+                                format!("{} ({})", info.signal_name, info.unit)
+                            };
+
+                            let selection = GraphSignalSelection {
+                                channel,
+                                id: info.id,
+                                is_extended: info.is_extended,
+                                message_name: info.message_name.clone(),
+                                signal_name: info.signal_name.clone(),
+                            };
+                            let selected = graph.signals.contains(&selection);
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !selected && !graph.paused,
+                                        egui::Button::new(if selected { "Added" } else { "Add" }),
+                                    )
+                                    .clicked()
+                                {
+                                    graph.signals.push(selection);
+                                }
+                                ui.label(&sig_display).on_hover_text(&sig_display);
+                            });
+                        }
+                    });
             }
         });
 }
+
 
 fn collect_graph_series(
     stats: &SharedStats,
