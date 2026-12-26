@@ -891,7 +891,7 @@ fn wait_for_flow_control(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_isotp_payload(
+pub(crate) fn send_isotp_payload(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     cancel: &AtomicBool,
@@ -982,7 +982,7 @@ fn send_isotp_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn receive_isotp_payload(
+pub(crate) fn receive_isotp_payload(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     rx: &std_mpsc::Receiver<CanMessage>,
     cancel: &AtomicBool,
@@ -1140,7 +1140,7 @@ fn receive_isotp_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn request_isotp_payload(
+pub(crate) fn request_isotp_payload(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     cancel: &AtomicBool,

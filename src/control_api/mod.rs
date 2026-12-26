@@ -1,0 +1,422 @@
+mod backend;
+mod can;
+mod isotp;
+mod scripts;
+mod system;
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use axum::extract::{Request, State};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Serialize;
+
+use crate::script_engine::ScriptController;
+
+pub use backend::{MessageQuery, SimulationBackend, SimulationSnapshot, VirtualCanBackend};
+
+pub(super) const MAX_QUERY_LIMIT: usize = 10_000;
+pub(super) const MAX_CAN_ID: u32 = 0x1FFF_FFFF;
+
+pub type SharedScriptController = Arc<Mutex<ScriptController>>;
+
+#[derive(Clone)]
+pub struct ControlApiState {
+    pub scripts: SharedScriptController,
+    pub backend: Arc<dyn SimulationBackend>,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+#[derive(Debug)]
+pub(super) struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    pub(super) fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorResponse {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub fn bind_loopback(port: u16) -> io::Result<TcpListener> {
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+pub fn generate_token() -> Result<String, rand::Error> {
+    let mut bytes = [0u8; 32];
+    OsRng.try_fill_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub fn serve_blocking(
+    listener: TcpListener,
+    state: ControlApiState,
+    token: String,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(io::Error::other)?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        axum::serve(listener, router(state, token)).await
+    })
+}
+
+pub fn spawn_server(listener: TcpListener, state: ControlApiState, token: String) {
+    thread::spawn(move || {
+        if let Err(error) = serve_blocking(listener, state, token) {
+            eprintln!("Control API server stopped: {error}");
+        }
+    });
+}
+
+fn router(state: ControlApiState, token: String) -> Router {
+    Router::new()
+        .route("/health", get(system::health))
+        .route("/status", get(system::status))
+        .route("/sim/start", post(system::start_simulation))
+        .route("/sim/stop", post(system::stop_simulation))
+        .route("/scripts/run", post(scripts::run_script))
+        .route("/scripts/stop", post(scripts::stop_script))
+        .route("/can/send", post(can::send_frame))
+        .route(
+            "/can/messages",
+            get(can::get_messages).delete(can::delete_messages),
+        )
+        .route("/can/wait", post(can::wait_for_message))
+        .route("/isotp/send", post(isotp::send_isotp))
+        .route("/isotp/receive", post(isotp::receive_isotp))
+        .route("/isotp/request", post(isotp::request_isotp))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(token, require_bearer_token))
+}
+
+async fn require_bearer_token(
+    State(token): State<String>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorized = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes()));
+    if authorized {
+        next.run(request).await
+    } else {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "missing or invalid bearer token".to_string(),
+            }),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            "Bearer".parse().expect("static header value"),
+        );
+        response
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= (left.get(index).copied().unwrap_or(0)
+            ^ right.get(index).copied().unwrap_or(0)) as usize;
+    }
+    difference == 0
+}
+
+pub(super) fn ensure_sim_running(state: &ControlApiState) -> Result<(), ApiError> {
+    if !state
+        .backend
+        .snapshot()
+        .map_err(ApiError::internal)?
+        .sim_running
+    {
+        return Err(ApiError::conflict(
+            "simulation is stopped; start it before sending frames",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn parse_can_id(value: &str) -> Result<u32, String> {
+    let (radix, digits) = if let Some(digits) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (16, digits)
+    } else {
+        (10, value)
+    };
+    let id = u32::from_str_radix(digits, radix)
+        .map_err(|_| "id must be a decimal or 0x-prefixed CAN ID".to_string())?;
+    if id > MAX_CAN_ID {
+        return Err(format!("id must fit in 29 bits (maximum 0x{MAX_CAN_ID:X})"));
+    }
+    Ok(id)
+}
+
+pub(super) fn parse_can_id_value(value: &serde_json::Value) -> Result<u32, String> {
+    match value {
+        serde_json::Value::Number(num) => {
+            let id = num
+                .as_u64()
+                .ok_or_else(|| "id must be a non-negative integer".to_string())?;
+            if id > MAX_CAN_ID as u64 {
+                return Err(format!("id must fit in 29 bits (maximum 0x{MAX_CAN_ID:X})"));
+            }
+            Ok(id as u32)
+        }
+        serde_json::Value::String(text) => parse_can_id(text.trim()),
+        _ => Err("id must be a decimal integer or 0x-prefixed CAN ID string".to_string()),
+    }
+}
+
+pub(super) fn validate_frame(channel: u8, id: u32, is_fd: bool, data: &[u8]) -> Result<(), String> {
+    if !(1..=2).contains(&channel) {
+        return Err("channel must be 1 or 2".to_string());
+    }
+    if id > MAX_CAN_ID {
+        return Err(format!("id must fit in 29 bits (maximum 0x{MAX_CAN_ID:X})"));
+    }
+    if data.len() > if is_fd { 64 } else { 8 } {
+        return Err(if is_fd {
+            "CAN FD payload cannot exceed 64 bytes".to_string()
+        } else {
+            "classic CAN payload cannot exceed 8 bytes".to_string()
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_isotp_params(
+    channel: u8,
+    tx_id: u32,
+    rx_id: u32,
+    data: &[u8],
+    require_payload: bool,
+) -> Result<(), String> {
+    if !(1..=2).contains(&channel) {
+        return Err("channel must be 1 or 2".to_string());
+    }
+    if tx_id > MAX_CAN_ID || rx_id > MAX_CAN_ID {
+        return Err(format!(
+            "CAN IDs must fit in 29 bits (maximum 0x{MAX_CAN_ID:X})"
+        ));
+    }
+    if require_payload && (data.is_empty() || data.len() > 4095) {
+        return Err("ISO-TP payload must be between 1 and 4095 bytes".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::SharedStats;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn binds_only_to_loopback() {
+        let listener = bind_loopback(0).unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn parses_decimal_and_hex_ids_with_29_bit_limit() {
+        assert_eq!(parse_can_id("0x120").unwrap(), 0x120);
+        assert_eq!(parse_can_id("288").unwrap(), 288);
+        assert!(parse_can_id("0x20000000").is_err());
+    }
+
+    #[test]
+    fn virtual_backend_loops_back_only_while_running() {
+        let stats = Arc::new(SharedStats::default());
+        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        assert!(backend.send_frame(1, 0x120, false, vec![1]).is_err());
+
+        backend.start().unwrap();
+        backend.send_frame(1, 0x120, false, vec![1, 2]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if backend.messages(10, None, None).unwrap().count == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "virtual frame was not captured");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let messages = backend.messages(10, Some(0x120), Some(1)).unwrap();
+        assert_eq!(messages.messages[0].direction, "loopback");
+        assert_eq!(messages.messages[0].data, vec![1, 2]);
+        backend.stop().unwrap();
+        assert!(backend.send_frame(1, 0x120, false, vec![3]).is_err());
+    }
+
+    #[test]
+    fn virtual_backend_rejects_invalid_frames() {
+        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        backend.start().unwrap();
+        assert!(backend.send_frame(3, 0x120, false, vec![]).is_err());
+        assert!(backend.send_frame(1, 0x2000_0000, false, vec![]).is_err());
+        assert!(backend.send_frame(1, 0x120, false, vec![0; 9]).is_err());
+        assert!(backend.send_frame(1, 0x120, true, vec![0; 65]).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_message_route_returns_timestamp_when_matched_and_zero_on_timeout() {
+        let stats = Arc::new(SharedStats::default());
+        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        backend.start().unwrap();
+        let state = ControlApiState {
+            scripts: Arc::new(Mutex::new(ScriptController::default())),
+            backend: backend.clone(),
+        };
+
+        let Json(timeout_resp) = can::wait_for_message(
+            State(state.clone()),
+            Json(can::WaitForMessageRequest {
+                channel: Some(1),
+                id: serde_json::json!("0x222"),
+                data: Some(vec![0xDE, 0xAD]),
+                timeout_ms: Some(30),
+                is_isotp: false,
+                tx_id: None,
+                is_fd: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!timeout_resp.found);
+        assert_eq!(timeout_resp.timestamp_ms, 0);
+
+        let tx_backend = backend.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx_backend.send_frame(1, 0x222, false, vec![0xDE, 0xAD]);
+        });
+        let Json(found_resp) = can::wait_for_message(
+            State(state),
+            Json(can::WaitForMessageRequest {
+                channel: Some(1),
+                id: serde_json::json!(0x222),
+                data: Some(vec![0xDE, 0xAD]),
+                timeout_ms: Some(1_000),
+                is_isotp: false,
+                tx_id: None,
+                is_fd: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(found_resp.found);
+        assert!(found_resp.timestamp_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn isotp_send_and_receive_routes_transfer_single_frame_payload() {
+        let stats = Arc::new(SharedStats::default());
+        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        backend.start().unwrap();
+        let state = ControlApiState {
+            scripts: Arc::new(Mutex::new(ScriptController::default())),
+            backend: backend.clone(),
+        };
+
+        let rx_state = state.clone();
+        let rx_task = tokio::spawn(async move {
+            isotp::receive_isotp(
+                State(rx_state),
+                Json(isotp::IsoTpReceiveRequest {
+                    channel: 1,
+                    tx_id: serde_json::json!("0x7E8"),
+                    rx_id: serde_json::json!("0x7E0"),
+                    is_fd: false,
+                    timeout_ms: Some(1_000),
+                }),
+            )
+            .await
+            .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let Json(send_resp) = isotp::send_isotp(
+            State(state),
+            Json(isotp::IsoTpSendRequest {
+                channel: 1,
+                tx_id: serde_json::json!("0x7E0"),
+                rx_id: serde_json::json!("0x7E8"),
+                is_fd: false,
+                data: vec![0x22, 0xF1, 0x90],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(send_resp.accepted);
+        assert_eq!(send_resp.bytes_sent, 3);
+
+        let Json(recv_resp) = rx_task.await.unwrap();
+        assert!(recv_resp.received);
+        assert_eq!(recv_resp.data, vec![0x22, 0xF1, 0x90]);
+    }
+}
