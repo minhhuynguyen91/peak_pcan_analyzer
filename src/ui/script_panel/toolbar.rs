@@ -80,125 +80,185 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
     }
 
     let mut is_open = script.show_help_window;
-    egui::Window::new("Python Script Help")
+    egui::Window::new("📖 Python Script Help")
         .open(&mut is_open)
         .resizable(true)
-        .default_width(560.0)
+        .default_width(600.0)
+        .default_height(560.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(520.0)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.heading("CAN commands");
-                    ui.label("The embedded interpreter exposes these application functions:");
-                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.y = 10.0;
 
-                    egui::Grid::new("python_script_help_commands")
-                        .num_columns(2)
-                        .striped(true)
+                    // --- 1. QUICK START / IMPORTANT RULES ---
+                    egui::Frame::group(ui.style())
+                        .fill(ui.visuals().faint_bg_color)
                         .show(ui, |ui| {
-                            ui.monospace("send_can1(id, data)");
-                            ui.label("Send classic CAN on channel 1 (up to 8 bytes).");
-                            ui.end_row();
-
-                            ui.monospace("send_can2(id, data)");
-                            ui.label("Send classic CAN on channel 2 (up to 8 bytes).");
-                            ui.end_row();
-
-                            ui.monospace("send_fd1(id, data)");
-                            ui.label("Send CAN FD on channel 1 (up to 64 bytes).");
-                            ui.end_row();
-
-                            ui.monospace("send_fd2(id, data)");
-                            ui.label("Send CAN FD on channel 2 (up to 64 bytes).");
-                            ui.end_row();
-
-                            ui.monospace("sleep_ms(milliseconds)");
+                            ui.set_width(ui.available_width());
                             ui.label(
-                                "Pause for the given time; Stop Script interrupts the wait.",
+                                egui::RichText::new("⚡ Quick Notes")
+                                    .strong()
+                                    .color(ui.visuals().warn_fg_color),
                             );
-                            ui.end_row();
+                            ui.label("• Start hardware measurement before running a script.");
+                            ui.label("• CAN IDs > 0x7FF automatically use Extended Format.");
+                            ui.label("• Payloads must be Python lists of bytes (0–255).");
                         });
 
-                    ui.add_space(8.0);
-                    ui.label("For send functions, id is an integer CAN ID; values above 0x7FF use extended format.");
-                    ui.label("data must be a Python list of byte values from 0 to 255.");
-                    ui.label("Start hardware measurement before running a script.");
+                    // --- 2. TRANSMIT & TIMING COMMANDS ---
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.heading("1. Transmit & Timing");
+                        ui.label(
+                            egui::RichText::new("Built-in functions exposed directly to your script:")
+                                .weak(),
+                        );
+                        ui.add_space(4.0);
 
-                    ui.separator();
-                    ui.heading("CAN message handlers");
-                    ui.label("The native bus module is available as `bus` (or `import bus`).");
-                    ui.label("Register callbacks with an exact ID or '*' for all CAN IDs:");
-                    ui.code(
-                        "@bus.on_message(0x100)\ndef on_status(message):\n    if message.dlc > 0:\n        first_byte = message.data[0]",
-                    );
-                    ui.label("Handlers receive message.id, message.dlc, message.data, and message.channel; message.byte(index) returns one payload byte.");
-                    ui.label("After setup, scripts with handlers listen until Stop Script. Handlers are receive-only; CAN transmit functions are disabled inside them.");
-                    ui.add_space(4.0);
-                    ui.label("Wait synchronously for a CAN message ID within a timeout (in ms); returns 1 when received or -1 on timeout/error:");
-                    ui.code(
-                        "@bus.wait_for_message(0x100, 1000)\ndef on_wait(result):\n    if result == 1:\n        send_can1(0x200, [0x01])",
-                    );
+                        egui::Grid::new("help_can_commands")
+                            .num_columns(2)
+                            .spacing([16.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.monospace("send_can1(id, data)");
+                                ui.label("Send Classic CAN on Ch 1 (up to 8 bytes).");
+                                ui.end_row();
 
-                    ui.separator();
-                    ui.heading("Useful Python built-ins");
-                    egui::Grid::new("python_script_help_builtins")
-                        .num_columns(2)
-                        .striped(true)
+                                ui.monospace("send_can2(id, data)");
+                                ui.label("Send Classic CAN on Ch 2 (up to 8 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("send_fd1(id, data)");
+                                ui.label("Send CAN FD on Ch 1 (up to 64 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("send_fd2(id, data)");
+                                ui.label("Send CAN FD on Ch 2 (up to 64 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("sleep_ms(ms)");
+                                ui.label("Interruptible pause (stops cleanly on Stop Script).");
+                                ui.end_row();
+                            });
+                    });
+
+                    // --- 3. RECEIVING MESSAGES ---
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.heading("2. Receiving CAN Messages");
+                        ui.label("Use the native `bus` module to listen asynchronously or wait synchronously.");
+                        ui.add_space(4.0);
+
+                        ui.label(egui::RichText::new("Event Listener (Async)").strong());
+                        ui.label("Trigger on a specific ID or '*' for all IDs. Scripts with handlers keep running until stopped. (Note: CAN transmit is disabled inside handlers).");
+                        ui.code(
+                            "@bus.on_message(0x100)\n\
+                             def on_status(msg):\n    \
+                                 # Available: msg.id, msg.dlc, msg.data, msg.channel, msg.byte(idx)\n    \
+                                 if msg.dlc >= 2:\n        \
+                                     swapped = [msg.data[1], msg.data[0]]",
+                        );
+
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Synchronous Wait").strong());
+                        ui.label("Blocks up to timeout (ms). Passes 1 on receipt, or -1 on timeout/error:");
+                        ui.code(
+                            "@bus.wait_for_message(0x100, 1000)\n\
+                             def on_wait(result):\n    \
+                                 if result == 1:\n        \
+                                     send_can1(0x200, [0x01])",
+                        );
+                    });
+
+                    // --- 4. NATIVE CAN UTILITIES ---
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.heading("3. Native CAN Utilities (can_utils)");
+                        ui.label("Import `can_utils` for fast byte-packing and CRC calculations:");
+                        ui.add_space(4.0);
+
+                        egui::Grid::new("help_can_utils")
+                            .num_columns(2)
+                            .spacing([16.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.monospace("crc8(data)");
+                                ui.label("CRC-8/SMBUS (poly 0x07, init 0x00)");
+                                ui.end_row();
+
+                                ui.monospace("crc16(data)");
+                                ui.label("CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)");
+                                ui.end_row();
+
+                                ui.monospace("crc32(data)");
+                                ui.label("CRC-32/ISO-HDLC");
+                                ui.end_row();
+
+                                ui.monospace("pack_u16 / pack_u32");
+                                ui.label("pack_u16(val, 'little'|'big') -> byte list");
+                                ui.end_row();
+
+                                ui.monospace("unpack_u16 / unpack_u32");
+                                ui.label("unpack_u16(data, 'little'|'big') -> int");
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        ui.code(
+                            "import can_utils\n\
+                             crc = can_utils.crc8([0x12, 0x34])\n\
+                             payload = can_utils.pack_u16(0x1234, \"little\")\n\
+                             value = can_utils.unpack_u16(payload, \"little\")",
+                        );
+                    });
+
+                    // --- 5. ENVIRONMENT & IMPORTS ---
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.heading("4. Environment & Libraries");
+                        ui.label("• Standard Library: Includes `json`, `struct`, `time`, and `math`. Prefer `sleep_ms()` over `time.sleep()` so scripts can be interrupted.");
+                        ui.label("• Custom Modules: Place shared `.py` files in `./scripts/libs` or the same folder as your script.");
+                        ui.label(
+                            egui::RichText::new("• Limitation: C-extension packages (e.g., numpy, cantools) are not supported.")
+                                .italics()
+                                .weak(),
+                        );
+                    });
+
+                    // --- 6. COLLAPSIBLE PYTHON BASICS ---
+                    egui::CollapsingHeader::new("🐍 Supported Python Built-ins")
+                        .default_open(false)
                         .show(ui, |ui| {
-                            ui.monospace("range([start,] stop[, step])");
-                            ui.label("Generate values for loops.");
-                            ui.end_row();
+                            egui::Grid::new("python_script_help_builtins")
+                                .num_columns(2)
+                                .spacing([16.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.monospace("range, len, enumerate");
+                                    ui.label("Iteration and sequence indexing.");
+                                    ui.end_row();
 
-                            ui.monospace("len(items), enumerate(items)");
-                            ui.label("Get a sequence length or iterate with indexes.");
-                            ui.end_row();
+                                    ui.monospace("min, max, sum, abs, round");
+                                    ui.label("Basic math and aggregations.");
+                                    ui.end_row();
 
-                            ui.monospace("min(items), max(items), sum(items)");
-                            ui.label("Calculate simple values from a sequence.");
-                            ui.end_row();
+                                    ui.monospace("int, float, str, bool, list, tuple");
+                                    ui.label("Type conversions and collections.");
+                                    ui.end_row();
 
-                            ui.monospace("abs(value), round(value)");
-                            ui.label("Absolute value and rounding.");
-                            ui.end_row();
-
-                            ui.monospace("int(value), float(value), str(value), bool(value)");
-                            ui.label("Convert between common Python types.");
-                            ui.end_row();
-
-                            ui.monospace("sorted(items), zip(a, b)");
-                            ui.label("Sort values or iterate over sequences together.");
-                            ui.end_row();
-
-                            ui.monospace("list(items), tuple(items)");
-                            ui.label("Create common sequence types.");
-                            ui.end_row();
+                                    ui.monospace("sorted, zip");
+                                    ui.label("Sorting and pairing sequences.");
+                                    ui.end_row();
+                                });
+                            ui.add_space(4.0);
+                            ui.label("Standard control flow (`if/else`, `for/while`, functions, list comprehensions) is fully supported.");
                         });
-
-                    ui.add_space(6.0);
-                    ui.label("Variables, if/else, for/while loops, functions, and list comprehensions are also supported.");
-                    ui.separator();
-                    ui.heading("Standard library and local helpers");
-                    ui.label("The embedded Python standard library is available, including json, struct, time, and math. sleep_ms() is interruptible by Stop Script; time.sleep() is not.");
-                    ui.label("Imports search the loaded script's folder and ./scripts/libs (relative to the app's working directory). Put shared .py helpers in scripts/libs.");
-                    ui.label("C-extension packages (such as numpy or cantools C backends) are not supported by the embedded VM.");
-
-                    ui.separator();
-                    ui.heading("Native CAN utilities");
-                    ui.label("Import can_utils for CRC and integer byte-packing helpers. CRC defaults: CRC-8/SMBUS (poly 0x07, init 0), CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), and CRC-32/ISO-HDLC.");
-                    ui.code(
-                        "import can_utils\ncrc = can_utils.crc8([0x12, 0x34])\npayload = can_utils.pack_u16(0x1234, \"little\")\nvalue = can_utils.unpack_u16(payload, \"little\")",
-                    );
-                    ui.label("can_utils also provides crc16(data), crc32(data), pack_u32(value, byteorder), and unpack_u32(data, byteorder). byteorder is 'little' or 'big'.");
-
-                    ui.separator();
-                    ui.label("Receive-only example (transforms the payload locally; does not transmit):");
-                    ui.code(
-                        "@bus.on_message(0x100)\ndef on_status(message):\n    if message.dlc >= 2:\n        transformed_data = [message.data[1], message.data[0]]",
-                    );
                 });
         });
     script.show_help_window = is_open;
 }
+
 
 fn load_scripts_with_dialog(script: &mut ScriptController) {
     let Some(paths) = rfd::FileDialog::new()
