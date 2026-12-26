@@ -11,12 +11,15 @@ use std::time::{Duration, Instant};
 
 use rustpython_vm as vm;
 use tokio::sync::mpsc;
-use vm::{builtins::PyListRef, Interpreter, PyObjectRef, VirtualMachine};
+use vm::{
+    builtins::PyListRef, function::OptionalArg, Interpreter, PyObjectRef, VirtualMachine,
+};
 
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
 
 const ISOTP_PAD_BYTE: u8 = 0x00;
 const ISOTP_FC_TIMEOUT: Duration = Duration::from_millis(1000);
+const ISOTP_DEFAULT_RX_TIMEOUT_MS: f64 = 1000.0;
 
 #[derive(Clone, Copy)]
 enum MessagePattern {
@@ -24,12 +27,23 @@ enum MessagePattern {
     Id(u32),
 }
 
-impl MessagePattern {
-    fn matches(self, id: u32) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Id(expected) => id == expected,
-        }
+#[derive(Clone, Copy)]
+struct MessageFilter {
+    pattern: MessagePattern,
+    channel: Option<u8>,
+}
+
+impl MessageFilter {
+    fn matches(self, message: &CanMessage) -> bool {
+        let channel_ok = match self.channel {
+            Some(expected_ch) => message.channel == expected_ch,
+            None => true,
+        };
+        let id_ok = match self.pattern {
+            MessagePattern::Any => true,
+            MessagePattern::Id(expected_id) => message.id == expected_id,
+        };
+        channel_ok && id_ok
     }
 }
 
@@ -168,6 +182,10 @@ const DEFAULT_SCRIPT_CODE: &str = r#"# Python Test Script for CAN 1 & CAN 2
 #   send_isotp2(tx_id, rx_id, [b0, b1, ...])
 #   send_isotp_fd1(tx_id, rx_id, [b0, b1, ...])
 #   send_isotp_fd2(tx_id, rx_id, [b0, b1, ...])
+#   request_isotp1(tx_id, rx_id, [b0, b1, ...], timeout_ms=1000) -> [b0, b1, ...]
+#   request_isotp2(tx_id, rx_id, [b0, b1, ...], timeout_ms=1000) -> [b0, b1, ...]
+#   request_isotp_fd1(tx_id, rx_id, [b0, b1, ...], timeout_ms=1000) -> [b0, b1, ...]
+#   request_isotp_fd2(tx_id, rx_id, [b0, b1, ...], timeout_ms=1000) -> [b0, b1, ...]
 #   sleep_ms(ms)
 
 for step in range(10):
@@ -249,7 +267,8 @@ impl ScriptEntry {
 
             let result_msg = interp.enter(|vm| {
                 let scope = vm.new_scope_with_builtins();
-                let callbacks = Rc::new(RefCell::new(Vec::new()));
+                let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
+                    Rc::new(RefCell::new(Vec::new()));
                 let callback_active_for_bus = Arc::clone(&callback_active);
 
                 let make_sender = |channel: u8, is_fd: bool| {
@@ -339,14 +358,9 @@ impl ScriptEntry {
                             return Err(vm.new_runtime_error("Script stopped by user".to_string()));
                         }
 
-                        let mut payload = Vec::with_capacity(data_list.borrow_vec().len());
-                        for item in data_list.borrow_vec().iter() {
-                            let val: u8 = item.clone().try_into_value(vm)?;
-                            payload.push(val);
-                        }
-
+                        let payload = extract_byte_list(&data_list, vm)?;
                         send_isotp_payload(
-                            &tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &payload,
+                            &tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &payload, None,
                         )
                         .map_err(|err| vm.new_runtime_error(err))
                     }
@@ -389,13 +403,100 @@ impl ScriptEntry {
                     )
                     .unwrap();
 
+                let make_isotp_requester = |channel: u8, is_fd: bool| {
+                    let tx = cmd_tx.clone();
+                    let stats = Arc::clone(&stats);
+                    let cancel = Arc::clone(&stop_flag);
+                    let callback_active = Arc::clone(&callback_active);
+
+                    move |tx_id: u32,
+                          rx_id: u32,
+                          data_list: PyListRef,
+                          timeout_ms: OptionalArg<PyObjectRef>,
+                          vm: &VirtualMachine|
+                          -> vm::PyResult<Vec<u8>> {
+                        if callback_active.load(Ordering::Relaxed) {
+                            return Err(vm.new_runtime_error(
+                                "CAN transmission is disabled inside on_message handlers"
+                                    .to_string(),
+                            ));
+                        }
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(vm.new_runtime_error("Script stopped by user".to_string()));
+                        }
+
+                        let timeout = parse_optional_timeout_ms(
+                            timeout_ms,
+                            ISOTP_DEFAULT_RX_TIMEOUT_MS,
+                            vm,
+                        )?;
+                        let payload = extract_byte_list(&data_list, vm)?;
+
+                        request_isotp_payload(
+                            &tx,
+                            &stats,
+                            &cancel,
+                            channel,
+                            is_fd,
+                            tx_id,
+                            rx_id,
+                            &payload,
+                            Duration::from_secs_f64(timeout / 1000.0),
+                        )
+                        .map_err(|err| vm.new_runtime_error(err))
+                    }
+                };
+
+                scope
+                    .globals
+                    .set_item(
+                        "request_isotp1",
+                        vm.new_function("request_isotp1", make_isotp_requester(1, false))
+                            .into(),
+                        vm,
+                    )
+                    .unwrap();
+                scope
+                    .globals
+                    .set_item(
+                        "request_isotp2",
+                        vm.new_function("request_isotp2", make_isotp_requester(2, false))
+                            .into(),
+                        vm,
+                    )
+                    .unwrap();
+                scope
+                    .globals
+                    .set_item(
+                        "request_isotp_fd1",
+                        vm.new_function("request_isotp_fd1", make_isotp_requester(1, true))
+                            .into(),
+                        vm,
+                    )
+                    .unwrap();
+                scope
+                    .globals
+                    .set_item(
+                        "request_isotp_fd2",
+                        vm.new_function("request_isotp_fd2", make_isotp_requester(2, true))
+                            .into(),
+                        vm,
+                    )
+                    .unwrap();
+
                 let callback_registry = Rc::clone(&callbacks);
                 let on_message = vm.new_function(
                     "on_message",
                     move |pattern: PyObjectRef,
+                          channel: OptionalArg<PyObjectRef>,
                           vm: &VirtualMachine|
                           -> vm::PyResult<PyObjectRef> {
-                        let pattern = parse_message_pattern(pattern, vm)?;
+                        let parsed_pattern = parse_message_pattern(pattern, vm)?;
+                        let parsed_channel = parse_channel_arg(channel, vm)?;
+                        let filter = MessageFilter {
+                            pattern: parsed_pattern,
+                            channel: parsed_channel,
+                        };
                         let callback_registry = Rc::clone(&callback_registry);
                         let decorator = vm.new_function(
                             "register_message_handler",
@@ -409,7 +510,7 @@ impl ScriptEntry {
                                 }
                                 callback_registry
                                     .borrow_mut()
-                                    .push((pattern, callback.clone()));
+                                    .push((filter, callback.clone()));
                                 Ok(callback)
                             },
                         );
@@ -427,10 +528,12 @@ impl ScriptEntry {
                     "wait_for_message",
                     move |message_id: PyObjectRef,
                           timeout_ms: PyObjectRef,
+                          channel: OptionalArg<PyObjectRef>,
                           vm: &VirtualMachine|
                           -> vm::PyResult<PyObjectRef> {
                         let parsed_id = parse_wait_message_id(message_id, vm);
                         let parsed_timeout = parse_wait_timeout_ms(timeout_ms, vm);
+                        let parsed_channel = parse_channel_arg(channel, vm)?;
                         let stats = Arc::clone(&wait_stats);
                         let cancel = Arc::clone(&wait_cancel);
 
@@ -447,9 +550,13 @@ impl ScriptEntry {
                                 }
 
                                 let result = match (parsed_id, parsed_timeout) {
-                                    (Some(id), Some(ms)) => {
-                                        wait_for_can_message(&stats, &cancel, id, ms)
-                                    }
+                                    (Some(id), Some(ms)) => wait_for_can_message(
+                                        &stats,
+                                        &cancel,
+                                        id,
+                                        ms,
+                                        parsed_channel,
+                                    ),
                                     _ => -1,
                                 };
 
@@ -557,7 +664,7 @@ class _CANMessage:
                                     let handlers: Vec<PyObjectRef> = callbacks
                                         .borrow()
                                         .iter()
-                                        .filter(|(pattern, _)| pattern.matches(message.id))
+                                        .filter(|(filter, _)| filter.matches(&message))
                                         .map(|(_, callback)| callback.clone())
                                         .collect();
                                     if handlers.is_empty() {
@@ -626,6 +733,52 @@ class _CANMessage:
     }
 }
 
+fn extract_byte_list(data_list: &PyListRef, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+    let mut payload = Vec::with_capacity(data_list.borrow_vec().len());
+    for item in data_list.borrow_vec().iter() {
+        let val: u8 = item.clone().try_into_value(vm)?;
+        payload.push(val);
+    }
+    Ok(payload)
+}
+
+fn parse_channel_arg(
+    channel: OptionalArg<PyObjectRef>,
+    vm: &VirtualMachine,
+) -> vm::PyResult<Option<u8>> {
+    match channel {
+        OptionalArg::Missing => Ok(None),
+        OptionalArg::Present(obj) => {
+            if vm.is_none(&obj) {
+                return Ok(None);
+            }
+            let ch: u8 = obj.try_into_value(vm)?;
+            if ch == 1 || ch == 2 {
+                Ok(Some(ch))
+            } else {
+                Err(vm.new_value_error("channel must be 1 or 2".to_string()))
+            }
+        }
+    }
+}
+
+fn parse_optional_timeout_ms(
+    timeout_ms: OptionalArg<PyObjectRef>,
+    default_ms: f64,
+    vm: &VirtualMachine,
+) -> vm::PyResult<f64> {
+    match timeout_ms {
+        OptionalArg::Missing => Ok(default_ms),
+        OptionalArg::Present(obj) => {
+            if vm.is_none(&obj) {
+                return Ok(default_ms);
+            }
+            parse_wait_timeout_ms(obj, vm)
+                .ok_or_else(|| vm.new_value_error("timeout_ms must be >= 0".to_string()))
+        }
+    }
+}
+
 fn pad_isotp_frame(buf: &mut Vec<u8>, is_fd: bool) {
     let target_len = if !is_fd || buf.len() <= 8 {
         8
@@ -661,6 +814,28 @@ fn sleep_interruptible(duration: Duration, cancel: &AtomicBool) -> Result<(), St
         thread::sleep(rem.min(Duration::from_millis(5)));
     }
     Ok(())
+}
+
+fn send_raw_isotp_frame(
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    mut data: Vec<u8>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Script stopped by user".to_string());
+    }
+    pad_isotp_frame(&mut data, is_fd);
+    tx.send(WorkerCommand::SendCustomFrame {
+        channel,
+        id: tx_id,
+        is_extended: tx_id > 0x7FF,
+        is_fd,
+        data,
+    })
+    .map_err(|_| "Failed to queue CAN frame".to_string())
 }
 
 fn wait_for_flow_control(
@@ -725,6 +900,7 @@ fn send_isotp_payload(
     tx_id: u32,
     rx_id: u32,
     payload: &[u8],
+    existing_rx: Option<&std_mpsc::Receiver<CanMessage>>,
 ) -> Result<(), String> {
     if payload.is_empty() {
         return Err("ISO-TP payload cannot be empty".to_string());
@@ -732,21 +908,6 @@ fn send_isotp_payload(
     if payload.len() > 4095 {
         return Err("ISO-TP payload exceeds 4095-byte limit".to_string());
     }
-
-    let send_frame = |mut data: Vec<u8>| -> Result<(), String> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Script stopped by user".to_string());
-        }
-        pad_isotp_frame(&mut data, is_fd);
-        tx.send(WorkerCommand::SendCustomFrame {
-            channel,
-            id: tx_id,
-            is_extended: tx_id > 0x7FF,
-            is_fd,
-            data,
-        })
-        .map_err(|_| "Failed to queue CAN frame".to_string())
-    };
 
     let max_sf_len = if is_fd { 62 } else { 7 };
     if payload.len() <= max_sf_len {
@@ -758,11 +919,18 @@ fn send_isotp_payload(
             frame.push(payload.len() as u8);
         }
         frame.extend_from_slice(payload);
-        return send_frame(frame);
+        return send_raw_isotp_frame(tx, cancel, channel, is_fd, tx_id, frame);
     }
 
-    let (fc_tx, fc_rx) = std_mpsc::sync_channel(256);
-    let (sub_id, _) = stats.subscribe_script_messages(fc_tx)?;
+    let mut owned_sub: Option<(u64, std_mpsc::Receiver<CanMessage>)> = None;
+    let fc_rx: &std_mpsc::Receiver<CanMessage> = if let Some(rx) = existing_rx {
+        rx
+    } else {
+        let (fc_tx, rx) = std_mpsc::sync_channel(256);
+        let (sub_id, _) = stats.subscribe_script_messages(fc_tx)?;
+        owned_sub = Some((sub_id, rx));
+        &owned_sub.as_ref().unwrap().1
+    };
 
     let transfer_result = (|| -> Result<(), String> {
         let total_len = payload.len();
@@ -772,13 +940,13 @@ fn send_isotp_payload(
         ff.push(0x10 | ((total_len >> 8) as u8 & 0x0F));
         ff.push((total_len & 0xFF) as u8);
         ff.extend_from_slice(&payload[..ff_capacity]);
-        send_frame(ff)?;
+        send_raw_isotp_frame(tx, cancel, channel, is_fd, tx_id, ff)?;
 
         let mut offset = ff_capacity;
         let mut seq_num: u8 = 1;
         let cf_capacity = if is_fd { 63 } else { 7 };
 
-        let (mut block_size, mut st_min) = wait_for_flow_control(&fc_rx, cancel, channel, rx_id)?;
+        let (mut block_size, mut st_min) = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
         let mut frames_in_block: u8 = 0;
 
         while offset < total_len {
@@ -790,14 +958,14 @@ fn send_isotp_payload(
             let mut cf = Vec::with_capacity(64);
             cf.push(0x20 | (seq_num & 0x0F));
             cf.extend_from_slice(&payload[offset..end]);
-            send_frame(cf)?;
+            send_raw_isotp_frame(tx, cancel, channel, is_fd, tx_id, cf)?;
 
             offset = end;
             seq_num = (seq_num + 1) & 0x0F;
             frames_in_block = frames_in_block.wrapping_add(1);
 
             if offset < total_len && block_size > 0 && frames_in_block >= block_size {
-                let next_fc = wait_for_flow_control(&fc_rx, cancel, channel, rx_id)?;
+                let next_fc = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
                 block_size = next_fc.0;
                 st_min = next_fc.1;
                 frames_in_block = 0;
@@ -807,8 +975,202 @@ fn send_isotp_payload(
         Ok(())
     })();
 
-    let _ = stats.unsubscribe_script_messages(sub_id);
+    if let Some((sub_id, _)) = owned_sub {
+        let _ = stats.unsubscribe_script_messages(sub_id);
+    }
     transfer_result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_isotp_payload(
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    rx: &std_mpsc::Receiver<CanMessage>,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut deadline = Instant::now() + timeout;
+
+    while !cancel.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("ISO-TP response timeout waiting for 0x{rx_id:X}"));
+        }
+
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+
+        let msg = match rx.recv_timeout(slice) {
+            Ok(msg) if msg.channel == channel && msg.id == rx_id && !msg.data.is_empty() => msg,
+            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("CAN message subscription closed".to_string());
+            }
+        };
+
+        let pci_type = msg.data[0] >> 4;
+        match pci_type {
+            // 0x0: Single Frame (SF)
+            0x0 => {
+                let low_nibble = (msg.data[0] & 0x0F) as usize;
+                let (sf_len, start_idx) = if low_nibble > 0 {
+                    (low_nibble, 1)
+                } else if msg.data.len() >= 2 {
+                    // CAN FD Single Frame escape (byte 0 == 0x00, byte 1 == length)
+                    (msg.data[1] as usize, 2)
+                } else {
+                    return Err("Malformed ISO-TP Single Frame".to_string());
+                };
+
+                if msg.data.len() < start_idx + sf_len {
+                    return Err(format!(
+                        "Truncated ISO-TP Single Frame: expected {sf_len} bytes, got {}",
+                        msg.data.len().saturating_sub(start_idx)
+                    ));
+                }
+
+                let payload = msg.data[start_idx..start_idx + sf_len].to_vec();
+
+                // UDS NRC 0x78 (RequestCorrectlyReceived-ResponsePending) -> keep waiting
+                if payload.len() >= 3 && payload[0] == 0x7F && payload[2] == 0x78 {
+                    deadline = Instant::now() + timeout;
+                    continue;
+                }
+
+                return Ok(payload);
+            }
+
+            // 0x1: First Frame (FF) -> send Flow Control (CTS) and collect Consecutive Frames
+            0x1 => {
+                if msg.data.len() < 2 {
+                    return Err("Malformed ISO-TP First Frame".to_string());
+                }
+
+                let mut total_len =
+                    (((msg.data[0] & 0x0F) as usize) << 8) | (msg.data[1] as usize);
+                let header_len = if total_len == 0 {
+                    // Extended 32-bit length (> 4095 bytes)
+                    if msg.data.len() < 6 {
+                        return Err("Malformed extended ISO-TP First Frame".to_string());
+                    }
+                    total_len = u32::from_be_bytes([
+                        msg.data[2],
+                        msg.data[3],
+                        msg.data[4],
+                        msg.data[5],
+                    ]) as usize;
+                    6
+                } else {
+                    2
+                };
+
+                if total_len == 0 {
+                    return Err("ISO-TP First Frame reported zero length".to_string());
+                }
+
+                let mut assembled = Vec::with_capacity(total_len);
+                let first_chunk = &msg.data[header_len..];
+                let take = first_chunk.len().min(total_len);
+                assembled.extend_from_slice(&first_chunk[..take]);
+
+                // Send Flow Control: CTS (0x30), Block Size = 0 (unlimited), STmin = 0 ms
+                send_raw_isotp_frame(tx, cancel, channel, is_fd, tx_id, vec![0x30, 0x00, 0x00])?;
+
+                let mut expected_sn: u8 = 1;
+                let mut cf_deadline = Instant::now() + ISOTP_FC_TIMEOUT;
+
+                while assembled.len() < total_len {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Script stopped by user".to_string());
+                    }
+                    let now_cf = Instant::now();
+                    if now_cf >= cf_deadline {
+                        return Err(format!(
+                            "ISO-TP Consecutive Frame timeout ({}/{} bytes received)",
+                            assembled.len(),
+                            total_len
+                        ));
+                    }
+
+                    let cf_slice = cf_deadline
+                        .saturating_duration_since(now_cf)
+                        .min(Duration::from_millis(20));
+
+                    let cf_msg = match rx.recv_timeout(cf_slice) {
+                        Ok(m) if m.channel == channel && m.id == rx_id && !m.data.is_empty() => m,
+                        Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("CAN message subscription closed".to_string());
+                        }
+                    };
+
+                    if (cf_msg.data[0] >> 4) != 0x2 {
+                        continue;
+                    }
+
+                    let sn = cf_msg.data[0] & 0x0F;
+                    if sn != expected_sn {
+                        return Err(format!(
+                            "ISO-TP sequence error: expected SN 0x{expected_sn:X}, got 0x{sn:X}"
+                        ));
+                    }
+
+                    let remaining = total_len - assembled.len();
+                    let chunk = &cf_msg.data[1..];
+                    let take = chunk.len().min(remaining);
+                    assembled.extend_from_slice(&chunk[..take]);
+
+                    expected_sn = (expected_sn + 1) & 0x0F;
+                    cf_deadline = Instant::now() + ISOTP_FC_TIMEOUT;
+                }
+
+                return Ok(assembled);
+            }
+
+            // Ignore stray FC or CF frames while waiting for response start
+            _ => continue,
+        }
+    }
+
+    Err("Script stopped by user".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_isotp_payload(
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &SharedStats,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (msg_tx, msg_rx) = std_mpsc::sync_channel(512);
+    let (sub_id, _) = stats.subscribe_script_messages(msg_tx)?;
+
+    let result = (|| -> Result<Vec<u8>, String> {
+        send_isotp_payload(
+            tx,
+            stats,
+            cancel,
+            channel,
+            is_fd,
+            tx_id,
+            rx_id,
+            payload,
+            Some(&msg_rx),
+        )?;
+        receive_isotp_payload(tx, &msg_rx, cancel, channel, is_fd, tx_id, rx_id, timeout)
+    })();
+
+    let _ = stats.unsubscribe_script_messages(sub_id);
+    result
 }
 
 fn parse_wait_message_id(message_id: PyObjectRef, vm: &VirtualMachine) -> Option<u32> {
@@ -830,6 +1192,7 @@ fn wait_for_can_message(
     stop_flag: &AtomicBool,
     message_id: u32,
     timeout_ms: f64,
+    channel: Option<u8>,
 ) -> i32 {
     let (wait_tx, wait_rx) = std_mpsc::sync_channel(256);
     let Ok((sub_id, _)) = stats.subscribe_script_messages(wait_tx) else {
@@ -849,7 +1212,10 @@ fn wait_for_can_message(
             .min(Duration::from_millis(20));
 
         match wait_rx.recv_timeout(slice) {
-            Ok(msg) if msg.id == message_id => {
+            Ok(msg)
+                if msg.id == message_id
+                    && channel.map_or(true, |expected_ch| msg.channel == expected_ch) =>
+            {
                 result = 1;
                 break;
             }
