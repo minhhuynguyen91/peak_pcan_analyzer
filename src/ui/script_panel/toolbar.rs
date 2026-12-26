@@ -137,10 +137,38 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                                 ui.label("Send CAN FD on Ch 2 (up to 64 bytes).");
                                 ui.end_row();
 
+                                ui.monospace("send_isotp1(tx_id, rx_id, data)");
+                                ui.label("Send ISO-TP over Classic CAN on Ch 1 (up to 4095 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("send_isotp2(tx_id, rx_id, data)");
+                                ui.label("Send ISO-TP over Classic CAN on Ch 2 (up to 4095 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("send_isotp_fd1(tx_id, rx_id, data)");
+                                ui.label("Send ISO-TP over CAN FD on Ch 1 (up to 4095 bytes).");
+                                ui.end_row();
+
+                                ui.monospace("send_isotp_fd2(tx_id, rx_id, data)");
+                                ui.label("Send ISO-TP over CAN FD on Ch 2 (up to 4095 bytes).");
+                                ui.end_row();
+
                                 ui.monospace("sleep_ms(ms)");
                                 ui.label("Interruptible pause (stops cleanly on Stop Script).");
                                 ui.end_row();
                             });
+
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("ISO-TP Example (ISO 15765-2)").strong());
+                        ui.label("Handles Single Frame and multi-frame segmentation with Flow Control (BS / STmin) on rx_id:");
+                        render_code_block(
+                            ui,
+                            "# Single frame UDS request on Ch 1\n\
+                             send_isotp1(0x7E0, 0x7E8, [0x10, 0x03])\n\n\
+                             # Multi-frame WriteDataByIdentifier (VIN) over CAN FD on Ch 2\n\
+                             vin = [0x2E, 0xF1, 0x90] + [ord(c) for c in \"1HGCM82633A004352\"]\n\
+                             send_isotp_fd2(0x7E0, 0x7E8, vin)",
+                        );
                     });
 
                     // --- 3. RECEIVING MESSAGES ---
@@ -151,7 +179,7 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                         ui.add_space(4.0);
 
                         ui.label(egui::RichText::new("Event Listener (Async)").strong());
-                        ui.label("Trigger on a specific ID or '*' for all IDs. Scripts with handlers keep running until stopped. (Note: CAN transmit is disabled inside handlers).");
+                        ui.label("Trigger on a specific ID or '*' for all IDs. Scripts with handlers keep running until stopped. (Note: CAN/ISO-TP transmit is disabled inside handlers).");
                         render_code_block(
                             ui,
                             "@bus.on_message(0x100)\n\
@@ -280,8 +308,6 @@ fn render_code_block(ui: &mut egui::Ui, code: &str) {
             });
         });
 }
-
-
 
 fn load_scripts_with_dialog(script: &mut ScriptController) {
     let Some(paths) = rfd::FileDialog::new()
