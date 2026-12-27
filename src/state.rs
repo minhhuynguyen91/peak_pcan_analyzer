@@ -23,6 +23,14 @@ pub enum ChannelProtocol {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum LinMode {
+    #[default]
+    Monitor,
+    Master,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UdsAddressing {
     #[default]
     Physical,
@@ -657,6 +665,9 @@ pub struct SharedStats {
     pub measurement_start: Mutex<Option<Instant>>,
     pub tx_list: Mutex<ChannelTxList>,
     pub lin_list: Mutex<ChannelLinList>,
+    pub lin_modes: Mutex<[LinMode; 2]>,
+    pub lin_active_tables: Mutex<[String; 2]>,
+    pub lin_signal_overrides: Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
     pub diagnostics: Mutex<DiagnosticsState>,
 }
 

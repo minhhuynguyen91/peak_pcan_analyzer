@@ -10,7 +10,7 @@ An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test autom
   - Configure each connector (Ch A / Ch B) independently for CAN / CAN FD or LIN.
   - LIN capture uses monitor-only mode, with an independently selectable baud rate (default `19,200 bit/s`).
   - Separate native OS popup windows show the selected protocol, including LIN frame IDs and payloads; DBC decoding applies to CAN only.
-  - Load an independent Vector `.dbc` database per CAN channel to resolve symbolic message names.
+  - Load independent Vector `.dbc` or `.arxml` databases per CAN channel to resolve symbolic message names.
   - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists. Pan and zoom the shared time axis, then place two time markers to measure Δt.
   - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
   - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
@@ -123,7 +123,7 @@ A feature-by-feature comparison between **PCAN-USB Pro FD Analysis Tool** and **
 | :--- | :--- | :--- | :--- |
 | **Hardware & Channels** | Dual-channel (Ch A / Ch B) via PEAK PCAN-USB Pro FD (`PCANBasic` & `PLinApi`). | Multi-vendor & multi-channel (Vector VN series, XL API; 32+ channels). | Multi-device support (simultaneous connection of multiple PCAN-USB Pro FD adapters). |
 | **Bus Protocols** | Classic CAN, CAN FD, **ISO-TP (multi-frame)**, and LIN (Monitor-only). | CAN, CAN FD, CAN XL, LIN (Master/Slave), FlexRay, Automotive Ethernet, J1939. | **LIN Master Scheduler** (frame header TX & schedule tables via `PLinApi`). |
-| **Database Support** | `.dbc` (CAN signal decoding) and `.cdd` (UDS configuration). | `.dbc`, `.ldf`, `.arxml`, `.cdd`, `.odx`/`.pdx`, `.fibex`. | **`.ldf` parser** for LIN signal decoding/encoding and **`.arxml`** support. |
+| **Database Support** | `.dbc`/`.arxml` (CAN message names) and `.cdd` (UDS configuration). | `.dbc`, `.ldf`, `.arxml`, `.cdd`, `.odx`/`.pdx`, `.fibex`. | **`.ldf` parser** for LIN signal decoding/encoding. |
 | **Workspace & Session** | Full JSON workspace save/restore (channels, bitrates, `.dbc`/`.cdd` paths, graph windows, filters, TX lists, and UDS settings). | Binary/XML configuration files (`.cfg`) saving full measurement setup, window layouts, and panels. | Keep session schema synchronized with new features (e.g., LIN schedules, QoL settings). |
 | **Trace Window** | Native popups, Pass/Stop filter trees, live search, chronological/grouped modes, and inline CAN Error rows. | Trace with customizable columns, per-ID cycle time (Δt) stats, color rules, and error triggers. | Per-ID cycle time tracking (`Δt` min/max/avg) and custom conditional row color highlighting. |
 | **Graphics & Data Analysis** | Multi-window signal plotter, DBC enum labels, shared time axis pan/zoom, and 2-marker `Δt` measurement. | Graphics, State Tracker, XY-plots, math/FFT channels, Statistics window, and Data numeric window. | General UX and quality-of-life (QoL) improvements for smoother graphing workflows. |

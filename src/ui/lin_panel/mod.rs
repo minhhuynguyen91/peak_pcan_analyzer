@@ -10,7 +10,39 @@ use eframe::egui::{self};
 
 use super::theme;
 use super::PcanProFdApp;
+use crate::filter::TraceFrame;
 use crate::state::ChannelProtocol;
+
+impl PcanProFdApp {
+    /// Advances the LIN Master Scheduler.
+    /// Call this from your main `eframe::App::update` loop so scheduling continues
+    /// reliably even when the LIN Generator window is closed or collapsed.
+    pub fn tick_lin_scheduler(&mut self, ctx: &egui::Context) {
+        if !self.lin_scheduler.running {
+            return;
+        }
+
+        // Keep the UI loop active so schedule timing remains accurate while idle.
+        ctx.request_repaint();
+
+        let now = std::time::Instant::now();
+        if let Some(frame) = self.lin_scheduler.tick(&self.ldf_db, now) {
+            let ch = self.lin_scheduler_channel;
+            self.stats.push_trace(TraceFrame::new_lin_frame(
+                self.stats.elapsed_sec(),
+                ch,
+                u32::from(frame.frame_id),
+                frame.data.clone(),
+            ));
+
+            if ch == 1 {
+                self.stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let show_lin = app
@@ -35,7 +67,6 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
     let channel1_title = channel_lin_title(1, can1_protocol);
     let channel2_title = channel_lin_title(2, can2_protocol);
 
-    // In render_lin_generator_window:
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_lin_generator"),
         egui::ViewportBuilder::default()
@@ -80,6 +111,75 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                                 }
                             });
                         });
+                    });
+
+                // ── Master Scheduler ─────────────────────────────────────────────
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        egui::CollapsingHeader::new("LIN Master Scheduler (LDF)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Channel:");
+                                    ui.radio_value(&mut app.lin_scheduler_channel, 1, "Ch1");
+                                    ui.radio_value(&mut app.lin_scheduler_channel, 2, "Ch2");
+                                });
+
+                                let table_names: Vec<String> = app
+                                    .ldf_db
+                                    .schedule_tables
+                                    .iter()
+                                    .map(|t| t.name.clone())
+                                    .collect();
+
+                                if app.lin_scheduler_table.is_empty() && !table_names.is_empty() {
+                                    app.lin_scheduler_table = table_names[0].clone();
+                                }
+
+                                egui::ComboBox::from_label("Schedule table")
+                                    .selected_text(if app.lin_scheduler_table.is_empty() {
+                                        "(none)"
+                                    } else {
+                                        &app.lin_scheduler_table
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for name in &table_names {
+                                            ui.selectable_value(
+                                                &mut app.lin_scheduler_table,
+                                                name.clone(),
+                                                name,
+                                            );
+                                        }
+                                    });
+
+                                ui.horizontal(|ui| {
+                                    if !app.lin_scheduler.running {
+                                        if ui.button("Start").clicked() {
+                                            let _ = app
+                                                .lin_scheduler
+                                                .select_table(&app.lin_scheduler_table, &app.ldf_db);
+                                            let _ = app.lin_scheduler.start(&app.ldf_db);
+                                        }
+                                    } else if ui.button("Stop").clicked() {
+                                        app.lin_scheduler.stop();
+                                    }
+                                    ui.label(if app.lin_scheduler.running {
+                                        "RUNNING"
+                                    } else {
+                                        "stopped"
+                                    });
+                                });
+
+                                ui.label(format!(
+                                    "Current entry index: {}",
+                                    app.lin_scheduler.current_entry_idx
+                                ));
+                                ui.label(format!(
+                                    "TX overrides: {}",
+                                    app.lin_scheduler.master_tx_overrides.len()
+                                ));
+                            });
                     });
 
                 ui.add_space(4.0);
@@ -147,7 +247,6 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
             });
         },
     );
-
 }
 
 fn channel_lin_title(channel: u8, protocol: ChannelProtocol) -> String {

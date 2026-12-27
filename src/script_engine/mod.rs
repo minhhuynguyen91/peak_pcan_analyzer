@@ -223,6 +223,86 @@ fn register_can_globals(
         }
     };
 
+    let make_lin_sender = |channel: u8| {
+        let tx = cmd_tx.clone();
+        let cancel = Arc::clone(stop_flag);
+        let callback_active = Arc::clone(callback_active);
+        move |id: u32, data_list: PyListRef, vm: &VirtualMachine| -> vm::PyResult<()> {
+            ensure_tx_allowed(&callback_active, &cancel, vm)?;
+            let mut payload = Vec::with_capacity(8);
+            for item in data_list.borrow_vec().iter() {
+                let val: u8 = item.clone().try_into_value(vm)?;
+                payload.push(val);
+                if payload.len() >= 8 {
+                    break;
+                }
+            }
+            let _ = tx.send(WorkerCommand::SendLinFrame {
+                channel,
+                frame_id: (id as u8) & 0x3F,
+                length: payload.len() as u8,
+                checksum_type: crate::state::LinChecksumType::Enhanced,
+                data: payload,
+            });
+            Ok(())
+        }
+    };
+
+    for (name, ch) in [("send_lin1", 1u8), ("send_lin2", 2u8)] {
+        scope
+            .globals
+            .set_item(name, vm.new_function(name, make_lin_sender(ch)).into(), vm)
+            .unwrap();
+    }
+
+    for name in ["set_lin_signal1", "set_lin_signal2"] {
+        let stats = Arc::clone(stats);
+        let cancel = Arc::clone(stop_flag);
+        let callback_active = Arc::clone(callback_active);
+        let f = move |id: u32, signal: String, value: f64, vm: &VirtualMachine| -> vm::PyResult<()> {
+            ensure_tx_allowed(&callback_active, &cancel, vm)?;
+            let mut overrides = stats
+                .lin_signal_overrides
+                .lock()
+                .map_err(|_| vm.new_runtime_error("lock poisoned".to_string()))?;
+            overrides
+                .entry((id as u8) & 0x3F)
+                .or_default()
+                .insert(signal, value);
+            Ok(())
+        };
+        scope
+            .globals
+            .set_item(name, vm.new_function(name, f).into(), vm)
+            .unwrap();
+    }
+
+    for (name, ch, start) in [
+        ("start_lin_schedule1", 1u8, true),
+        ("stop_lin_schedule1", 1u8, false),
+        ("start_lin_schedule2", 2u8, true),
+        ("stop_lin_schedule2", 2u8, false),
+    ] {
+        let stats = Arc::clone(stats);
+        let cancel = Arc::clone(stop_flag);
+        let callback_active = Arc::clone(callback_active);
+        let f = move |vm: &VirtualMachine| -> vm::PyResult<()> {
+            ensure_tx_allowed(&callback_active, &cancel, vm)?;
+            if let Ok(mut modes) = stats.lin_modes.lock() {
+                modes[(ch - 1) as usize] = if start {
+                    crate::state::LinMode::Master
+                } else {
+                    crate::state::LinMode::Monitor
+                };
+            }
+            Ok(())
+        };
+        scope
+            .globals
+            .set_item(name, vm.new_function(name, f).into(), vm)
+            .unwrap();
+    }
+
     for (name, ch, fd) in [
         ("send_can1", 1, false),
         ("send_can2", 2, false),

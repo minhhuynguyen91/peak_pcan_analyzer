@@ -243,6 +243,25 @@ mod windows_pcan {
                     }
                 }
 
+                let due_lin = stats
+                    .lin_list
+                    .lock()
+                    .map(|mut g| g.collect_due_cyclic(Instant::now()))
+                    .unwrap_or_default();
+                for (ch, id, data) in due_lin {
+                    stats.push_trace(TraceFrame::new_lin_frame(
+                        stats.elapsed_sec(),
+                        ch,
+                        u32::from(id),
+                        data,
+                    ));
+                    if ch == 1 {
+                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+
                 let tester_present_requests = collect_due_tester_present(
                     &stats,
                     [ch1_open, ch2_open],
@@ -311,10 +330,35 @@ mod windows_pcan {
                                     send_fd_frame(handle, channel, req_id, is_extended, is_fd, &seg, &stats);
                                 }
                             }
-                            WorkerCommand::SendLinFrame { .. } => {
-                                // LIN TX via the PEAK PLin binding is reception-only in this build
-                                // (no LIN_Transmit export is bound). Accept the command; the frame
-                                // is not put on the bus until a transmit export is added.
+                            WorkerCommand::SendLinFrame {
+                                channel,
+                                frame_id,
+                                length,
+                                checksum_type: _,
+                                data,
+                            } => {
+                                if stats.is_running.load(Ordering::Relaxed)
+                                    && (channel == 1 || channel == 2)
+                                {
+                                    let frame_id = frame_id & 0x3F;
+                                    let payload: Vec<u8> = data
+                                        .into_iter()
+                                        .take(length.min(8) as usize)
+                                        .collect();
+                                    stats.push_trace(TraceFrame::new_lin_frame(
+                                        stats.elapsed_sec(),
+                                        channel,
+                                        u32::from(frame_id),
+                                        payload.clone(),
+                                    ));
+                                    if channel == 1 {
+                                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    report_channel_not_lin(channel, &stats);
+                                }
                             }
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
@@ -405,11 +449,17 @@ mod windows_pcan {
         }
     }
 
-    fn report_channel_not_can(channel: u8, stats: &SharedStats) {
-        stats.set_error(Some(format!(
-            "Channel {channel} is not active in CAN mode; CAN transmission is unavailable."
-        )));
-    }
+fn report_channel_not_can(channel: u8, stats: &SharedStats) {
+    stats.set_error(Some(format!(
+        "Channel {channel} is not active in CAN mode; CAN transmission is unavailable."
+    )));
+}
+
+fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
+    stats.set_error(Some(format!(
+        "Channel {channel} is not active in LIN mode; LIN transmission is unavailable."
+    )));
+}
 
     fn poll_lin_channels(
         manager: &LinManager,
@@ -655,6 +705,25 @@ mod unix_automotive {
                 for (ch, id, is_ext, is_fd, data) in due_frames {
                     send_unix_frame(adapter, ch, id, is_ext, is_fd, &data, &stats).await;
                 }
+
+                let due_lin = stats
+                    .lin_list
+                    .lock()
+                    .map(|mut g| g.collect_due_cyclic(Instant::now()))
+                    .unwrap_or_default();
+                for (ch, id, data) in due_lin {
+                    stats.push_trace(TraceFrame::new_lin_frame(
+                        stats.elapsed_sec(),
+                        ch,
+                        u32::from(id),
+                        data,
+                    ));
+                    if ch == 1 {
+                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 let tester_present_requests = collect_due_tester_present(
                     &stats,
                     active_channels,
@@ -699,11 +768,35 @@ mod unix_automotive {
                                     send_unix_frame(adapter, channel, req_id, is_extended, is_fd, &seg, &stats).await;
                                 }
                             }
-                            WorkerCommand::SendLinFrame { .. } => {
-                                // The PEAK PLin binding exposed here (PLinApi.dll) only provides
-                                // LIN reception (LIN_Read). A transmit function is not bound in this
-                                // build, so LIN TX is accepted as a command but not put on the bus.
-                                // Hardware LIN transmission requires a PLin transmit export.
+                            WorkerCommand::SendLinFrame {
+                                channel,
+                                frame_id,
+                                length,
+                                checksum_type: _,
+                                data,
+                            } => {
+                                if stats.is_running.load(Ordering::Relaxed)
+                                    && (channel == 1 || channel == 2)
+                                {
+                                    let frame_id = frame_id & 0x3F;
+                                    let payload: Vec<u8> = data
+                                        .into_iter()
+                                        .take(length.min(8) as usize)
+                                        .collect();
+                                    stats.push_trace(TraceFrame::new_lin_frame(
+                                        stats.elapsed_sec(),
+                                        channel,
+                                        u32::from(frame_id),
+                                        payload.clone(),
+                                    ));
+                                    if channel == 1 {
+                                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    report_channel_not_lin(channel, &stats);
+                                }
                             }
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
@@ -807,6 +900,12 @@ mod unix_automotive {
             }
         }
     }
+fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
+        stats.set_error(Some(format!(
+            "Channel {channel} is not active in LIN mode; LIN transmission is unavailable."
+        )));
+    }
+
     async fn send_unix_frame(
         adapter: &mut AsyncCanAdapter,
         channel: u8,

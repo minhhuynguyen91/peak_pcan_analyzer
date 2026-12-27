@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
-use crate::state::{parse_hex_bytes, ChannelProtocol, TesterPresentConfig, UdsAddressing, UdsServiceEntry};
+use crate::state::{parse_hex_bytes, ChannelProtocol, LinMode, TesterPresentConfig, UdsAddressing, UdsServiceEntry};
 use crate::tx_generator::ChannelTxList;
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
 
@@ -42,6 +42,14 @@ pub struct SessionConfig {
     pub lin1_bitrate: u16,
     #[serde(default = "default_lin_bitrate")]
     pub lin2_bitrate: u16,
+    #[serde(default)]
+    pub lin1_mode: LinMode,
+    #[serde(default)]
+    pub lin2_mode: LinMode,
+    #[serde(default)]
+    pub lin1_active_table: String,
+    #[serde(default)]
+    pub lin2_active_table: String,
     pub dbc_can1_path: Option<PathBuf>,
     pub dbc_can2_path: Option<PathBuf>,
     #[serde(default)]
@@ -120,6 +128,10 @@ impl SessionConfig {
             can2_bitrate: app.can2_bitrate.clone(),
             lin1_bitrate: app.lin1_bitrate,
             lin2_bitrate: app.lin2_bitrate,
+            lin1_mode: app.stats.lin_modes.lock().map(|g| g[0]).unwrap_or_default(),
+            lin2_mode: app.stats.lin_modes.lock().map(|g| g[1]).unwrap_or_default(),
+            lin1_active_table: app.stats.lin_active_tables.lock().map(|g| g[0].clone()).unwrap_or_default(),
+            lin2_active_table: app.stats.lin_active_tables.lock().map(|g| g[1].clone()).unwrap_or_default(),
             dbc_can1_path: ui_guard.dbc_can1.loaded_file_paths.first().cloned(),
             dbc_can2_path: ui_guard.dbc_can2.loaded_file_paths.first().cloned(),
             cdd_can1_path: diagnostics
@@ -206,6 +218,14 @@ impl SessionConfig {
         app.can2_bitrate = self.can2_bitrate;
         app.lin1_bitrate = self.lin1_bitrate;
         app.lin2_bitrate = self.lin2_bitrate;
+        if let Ok(mut modes) = app.stats.lin_modes.lock() {
+            modes[0] = self.lin1_mode;
+            modes[1] = self.lin2_mode;
+        }
+        if let Ok(mut tables) = app.stats.lin_active_tables.lock() {
+            tables[0] = self.lin1_active_table.clone();
+            tables[1] = self.lin2_active_table.clone();
+        }
 
         if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
             *tx_guard = self.tx_list;
@@ -458,6 +478,10 @@ mod tests {
             can2_bitrate: "500 kbit/s | Data: 2 Mbit/s".to_string(),
             lin1_bitrate: 19_200,
             lin2_bitrate: 9_600,
+            lin1_mode: crate::state::LinMode::Monitor,
+            lin2_mode: crate::state::LinMode::Monitor,
+            lin1_active_table: String::new(),
+            lin2_active_table: String::new(),
             dbc_can1_path: Some(PathBuf::from("/tmp/can1/first.dbc")),
             dbc_can2_path: Some(PathBuf::from("/tmp/can2/network.dbc")),
             ldf_can1_path: Some(PathBuf::from("/tmp/can1/first.ldf")),
