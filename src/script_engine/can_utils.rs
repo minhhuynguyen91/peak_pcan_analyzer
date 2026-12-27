@@ -2,8 +2,27 @@ use rustpython_vm as vm;
 
 #[vm::pymodule]
 pub(super) mod can_utils {
+    use aes::cipher::{
+        block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, BlockSizeUser, KeyInit,
+        KeyIvInit,
+    };
+    use aes::{Aes128, Aes256};
+    use cmac::{Cmac, Mac};
+    use hmac::Hmac;
+    use sha2::{Digest, Sha256};
+
     use super::vm;
     use vm::VirtualMachine;
+
+    type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+    type Aes128CbcDec = cbc::Decryptor<Aes128>;
+    type Aes128Cmac = Cmac<Aes128>;
+
+    type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+    type Aes256CbcDec = cbc::Decryptor<Aes256>;
+    type Aes256Cmac = Cmac<Aes256>;
+
+    type HmacSha256 = Hmac<Sha256>;
 
     #[pyfunction]
     fn crc8(data: Vec<u8>) -> u8 {
@@ -101,5 +120,213 @@ pub(super) mod can_utils {
         } else {
             u32::from_be_bytes(bytes)
         })
+    }
+
+    fn parse_key_16(key: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<[u8; 16]> {
+        key.try_into()
+            .map_err(|_| vm.new_value_error("AES-128 key must be exactly 16 bytes".to_string()))
+    }
+
+    fn parse_key_32(key: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<[u8; 32]> {
+        key.try_into()
+            .map_err(|_| vm.new_value_error("AES-256 key must be exactly 32 bytes".to_string()))
+    }
+
+    fn parse_iv_16(iv: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<[u8; 16]> {
+        iv.try_into()
+            .map_err(|_| vm.new_value_error("AES IV must be exactly 16 bytes".to_string()))
+    }
+
+    // --- AES-128 ---
+
+    #[pyfunction]
+    fn aes128_ecb_encrypt(
+        key: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_16(key, vm)?;
+        let block_size = Aes128::block_size();
+        if data.is_empty() || data.len() % block_size != 0 {
+            return Err(vm.new_value_error(
+                "aes128_ecb_encrypt data length must be a non-zero multiple of 16 bytes"
+                    .to_string(),
+            ));
+        }
+
+        let mut cipher = Aes128::new(&key_arr.into());
+        let mut out = data;
+        for chunk in out.chunks_exact_mut(block_size) {
+            cipher.encrypt_block_mut(chunk.into());
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn aes128_ecb_decrypt(
+        key: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_16(key, vm)?;
+        let block_size = Aes128::block_size();
+        if data.is_empty() || data.len() % block_size != 0 {
+            return Err(vm.new_value_error(
+                "aes128_ecb_decrypt data length must be a non-zero multiple of 16 bytes"
+                    .to_string(),
+            ));
+        }
+
+        let mut cipher = Aes128::new(&key_arr.into());
+        let mut out = data;
+        for chunk in out.chunks_exact_mut(block_size) {
+            cipher.decrypt_block_mut(chunk.into());
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn aes128_cbc_encrypt(
+        key: Vec<u8>,
+        iv: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_16(key, vm)?;
+        let iv_arr = parse_iv_16(iv, vm)?;
+
+        let cipher = Aes128CbcEnc::new(&key_arr.into(), &iv_arr.into());
+        Ok(cipher.encrypt_padded_vec_mut::<Pkcs7>(&data))
+    }
+
+    #[pyfunction]
+    fn aes128_cbc_decrypt(
+        key: Vec<u8>,
+        iv: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_16(key, vm)?;
+        let iv_arr = parse_iv_16(iv, vm)?;
+
+        let cipher = Aes128CbcDec::new(&key_arr.into(), &iv_arr.into());
+        cipher
+            .decrypt_padded_vec_mut::<Pkcs7>(&data)
+            .map_err(|_| vm.new_value_error("AES-128-CBC decryption or padding error".to_string()))
+    }
+
+    #[pyfunction]
+    fn aes128_cmac(key: Vec<u8>, data: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_16(key, vm)?;
+        let mut mac = <Aes128Cmac as Mac>::new_from_slice(&key_arr)
+            .map_err(|_| vm.new_value_error("Invalid AES-128-CMAC key".to_string()))?;
+        mac.update(&data);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }
+
+    // --- AES-256 ---
+
+    #[pyfunction]
+    fn aes256_ecb_encrypt(
+        key: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_32(key, vm)?;
+        let block_size = Aes256::block_size();
+        if data.is_empty() || data.len() % block_size != 0 {
+            return Err(vm.new_value_error(
+                "aes256_ecb_encrypt data length must be a non-zero multiple of 16 bytes"
+                    .to_string(),
+            ));
+        }
+
+        let mut cipher = Aes256::new(&key_arr.into());
+        let mut out = data;
+        for chunk in out.chunks_exact_mut(block_size) {
+            cipher.encrypt_block_mut(chunk.into());
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn aes256_ecb_decrypt(
+        key: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_32(key, vm)?;
+        let block_size = Aes256::block_size();
+        if data.is_empty() || data.len() % block_size != 0 {
+            return Err(vm.new_value_error(
+                "aes256_ecb_decrypt data length must be a non-zero multiple of 16 bytes"
+                    .to_string(),
+            ));
+        }
+
+        let mut cipher = Aes256::new(&key_arr.into());
+        let mut out = data;
+        for chunk in out.chunks_exact_mut(block_size) {
+            cipher.decrypt_block_mut(chunk.into());
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn aes256_cbc_encrypt(
+        key: Vec<u8>,
+        iv: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_32(key, vm)?;
+        let iv_arr = parse_iv_16(iv, vm)?;
+
+        let cipher = Aes256CbcEnc::new(&key_arr.into(), &iv_arr.into());
+        Ok(cipher.encrypt_padded_vec_mut::<Pkcs7>(&data))
+    }
+
+    #[pyfunction]
+    fn aes256_cbc_decrypt(
+        key: Vec<u8>,
+        iv: Vec<u8>,
+        data: Vec<u8>,
+        vm: &VirtualMachine,
+    ) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_32(key, vm)?;
+        let iv_arr = parse_iv_16(iv, vm)?;
+
+        let cipher = Aes256CbcDec::new(&key_arr.into(), &iv_arr.into());
+        cipher
+            .decrypt_padded_vec_mut::<Pkcs7>(&data)
+            .map_err(|_| vm.new_value_error("AES-256-CBC decryption or padding error".to_string()))
+    }
+
+    #[pyfunction]
+    fn aes256_cmac(key: Vec<u8>, data: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+        let key_arr = parse_key_32(key, vm)?;
+        let mut mac = <Aes256Cmac as Mac>::new_from_slice(&key_arr)
+            .map_err(|_| vm.new_value_error("Invalid AES-256-CMAC key".to_string()))?;
+        mac.update(&data);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }
+
+    // --- SHA-256 & HMAC-SHA256 ---
+
+    /// Computes a 32-byte SHA-256 digest.
+    #[pyfunction]
+    fn sha256(data: Vec<u8>) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(&data);
+        hasher.finalize().to_vec()
+    }
+
+    /// Computes a 32-byte HMAC-SHA256 authentication tag (any key length).
+    #[pyfunction]
+    fn hmac_sha256(key: Vec<u8>, data: Vec<u8>, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&key)
+            .map_err(|_| vm.new_value_error("Invalid HMAC-SHA256 key".to_string()))?;
+        mac.update(&data);
+        Ok(mac.finalize().into_bytes().to_vec())
     }
 }
