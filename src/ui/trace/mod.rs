@@ -20,13 +20,15 @@ const POPUP_DEFAULT_SIZE: [f32; 2] = [860.0, 540.0];
 // ============================================================================
 
 pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
-    let (mut show_can1, mut show_can2, dbc1_name, dbc2_name, dark_mode) = {
+    let (mut show_can1, mut show_can2, dbc1_name, dbc2_name, ldf1_name, ldf2_name, dark_mode) = {
         let guard = app.trace_ui.lock().unwrap();
         (
             guard.show_can1_window,
             guard.show_can2_window,
             guard.dbc_can1.loaded_file_name.clone(),
             guard.dbc_can2.loaded_file_name.clone(),
+            guard.ldf_can1.loaded_file_name.clone(),
+            guard.ldf_can2.loaded_file_name.clone(),
             guard.dark_mode,
         )
     };
@@ -37,6 +39,8 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         &mut show_can2,
         dbc1_name.as_deref(),
         dbc2_name.as_deref(),
+        ldf1_name.as_deref(),
+        ldf2_name.as_deref(),
         ui,
     );
 
@@ -87,6 +91,8 @@ fn render_launcher_bar(
     show_can2: &mut bool,
     dbc1_name: Option<&str>,
     dbc2_name: Option<&str>,
+    ldf1_name: Option<&str>,
+    ldf2_name: Option<&str>,
     ui: &mut egui::Ui,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -100,6 +106,7 @@ fn render_launcher_bar(
                 app.can1_protocol,
                 show_can1,
                 dbc1_name,
+                ldf1_name,
                 &app.trace_ui,
             );
             ui.separator();
@@ -109,6 +116,7 @@ fn render_launcher_bar(
                 app.can2_protocol,
                 show_can2,
                 dbc2_name,
+                ldf2_name,
                 &app.trace_ui,
             );
         });
@@ -203,6 +211,7 @@ fn render_channel_toggle(
     protocol: ChannelProtocol,
     is_open: &mut bool,
     dbc_name: Option<&str>,
+    ldf_name: Option<&str>,
     trace_ui: &Mutex<TraceUiState>,
 ) {
     let ch_letter = if channel == 1 { 'A' } else { 'B' };
@@ -217,12 +226,22 @@ fn render_channel_toggle(
         }
     }
 
-    if let Some(name) = dbc_name {
-        ui.label(
-            RichText::new(format!("[{name}]"))
-                .small()
-                .color(AppColors::DBC_NAME),
-        );
+    if protocol == ChannelProtocol::Can {
+        if let Some(name) = dbc_name {
+            ui.label(
+                RichText::new(format!("[{name}]"))
+                    .small()
+                    .color(AppColors::DBC_NAME),
+            );
+        }
+    } else {
+        if let Some(name) = ldf_name {
+            ui.label(
+                RichText::new(format!("[{name}]"))
+                    .small()
+                    .color(AppColors::DBC_NAME),
+            );
+        }
     }
 }
 
@@ -328,7 +347,10 @@ fn render_popup_contents(
         filter_can2,
         dbc_can1,
         dbc_can2,
+        ldf_can1,
+        ldf_can2,
         dbc_error,
+        ldf_error,
         expanded_rows,
         paused_can1,
         paused_can2,
@@ -337,10 +359,22 @@ fn render_popup_contents(
         ..
     } = &mut *ui_guard;
 
-    let (filter, dbc, paused, paused_frames) = if channel == 1 {
-        (filter_can1, dbc_can1, paused_can1, paused_frames_can1)
+    let (filter, dbc, ldf_db, paused, paused_frames) = if channel == 1 {
+        (
+            filter_can1,
+            dbc_can1,
+            ldf_can1,
+            paused_can1,
+            paused_frames_can1,
+        )
     } else {
-        (filter_can2, dbc_can2, paused_can2, paused_frames_can2)
+        (
+            filter_can2,
+            dbc_can2,
+            ldf_can2,
+            paused_can2,
+            paused_frames_can2,
+        )
     };
 
     egui::TopBottomPanel::top(format!("popup_toolbar_ch_{channel}")).show(ctx, |ui| {
@@ -349,7 +383,9 @@ fn render_popup_contents(
             protocol,
             filter,
             dbc,
+            ldf_db,
             dbc_error,
+            ldf_error,
             expanded_rows,
             paused,
             paused_frames,
@@ -374,6 +410,7 @@ fn render_popup_contents(
             filter,
             stats,
             dbc,
+            ldf_db,
             paused_frames.as_deref(),
             expanded_rows,
             ui,

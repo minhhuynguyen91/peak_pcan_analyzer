@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
+use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -60,6 +61,9 @@ pub struct TraceUiState {
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
+    pub ldf_can1: LdfDatabase,
+    pub ldf_can2: LdfDatabase,
+    pub ldf_error: Option<String>,
     pub dark_mode: bool,
     pub expanded_rows: HashSet<(u8, usize)>,
     pub paused_can1: bool,
@@ -81,6 +85,9 @@ impl Default for TraceUiState {
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
+            ldf_can1: LdfDatabase::default(),
+            ldf_can2: LdfDatabase::default(),
+            ldf_error: None,
             dark_mode: true,
             expanded_rows: HashSet::new(),
             paused_can1: false,

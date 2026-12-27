@@ -13,12 +13,16 @@ use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 use crate::ui::TraceUiState;
 
+use crate::ldf::LdfDatabase;
+
 pub(super) fn render_popup_toolbar(
     channel: u8,
     protocol: ChannelProtocol,
     filter: &mut AnalysisFilter,
     dbc: &mut DbcDatabase,
+    ldf_db: &mut LdfDatabase,
     dbc_error: &mut Option<String>,
+    ldf_error: &mut Option<String>,
     expanded_rows: &mut HashSet<(u8, usize)>,
     paused: &mut bool,
     paused_frames: &mut Option<Vec<TraceFrame>>,
@@ -41,7 +45,7 @@ pub(super) fn render_popup_toolbar(
         let pause_label = if *paused { "▶ Resume" } else { "⏸ Pause" };
         if ui
             .add(egui::Button::new(pause_label).selected(*paused))
-            .on_hover_text("Pause trace updates to inspect decoded DBC signal values")
+            .on_hover_text("Pause trace updates to inspect decoded signal values")
             .clicked()
         {
             if *paused {
@@ -81,11 +85,29 @@ pub(super) fn render_popup_toolbar(
                 );
             }
         } else {
-            ui.label(
-                RichText::new("LIN monitor — DBC decoding unavailable")
-                    .color(AppColors::TEXT_MUTED)
-                    .italics(),
-            );
+            if ui.button(format!("➕ Add LIN {channel} LDF")).clicked() {
+                load_ldf_with_dialog(channel, ldf_db, ldf_error);
+            }
+
+            if !ldf_db.loaded_file_paths.is_empty() {
+                ui.label(
+                    RichText::new(format!("📄 {} LDF(s)", ldf_db.loaded_file_paths.len()))
+                        .color(AppColors::DBC_NAME),
+                )
+                .on_hover_text(
+                    ldf_db.loaded_file_paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No LDF")
+                        .color(AppColors::TEXT_MUTED)
+                        .italics(),
+                );
+            }
         }
 
         ui.separator();
@@ -186,6 +208,31 @@ fn load_dbc_with_dialog(channel: u8, dbc: &mut DbcDatabase, dbc_error: &mut Opti
     } else {
         Some(format!(
             "CAN {channel} DBC load errors:\n{}",
+            errors.join("\n")
+        ))
+    }
+}
+
+fn load_ldf_with_dialog(channel: u8, ldf_db: &mut LdfDatabase, ldf_error: &mut Option<String>) {
+    let Some(paths) = rfd::FileDialog::new()
+        .add_filter("LIN Description File", &["ldf"])
+        .pick_files()
+    else {
+        return;
+    };
+
+    let mut errors = Vec::new();
+    for path in paths {
+        match ldf_db.add_from_path(&path) {
+            Ok(_) => {}
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    *ldf_error = if errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "LIN {channel} LDF load errors:\n{}",
             errors.join("\n")
         ))
     }

@@ -84,6 +84,18 @@ impl LdfDatabase {
         self.frames.get(&(frame_id & 0x3F))
     }
 
+    /// Decodes all signals defined for `frame_id` from raw `data` bytes.
+    /// Returns `None` if the frame is not in the database.
+    pub fn decode_signal_values(&self, frame_id: u8, data: &[u8]) -> Option<Vec<(String, String)>> {
+        let frame = self.frame(frame_id)?;
+        let mut signals = Vec::new();
+        for sig in &frame.signals {
+            let raw = extract_signal_bits(data, sig.start_bit, sig.length, sig.is_big_endian);
+            signals.push((sig.name.clone(), format!("{raw}")));
+        }
+        Some(signals)
+    }
+
     #[allow(dead_code)]
     pub fn frame_names(&self) -> Vec<String> {
         self.frame_order
@@ -281,6 +293,60 @@ fn take_number(s: &str) -> String {
      .take_while(|b| b.is_ascii_digit())
      .map(|b| b as char)
      .collect()
+}
+
+/// Extracts an unsigned integer value from `buffer` starting at `start_bit`
+/// with `length` bits, honoring `is_big_endian` byte order.
+pub fn extract_signal_bits(buffer: &[u8], start_bit: u64, length: u64, is_big_endian: bool) -> u64 {
+    if length == 0 || length > 64 {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for i in 0..length {
+        let bit = if is_big_endian {
+            start_bit + i
+        } else {
+            start_bit + (length - 1 - i)
+        };
+        let byte_idx = (bit / 8) as usize;
+        let bit_idx = 7 - (bit % 8);
+        if byte_idx < buffer.len() && (buffer[byte_idx] >> bit_idx) & 1 == 1 {
+            value |= 1 << i;
+        }
+    }
+    value
+}
+
+/// Packs `value` into `buffer` starting at `start_bit` with `length` bits,
+/// honoring `is_big_endian` byte order.
+#[allow(dead_code)]
+pub fn pack_signal_bits(
+    buffer: &mut [u8],
+    start_bit: u64,
+    length: u64,
+    is_big_endian: bool,
+    value: u64,
+) {
+    if length == 0 || length > 64 {
+        return;
+    }
+    for i in 0..length {
+        let bit = if is_big_endian {
+            start_bit + i
+        } else {
+            start_bit + (length - 1 - i)
+        };
+        let byte_idx = (bit / 8) as usize;
+        let bit_idx = 7 - (bit % 8);
+        if byte_idx < buffer.len() {
+            let bit_val = (value >> i) & 1;
+            if bit_val == 1 {
+                buffer[byte_idx] |= 1 << bit_idx;
+            } else {
+                buffer[byte_idx] &= !(1 << bit_idx);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
