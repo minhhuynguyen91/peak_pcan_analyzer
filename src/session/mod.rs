@@ -45,6 +45,10 @@ pub struct SessionConfig {
     pub dbc_can1_path: Option<PathBuf>,
     pub dbc_can2_path: Option<PathBuf>,
     #[serde(default)]
+    pub ldf_can1_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ldf_can2_path: Option<PathBuf>,
+    #[serde(default)]
     pub cdd_can1_path: Option<PathBuf>,
     #[serde(default)]
     pub cdd_can2_path: Option<PathBuf>,
@@ -68,6 +72,10 @@ pub struct SessionConfig {
     pub dbc_can1_paths: Vec<PathBuf>,
     #[serde(default)]
     pub dbc_can2_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub ldf_can1_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub ldf_can2_paths: Vec<PathBuf>,
     pub filter_can1: AnalysisFilter,
     pub filter_can2: AnalysisFilter,
     pub show_can1_window: bool,
@@ -144,6 +152,10 @@ impl SessionConfig {
                 .unwrap_or_default(),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
+            ldf_can1_path: ui_guard.ldf_can1.loaded_file_paths.first().cloned(),
+            ldf_can2_path: ui_guard.ldf_can2.loaded_file_paths.first().cloned(),
+            ldf_can1_paths: ui_guard.ldf_can1.loaded_file_paths.clone(),
+            ldf_can2_paths: ui_guard.ldf_can2.loaded_file_paths.clone(),
             filter_can1: ui_guard.filter_can1.clone(),
             filter_can2: ui_guard.filter_can2.clone(),
             show_can1_window: ui_guard.show_can1_window,
@@ -260,6 +272,28 @@ impl SessionConfig {
             }
         }
         ui_guard.dbc_error = (!dbc_errors.is_empty()).then(|| dbc_errors.join("\n"));
+        let ldf_paths_can1 = if self.ldf_can1_paths.is_empty() {
+            self.ldf_can1_path.into_iter().collect()
+        } else {
+            self.ldf_can1_paths
+        };
+        let ldf_paths_can2 = if self.ldf_can2_paths.is_empty() {
+            self.ldf_can2_path.into_iter().collect()
+        } else {
+            self.ldf_can2_paths
+        };
+        if !ldf_paths_can1.is_empty() {
+            ui_guard.ldf_can1 = Default::default();
+        }
+        if !ldf_paths_can2.is_empty() {
+            ui_guard.ldf_can2 = Default::default();
+        }
+        for path in ldf_paths_can1 {
+            let _ = ui_guard.ldf_can1.add_from_path(&path);
+        }
+        for path in ldf_paths_can2 {
+            let _ = ui_guard.ldf_can2.add_from_path(&path);
+        }
         drop(ui_guard);
 
         let mut cdd_errors = Vec::new();
@@ -426,6 +460,8 @@ mod tests {
             lin2_bitrate: 9_600,
             dbc_can1_path: Some(PathBuf::from("/tmp/can1/first.dbc")),
             dbc_can2_path: Some(PathBuf::from("/tmp/can2/network.dbc")),
+            ldf_can1_path: Some(PathBuf::from("/tmp/can1/first.ldf")),
+            ldf_can2_path: Some(PathBuf::from("/tmp/can2/network.ldf")),
             cdd_can1_path: Some(PathBuf::from("/tmp/can1/engine.cdd")),
             cdd_can2_path: Some(PathBuf::from("/tmp/can2/body.cdd")),
             uds_addressing_can1: UdsAddressing::Functional,
@@ -451,6 +487,8 @@ mod tests {
                 PathBuf::from("/tmp/can1/second.dbc"),
             ],
             dbc_can2_paths: vec![PathBuf::from("/tmp/can2/network.dbc")],
+            ldf_can1_paths: vec![PathBuf::from("/tmp/can1/first.ldf")],
+            ldf_can2_paths: vec![PathBuf::from("/tmp/can2/network.ldf")],
             filter_can1: AnalysisFilter::default(),
             filter_can2: AnalysisFilter::default(),
             show_can1_window: true,
