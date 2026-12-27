@@ -311,6 +311,11 @@ mod windows_pcan {
                                     send_fd_frame(handle, channel, req_id, is_extended, is_fd, &seg, &stats);
                                 }
                             }
+                            WorkerCommand::SendLinFrame { .. } => {
+                                // LIN TX via the PEAK PLin binding is reception-only in this build
+                                // (no LIN_Transmit export is bound). Accept the command; the frame
+                                // is not put on the bus until a transmit export is added.
+                            }
                             WorkerCommand::StartMeasurement { .. } => {}
                         }
                     }
@@ -693,6 +698,12 @@ mod unix_automotive {
                                 for seg in build_isotp_tx_frames(&pdu, &transport) {
                                     send_unix_frame(adapter, channel, req_id, is_extended, is_fd, &seg, &stats).await;
                                 }
+                            }
+                            WorkerCommand::SendLinFrame { .. } => {
+                                // The PEAK PLin binding exposed here (PLinApi.dll) only provides
+                                // LIN reception (LIN_Read). A transmit function is not bound in this
+                                // build, so LIN TX is accepted as a command but not put on the bus.
+                                // Hardware LIN transmission requires a PLin transmit export.
                             }
                             WorkerCommand::StartMeasurement { .. } => {}
                         }

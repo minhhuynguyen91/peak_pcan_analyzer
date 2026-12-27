@@ -118,6 +118,9 @@ fn render_launcher_bar(
             if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
                 ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
             }
+            if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
+                ui.toggle_value(&mut lin_guard.show_lin_window, "🔌 LIN Generator (IG)");
+            }
             if let Ok(mut script) = app.script.lock() {
                 ui.toggle_value(&mut script.show_window, "🐍 Python Script");
             }

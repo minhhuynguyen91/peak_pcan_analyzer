@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use crate::cdd::{CddDatabase, CddTransportConfig};
 use crate::filter::{TraceEventKind, TraceFrame};
+use crate::lin_generator::ChannelLinList;
 use crate::tx_generator::ChannelTxList;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +66,23 @@ impl ChannelProtocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinChecksumType {
+    #[default]
+    Classic,
+    Enhanced,
+}
+
+impl LinChecksumType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Enhanced => "Enhanced",
+        }
+    }
+}
+
 pub enum WorkerCommand {
     StartMeasurement {
         can1_enabled: bool,
@@ -92,6 +110,14 @@ pub enum WorkerCommand {
         is_fd: bool,
         pdu: Vec<u8>,
         transport: crate::cdd::CddTransportConfig,
+    },
+    #[allow(dead_code)]
+    SendLinFrame {
+        channel: u8,
+        frame_id: u8,
+        length: u8,
+        checksum_type: LinChecksumType,
+        data: Vec<u8>,
     },
 }
 
@@ -630,6 +656,7 @@ pub struct SharedStats {
     next_script_message_subscriber_id: AtomicU64,
     pub measurement_start: Mutex<Option<Instant>>,
     pub tx_list: Mutex<ChannelTxList>,
+    pub lin_list: Mutex<ChannelLinList>,
     pub diagnostics: Mutex<DiagnosticsState>,
 }
 

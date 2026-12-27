@@ -24,6 +24,7 @@ mod cdd;
 mod dbc;
 mod export;
 mod filter;
+mod ldf;
 mod replay;
 mod session;
 mod state;
@@ -32,6 +33,7 @@ mod state;
 // 3. SIMULATION, AUTOMATION & VIRTUAL API
 // ============================================================================
 mod control_api;
+mod lin_generator;
 mod script_engine;
 mod tx_generator;
 
