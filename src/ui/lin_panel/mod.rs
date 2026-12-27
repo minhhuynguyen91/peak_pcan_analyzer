@@ -35,11 +35,13 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
     let channel1_title = channel_lin_title(1, can1_protocol);
     let channel2_title = channel_lin_title(2, can2_protocol);
 
+    // In render_lin_generator_window:
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_lin_generator"),
         egui::ViewportBuilder::default()
             .with_title("LIN Generator — Cyclic & Event TX (LIN channels)")
-            .with_inner_size([1220.0, 700.0]),
+            .with_inner_size([1340.0, 720.0])
+            .with_min_inner_size([960.0, 520.0]),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
 
@@ -50,32 +52,37 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
             }
 
             egui::CentralPanel::default().show(popup_ctx, |ui| {
-                // ── LDF file loader (collapsible) ─────────────────────────────────────
-                ui.collapsing("LDF database", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("LDF file:");
-                        if let Some(name) = &app.ldf_file_name {
-                            ui.label(name);
-                        } else {
-                            ui.label("(no LDF loaded)");
-                        }
-                        if ui.button("Load LDF file…").clicked() {
-                            if let Some(path) =
-                                rfd::FileDialog::new().add_filter("LDF", &["ldf"]).pick_file()
-                            {
-                                if let Err(err) = app.ldf_db.add_from_path(&path) {
-                                    app.stats.set_error(Some(format!("LDF load failed: {err}")));
+                // ── LDF file loader (framed bar) ─────────────────────────────────────
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.collapsing("LDF Database", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Loaded file:");
+                                if let Some(name) = &app.ldf_file_name {
+                                    ui.strong(name);
                                 } else {
-                                    app.ldf_file_name = app
-                                        .ldf_db
-                                        .loaded_file_name
-                                        .clone();
+                                    ui.weak("(no LDF loaded)");
                                 }
-                            }
-                        }
+                                ui.add_space(8.0);
+                                if ui.button("📂 Load LDF file…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("LDF", &["ldf"])
+                                        .pick_file()
+                                    {
+                                        if let Err(err) = app.ldf_db.add_from_path(&path) {
+                                            app.stats
+                                                .set_error(Some(format!("LDF load failed: {err}")));
+                                        } else {
+                                            app.ldf_file_name = app.ldf_db.loaded_file_name.clone();
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     });
-                });
-                ui.separator();
+
+                ui.add_space(4.0);
 
                 let Ok(mut lin_guard) = stats.lin_list.lock() else {
                     return;
@@ -84,7 +91,7 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                 let mut selected = lin_guard.selected_msg;
 
                 // ── TOP PANE: Channel LIN Tables ─────────────────────────────────────
-                let top_height = (ui.available_height() * 0.52).max(180.0);
+                let top_height = (ui.available_height() * 0.54).max(200.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), top_height),
                     egui::Layout::top_down(egui::Align::Min),
@@ -121,7 +128,9 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                 );
 
                 lin_guard.selected_msg = selected;
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 // ── BOTTOM PANE: LDF Signals OR Byte-by-Byte Raw Data Grid ──────────
                 if let Some((sel_ch, sel_idx)) = lin_guard.selected_msg {
@@ -132,14 +141,13 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.label(
-                            "Select a message row above to inspect LDF signals or edit raw bytes.",
-                        );
+                        ui.weak("Select a message row above to inspect LDF signals or edit raw bytes.");
                     });
                 }
             });
         },
     );
+
 }
 
 fn channel_lin_title(channel: u8, protocol: ChannelProtocol) -> String {
