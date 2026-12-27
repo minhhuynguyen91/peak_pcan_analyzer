@@ -13,6 +13,8 @@
     unused_parens
 )]
 #[cfg(target_os = "windows")]
+mod pcan_basic;
+#[cfg(target_os = "windows")]
 mod plin;
 mod isotp;
 mod worker;
