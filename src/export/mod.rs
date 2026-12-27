@@ -213,7 +213,7 @@ mod tests {
         let frame =
             TraceFrame::new_can_frame(1.25, 2, 0x1ABCDE, true, true, false, vec![0x11, 0x22, 0x33]);
         let mut output = Vec::new();
-        write_asc(&mut output, &[frame]).unwrap();
+        write_asc(&mut output, &[frame], &DbcDatabase::default(), &DbcDatabase::default()).unwrap();
 
         let report =
             crate::replay::parse_trace_text(std::str::from_utf8(&output).unwrap(), "asc").unwrap();

@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
+use crate::arxml::ArxmlDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
@@ -60,7 +61,10 @@ pub struct TraceUiState {
     pub show_console_window: bool,
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
+    pub arxml_can1: ArxmlDatabase,
+    pub arxml_can2: ArxmlDatabase,
     pub dbc_error: Option<String>,
+    pub arxml_error: Option<String>,
     pub ldf_can1: LdfDatabase,
     pub ldf_can2: LdfDatabase,
     pub ldf_error: Option<String>,
@@ -84,7 +88,10 @@ impl Default for TraceUiState {
             show_console_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
+            arxml_can1: ArxmlDatabase::default(),
+            arxml_can2: ArxmlDatabase::default(),
             dbc_error: None,
+            arxml_error: None,
             ldf_can1: LdfDatabase::default(),
             ldf_can2: LdfDatabase::default(),
             ldf_error: None,
