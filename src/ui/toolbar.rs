@@ -276,37 +276,38 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
 
     ui.separator();
 
-    // 2. CHANNEL A & CHANNEL B HARDWARE CARDS (Separated by breakline)
-    ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
-        render_channel_card(
-            ui,
-            card_bg,
-            card_stroke,
-            "Ch A",
-            &mut app.can1_enabled,
-            &mut app.can1_protocol,
-            &mut app.can1_bitrate,
-            &mut app.lin1_bitrate,
-            "channel1_protocol",
-            "can1_baud",
-            "lin1_baud",
-        );
-
-        ui.separator();
-
-        render_channel_card(
-            ui,
-            card_bg,
-            card_stroke,
-            "Ch B",
-            &mut app.can2_enabled,
-            &mut app.can2_protocol,
-            &mut app.can2_bitrate,
-            &mut app.lin2_bitrate,
-            "channel2_protocol",
-            "can2_baud",
-            "lin2_baud",
-        );
+    // 2. CHANNEL A & CHANNEL B HARDWARE CARDS (stacked horizontally)
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
+            render_channel_card(
+                ui,
+                card_bg,
+                card_stroke,
+                "Ch A",
+                &mut app.can1_enabled,
+                &mut app.can1_protocol,
+                &mut app.can1_bitrate,
+                &mut app.lin1_bitrate,
+                "channel1_protocol",
+                "can1_baud",
+                "lin1_baud",
+            );
+        });
+        ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
+            render_channel_card(
+                ui,
+                card_bg,
+                card_stroke,
+                "Ch B",
+                &mut app.can2_enabled,
+                &mut app.can2_protocol,
+                &mut app.can2_bitrate,
+                &mut app.lin2_bitrate,
+                "channel2_protocol",
+                "can2_baud",
+                "lin2_baud",
+            );
+        });
     });
 }
 

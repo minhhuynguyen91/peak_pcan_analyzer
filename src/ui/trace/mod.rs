@@ -95,114 +95,135 @@ fn render_launcher_bar(
     ldf2_name: Option<&str>,
     ui: &mut egui::Ui,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
 
-        // Group 1: CAN Channel Trace Windows
-        render_group_box(ui, "Trace channels", |ui| {
-            render_channel_toggle(
-                ui,
-                1,
-                app.can1_protocol,
-                show_can1,
-                dbc1_name,
-                ldf1_name,
-                &app.trace_ui,
-            );
-            ui.separator();
-            render_channel_toggle(
-                ui,
-                2,
-                app.can2_protocol,
-                show_can2,
-                dbc2_name,
-                ldf2_name,
-                &app.trace_ui,
-            );
-        });
+        // Row 1: Trace channels & Tools
+        ui.horizontal_wrapped(|ui| {
+            render_group_box(ui, "Trace channels", |ui| {
+                render_channel_toggle(
+                    ui, 1, app.can1_protocol, show_can1, dbc1_name, ldf1_name, &app.trace_ui,
+                );
+                render_channel_toggle(
+                    ui, 2, app.can2_protocol, show_can2, dbc2_name, ldf2_name, &app.trace_ui,
+                );
+            });
 
-        // Group 2: Analysis & Simulation Tools
-        render_group_box(ui, "Tools", |ui| {
-            if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
-                ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
-            }
-            if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
-                ui.toggle_value(&mut lin_guard.show_lin_window, "🔌 LIN Generator (IG)");
-            }
-            if let Ok(mut script) = app.script.lock() {
-                ui.toggle_value(&mut script.show_window, "🐍 Python Script");
-            }
-            if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
-                ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");
-            }
-            let (mut show_console, err_count) = {
-                let show = app.trace_ui.lock().unwrap().show_console_window;
-                let errs = app
-                    .stats
-                    .console_logs
-                    .lock()
-                    .map(|logs| {
-                        logs.iter()
-                            .filter(|e| {
-                                matches!(
-                                    e.kind,
-                                    crate::state::ConsoleLogKind::CanRxErr
-                                        | crate::state::ConsoleLogKind::CanTxErr
-                                )
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                (show, errs)
-            };
-            let console_label = if err_count > 0 {
-                RichText::new(format!("🖥 Console Log ({err_count} Err)"))
-                    .color(AppColors::STOP_CORAL)
-                    .strong()
-            } else {
-                RichText::new("🖥 Console Log")
-            };
-            if ui.toggle_value(&mut show_console, console_label).changed() {
-                app.trace_ui.lock().unwrap().show_console_window = show_console;
-            }
-            if ui.button("📈 Add Graph").clicked() {
-                if let Ok(mut trace_guard) = app.trace_ui.lock() {
-                    graph::add_graph_window(&mut trace_guard);
+            render_group_box(ui, "Tools", |ui| {
+                if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
+                    ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Generator (IG)");
                 }
-            }
+                if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
+                    ui.toggle_value(&mut lin_guard.show_lin_window, "🔌 LIN Generator (IG)");
+                }
+                if let Ok(mut script) = app.script.lock() {
+                    ui.toggle_value(&mut script.show_window, "🐍 Python Script");
+                }
+                if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
+                    ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");
+                }
+                let (mut show_console, err_count) = {
+                    let show = app.trace_ui.lock().unwrap().show_console_window;
+                    let errs = app
+                        .stats
+                        .console_logs
+                        .lock()
+                        .map(|logs| {
+                            logs.iter()
+                                .filter(|e| {
+                                    matches!(
+                                        e.kind,
+                                        crate::state::ConsoleLogKind::CanRxErr
+                                            | crate::state::ConsoleLogKind::CanTxErr
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (show, errs)
+                };
+                let console_label = if err_count > 0 {
+                    RichText::new(format!("🖥 Console Log ({err_count} Err)"))
+                        .color(AppColors::STOP_CORAL)
+                        .strong()
+                } else {
+                    RichText::new("🖥 Console Log")
+                };
+                if ui.toggle_value(&mut show_console, console_label).changed() {
+                    app.trace_ui.lock().unwrap().show_console_window = show_console;
+                }
+                if ui.button("📈 Add Graph").clicked() {
+                    if let Ok(mut trace_guard) = app.trace_ui.lock() {
+                        graph::add_graph_window(&mut trace_guard);
+                    }
+                }
+            });
         });
 
+        // Row 2: Actions (normal left-to-right, compact height)
+        ui.horizontal(|ui| {
         // Group 3: Global Trace Actions
-        render_group_box(ui, "Actions", |ui| {
-            if ui.button("💾 Export Combined").clicked() {
-                toolbar::export_combined_traces(&app.stats, &app.trace_ui);
-            }
-            if ui.button("🗑 Clear All").clicked() {
-                clear_all_traces(&app.stats, &app.trace_ui);
-            }
+            render_group_box(ui, "Actions", |ui| {
+                if ui.button("💾 Export Combined").clicked() {
+                    toolbar::export_combined_traces(&app.stats, &app.trace_ui);
+                }
+
+                let confirm_id = ui.make_persistent_id("confirm_clear_all_traces");
+                let is_confirming = ui.memory(|mem| mem.data.get_temp::<bool>(confirm_id).unwrap_or(false));
+
+                if is_confirming {
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("⚠ Confirm Clear?")
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(AppColors::STOP_CORAL);
+
+                    if ui.add(confirm_btn).clicked() {
+                        clear_all_traces(&app.stats, &app.trace_ui);
+                        ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
+                    }
+
+                    if ui.button("X").on_hover_text("Cancel").clicked() {
+                        ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
+                    }
+                } else {
+                    let clear_label = RichText::new("🗑 Clear All").color(AppColors::STOP_CORAL);
+                    if ui.button(clear_label).clicked() {
+                        ui.memory_mut(|mem| mem.data.insert_temp(confirm_id, true));
+                    }
+                }
+            });
+
         });
     });
 }
 
+
+
 /// Renders a subtle bordered container with a muted header label to visually group controls.
 fn render_group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let border_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let visuals = ui.visuals();
     egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::symmetric(8, 5))
+        .fill(visuals.faint_bg_color) // Subtle card background contrast
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .corner_radius(6.0)
-        .stroke(Stroke::new(1.0_f32, border_color)) // <-- Đổi 1.0 thành 1.0_f32
+        .stroke(Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
-                    RichText::new(format!("{title}:"))
-                        .small()
+                    RichText::new(title.to_uppercase()) // Cleaner badge-style header
+                        .size(10.5)
                         .strong()
                         .color(AppColors::TEXT_MUTED),
                 );
+                ui.add_space(2.0);
                 add_contents(ui);
             });
         });
 }
+
 
 
 fn render_channel_toggle(
@@ -268,27 +289,42 @@ fn clear_all_traces(stats: &SharedStats, trace_ui: &Mutex<TraceUiState>) {
 fn render_popup_hint(ui: &mut egui::Ui) {
     ui.separator();
     ui.vertical_centered(|ui| {
-        ui.add_space(40.0);
+        ui.add_space(60.0);
+        ui.label(
+            RichText::new("PCAN Pro FD Analysis")
+                .strong()
+                .size(26.0)
+                .color(AppColors::RX_BADGE),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Multi-Window Trace & Analysis Workspace")
+                .size(15.0)
+                .color(AppColors::TEXT_MUTED),
+        );
+        ui.add_space(20.0);
         egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::symmetric(20, 14))
-            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(28, 18))
+            .corner_radius(12.0)
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Multi-Window Trace & Analysis Workspace")
-                            .strong()
-                            .size(14.0),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
                         RichText::new(
-                            "Channel traces, signal graphs, TX Generator, Python Sequencer, and Diagnostics (CDD) open as separate OS popup windows.\n\
+                            "Open a channel trace, signal graph, TX Generator, Python Sequencer, or Diagnostics (CDD)\n\
+                            from the launcher bar above. Each opens as its own OS popup window.\n\
                             Load an independent .dbc file directly inside each CAN trace window.",
                         )
                         .color(AppColors::TEXT_MUTED),
                     );
                 });
             });
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Tip: toggle a channel above to start capturing frames.")
+                .small()
+                .italics()
+                .color(AppColors::TEXT_MUTED),
+        );
     });
 }
 
