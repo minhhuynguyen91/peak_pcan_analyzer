@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::cdd::{CddDatabase, CddTransportConfig};
-use crate::filter::TraceFrame;
+use crate::filter::{TraceEventKind, TraceFrame};
 use crate::tx_generator::ChannelTxList;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -601,6 +601,21 @@ pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleLogKind {
+    ScriptPrint,
+    CanRxErr,
+    CanTxErr,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleLogEntry {
+    pub timestamp_sec: f64,
+    pub kind: ConsoleLogKind,
+    pub source: String,
+    pub message: String,
+}
+
 #[derive(Default)]
 pub struct SharedStats {
     pub is_running: AtomicBool,
@@ -610,6 +625,7 @@ pub struct SharedStats {
     pub can2_tx: AtomicU64,
     pub last_error: Mutex<Option<String>>,
     pub trace_frames: Mutex<Vec<TraceFrame>>,
+    pub console_logs: Mutex<Vec<ConsoleLogEntry>>,
     script_message_subscribers: Mutex<Vec<ScriptMessageSubscriber>>,
     next_script_message_subscriber_id: AtomicU64,
     pub measurement_start: Mutex<Option<Instant>>,
@@ -636,11 +652,50 @@ impl SharedStats {
         }
     }
     pub fn push_trace(&self, frame: TraceFrame) {
+        if frame.kind == TraceEventKind::CanError {
+            let (kind, dir_label) = if frame.is_rx {
+                (ConsoleLogKind::CanRxErr, "RxErr")
+            } else {
+                (ConsoleLogKind::CanTxErr, "TxErr")
+            };
+            let message = frame
+                .error_detail
+                .as_ref()
+                .map(|err| {
+                    format!(
+                        "ECC: {}, {}, Position: {}",
+                        err.ecc, err.code, err.position
+                    )
+                })
+                .unwrap_or_else(|| "CAN Bus Error".to_string());
+            self.push_console_log(ConsoleLogEntry {
+                timestamp_sec: frame.timestamp_sec,
+                kind,
+                source: format!("CAN {} ({dir_label})", frame.channel),
+                message,
+            });
+        }
+
         if let Ok(mut trace) = self.trace_frames.lock() {
             if trace.len() >= 50_000 {
                 trace.remove(0);
             }
             trace.push(frame);
+        }
+    }
+
+    pub fn push_console_log(&self, entry: ConsoleLogEntry) {
+        if let Ok(mut logs) = self.console_logs.lock() {
+            if logs.len() >= 5_000 {
+                logs.remove(0);
+            }
+            logs.push(entry);
+        }
+    }
+
+    pub fn clear_console_logs(&self) {
+        if let Ok(mut logs) = self.console_logs.lock() {
+            logs.clear();
         }
     }
 
@@ -903,5 +958,47 @@ mod tests {
                 "Custom".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn push_trace_can_error_logs_tx_err_and_rx_err_to_console() {
+        use crate::filter::CanErrorDetail;
+
+        let stats = SharedStats::default();
+        stats.push_trace(TraceFrame::new_error(
+            1.25,
+            1,
+            true,
+            CanErrorDetail {
+                ecc: "0x01".to_string(),
+                code: "Bit Error".to_string(),
+                position: "Data".to_string(),
+                related_id: None,
+                related_dlc: None,
+                related_data: None,
+            },
+        ));
+        stats.push_trace(TraceFrame::new_error(
+            2.5,
+            2,
+            false,
+            CanErrorDetail {
+                ecc: "0x02".to_string(),
+                code: "Stuff Error".to_string(),
+                position: "Arbitration".to_string(),
+                related_id: None,
+                related_dlc: None,
+                related_data: None,
+            },
+        ));
+
+        let logs = stats.console_logs.lock().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].kind, ConsoleLogKind::CanRxErr);
+        assert_eq!(logs[0].source, "CAN 1 (RxErr)");
+        assert!(logs[0].message.contains("Bit Error"));
+        assert_eq!(logs[1].kind, ConsoleLogKind::CanTxErr);
+        assert_eq!(logs[1].source, "CAN 2 (TxErr)");
+        assert!(logs[1].message.contains("Stuff Error"));
     }
 }

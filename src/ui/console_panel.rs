@@ -1,0 +1,184 @@
+use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, RichText};
+
+use super::theme::{self, AppColors};
+use super::{PcanProFdApp, TraceUiState};
+use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats};
+
+#[derive(Clone)]
+struct ConsoleFilterState {
+    show_script_print: bool,
+    show_can_errors: bool,
+    search: String,
+}
+
+impl Default for ConsoleFilterState {
+    fn default() -> Self {
+        Self {
+            show_script_print: true,
+            show_can_errors: true,
+            search: String::new(),
+        }
+    }
+}
+
+pub fn render_console_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
+    let (show_console, dark_mode) = {
+        let guard = app.trace_ui.lock().unwrap();
+        (guard.show_console_window, guard.dark_mode)
+    };
+
+    if !show_console {
+        return;
+    }
+
+    let stats = Arc::clone(&app.stats);
+    let trace_ui = Arc::clone(&app.trace_ui);
+
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("popup_console_log"),
+        egui::ViewportBuilder::default()
+            .with_title("Console Log — Script Print & CAN Errors")
+            .with_inner_size([760.0, 420.0]),
+        move |popup_ctx, _class| {
+            theme::apply_theme(popup_ctx, dark_mode);
+            if stats.is_running.load(Ordering::Relaxed) {
+                popup_ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            if popup_ctx.input(|i| i.viewport().close_requested()) {
+                trace_ui.lock().unwrap().show_console_window = false;
+            }
+            render_console_contents(&stats, &trace_ui, popup_ctx);
+        },
+    );
+}
+
+fn render_console_contents(
+    stats: &SharedStats,
+    _trace_ui: &Mutex<TraceUiState>,
+    ctx: &egui::Context,
+) {
+    let filter_id = egui::Id::new("console_log_filter_state");
+    let mut filter = ctx
+        .data(|d| d.get_temp::<ConsoleFilterState>(filter_id))
+        .unwrap_or_default();
+
+    egui::TopBottomPanel::top("console_log_toolbar").show(ctx, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut filter.show_script_print, "🐍 Script print()");
+            ui.checkbox(&mut filter.show_can_errors, "⚠ CAN TxErr / RxErr");
+
+            ui.separator();
+
+            ui.label("🔍");
+            ui.add(
+                egui::TextEdit::singleline(&mut filter.search)
+                    .hint_text("Filter console...")
+                    .desired_width(180.0),
+            );
+            if !filter.search.is_empty() && ui.small_button("✖").clicked() {
+                filter.search.clear();
+            }
+
+            ui.separator();
+
+            if ui.button("🗑 Clear").clicked() {
+                stats.clear_console_logs();
+            }
+        });
+        ui.add_space(4.0);
+    });
+
+    ctx.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        let entries: Vec<ConsoleLogEntry> = stats
+            .console_logs
+            .lock()
+            .map(|logs| logs.clone())
+            .unwrap_or_default();
+
+        let query = filter.search.trim().to_ascii_lowercase();
+        let filtered: Vec<&ConsoleLogEntry> = entries
+            .iter()
+            .filter(|entry| match entry.kind {
+                ConsoleLogKind::ScriptPrint => filter.show_script_print,
+                ConsoleLogKind::CanRxErr | ConsoleLogKind::CanTxErr => filter.show_can_errors,
+            })
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                entry.source.to_ascii_lowercase().contains(&query)
+                    || entry.message.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(36.0);
+                ui.label(
+                    RichText::new("No console log entries yet.")
+                        .color(AppColors::TEXT_MUTED)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Python print(...) output and CAN TxErr/RxErr notifications will appear here.")
+                        .small()
+                        .color(AppColors::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("console_log_scroll")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for entry in filtered {
+                    render_log_row(entry, ui);
+                }
+            });
+    });
+}
+
+fn render_log_row(entry: &ConsoleLogEntry, ui: &mut egui::Ui) {
+    let (badge, color) = match entry.kind {
+        ConsoleLogKind::ScriptPrint => ("[PRINT]", AppColors::DBC_NAME),
+        ConsoleLogKind::CanRxErr => ("[RxErr]", AppColors::STOP_CORAL),
+        ConsoleLogKind::CanTxErr => ("[TxErr]", AppColors::STOP_CORAL),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("[{:>8.4}s]", entry.timestamp_sec))
+                .monospace()
+                .color(AppColors::TIMESTAMP),
+        );
+        ui.label(RichText::new(badge).monospace().strong().color(color));
+        ui.label(
+            RichText::new(format!("{}:", entry.source))
+                .monospace()
+                .strong()
+                .color(if entry.kind == ConsoleLogKind::ScriptPrint {
+                    AppColors::TEXT_MUTED
+                } else {
+                    color
+                }),
+        );
+        ui.label(
+            RichText::new(&entry.message)
+                .monospace()
+                .color(if entry.kind == ConsoleLogKind::ScriptPrint {
+                    AppColors::TEXT_PRIMARY
+                } else {
+                    Color32::from_rgb(255, 190, 190)
+                }),
+        );
+    });
+}

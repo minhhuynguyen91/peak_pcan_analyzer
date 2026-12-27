@@ -124,6 +124,36 @@ fn render_launcher_bar(
             if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
                 ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics (CDD)");
             }
+            let (mut show_console, err_count) = {
+                let show = app.trace_ui.lock().unwrap().show_console_window;
+                let errs = app
+                    .stats
+                    .console_logs
+                    .lock()
+                    .map(|logs| {
+                        logs.iter()
+                            .filter(|e| {
+                                matches!(
+                                    e.kind,
+                                    crate::state::ConsoleLogKind::CanRxErr
+                                        | crate::state::ConsoleLogKind::CanTxErr
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (show, errs)
+            };
+            let console_label = if err_count > 0 {
+                RichText::new(format!("🖥 Console Log ({err_count} Err)"))
+                    .color(AppColors::STOP_CORAL)
+                    .strong()
+            } else {
+                RichText::new("🖥 Console Log")
+            };
+            if ui.toggle_value(&mut show_console, console_label).changed() {
+                app.trace_ui.lock().unwrap().show_console_window = show_console;
+            }
             if ui.button("📈 Add Graph").clicked() {
                 if let Ok(mut trace_guard) = app.trace_ui.lock() {
                     graph::add_graph_window(&mut trace_guard);

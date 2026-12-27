@@ -1,4 +1,5 @@
 mod cdd_panel;
+mod console_panel;
 mod script_panel;
 mod statusbar;
 pub mod theme;
@@ -54,6 +55,7 @@ pub struct TraceUiState {
     pub filter_can2: AnalysisFilter,
     pub show_can1_window: bool,
     pub show_can2_window: bool,
+    pub show_console_window: bool,
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
@@ -74,6 +76,7 @@ impl Default for TraceUiState {
             filter_can2: AnalysisFilter::default(),
             show_can1_window: false,
             show_can2_window: false,
+            show_console_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
@@ -168,5 +171,6 @@ impl eframe::App for PcanProFdApp {
         tx_panel::render_tx_generator_window(self, ctx);
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
+        console_panel::render_console_window(self, ctx);
     }
 }

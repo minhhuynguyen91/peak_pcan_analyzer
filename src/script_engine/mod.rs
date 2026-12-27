@@ -25,7 +25,7 @@ use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop,
 use isotp::ISOTP_DEFAULT_RX_TIMEOUT_MS;
 pub(crate) use isotp::{receive_isotp_payload, request_isotp_payload, send_isotp_payload};
 
-use crate::state::{SharedStats, WorkerCommand};
+use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats, WorkerCommand};
 
 const DEFAULT_SCRIPT_CODE: &str = r#"# Python Test Script for CAN 1 & CAN 2
 # Standard library examples: import json, struct, time, math
@@ -116,6 +116,7 @@ impl ScriptEntry {
                     Rc::new(RefCell::new(Vec::new()));
 
                 register_can_globals(vm, &scope, &cmd_tx, &stats, &stop_flag, &callback_active);
+                register_print_global(vm, &scope, &script_name, &stats);
 
                 let message_class =
                     match register_bus_module(vm, &scope, &callbacks, &stats, &stop_flag) {
@@ -314,6 +315,39 @@ fn register_can_globals(
             )
             .unwrap();
     }
+}
+
+fn register_print_global(
+    vm: &VirtualMachine,
+    scope: &vm::scope::Scope,
+    script_name: &str,
+    stats: &Arc<SharedStats>,
+) {
+    let stats = Arc::clone(stats);
+    let source = script_name.to_string();
+    let print_fn = vm.new_function(
+        "print",
+        move |args: vm::function::FuncArgs, vm: &VirtualMachine| -> vm::PyResult<()> {
+            let sep = match args.kwargs.get("sep") {
+                Some(val) if !vm.is_none(val) => val.str(vm)?.to_string(),
+                _ => " ".to_string(),
+            };
+            let mut parts = Vec::with_capacity(args.args.len());
+            for arg in args.args {
+                parts.push(arg.str(vm)?.to_string());
+            }
+            stats.push_console_log(ConsoleLogEntry {
+                timestamp_sec: stats.elapsed_sec(),
+                kind: ConsoleLogKind::ScriptPrint,
+                source: source.clone(),
+                message: parts.join(&sep),
+            });
+            Ok(())
+        },
+    );
+    let print_obj: PyObjectRef = print_fn.into();
+    let _ = vm.builtins.set_attr("print", print_obj.clone(), vm);
+    let _ = scope.globals.set_item("print", print_obj, vm);
 }
 
 fn register_sleep_global(
@@ -742,5 +776,28 @@ assert on_invalid_id == -1
         script.start(cmd_tx, Arc::new(SharedStats::default()));
 
         wait_for_status(&script, "Finished successfully");
+    }
+
+    #[test]
+    fn print_command_records_output_in_console_logs() {
+        let script = ScriptEntry::new(
+            "print_test.py",
+            None,
+            r#"
+print("hello", 123, sep="-")
+print("line two")
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(cmd_tx, Arc::clone(&stats));
+
+        wait_for_status(&script, "Finished successfully");
+        let logs = stats.console_logs.lock().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].kind, ConsoleLogKind::ScriptPrint);
+        assert_eq!(logs[0].source, "print_test.py");
+        assert_eq!(logs[0].message, "hello-123");
+        assert_eq!(logs[1].message, "line two");
     }
 }
