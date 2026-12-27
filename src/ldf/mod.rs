@@ -297,6 +297,7 @@ fn take_number(s: &str) -> String {
 
 /// Extracts an unsigned integer value from `buffer` starting at `start_bit`
 /// with `length` bits, honoring `is_big_endian` byte order.
+#[allow(dead_code)]
 pub fn extract_signal_bits(buffer: &[u8], start_bit: u64, length: u64, is_big_endian: bool) -> u64 {
     if length == 0 || length > 64 {
         return 0;

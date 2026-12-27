@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText};
 
 use super::table::collect_channel_frames;
 use crate::dbc::DbcDatabase;
+use crate::arxml::ArxmlDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::state::ChannelProtocol;
@@ -20,8 +21,10 @@ pub(super) fn render_popup_toolbar(
     protocol: ChannelProtocol,
     filter: &mut AnalysisFilter,
     dbc: &mut DbcDatabase,
+    arxml_db: &mut ArxmlDatabase,
     ldf_db: &mut LdfDatabase,
     dbc_error: &mut Option<String>,
+    arxml_error: &mut Option<String>,
     ldf_error: &mut Option<String>,
     expanded_rows: &mut HashSet<(u8, usize)>,
     paused: &mut bool,
@@ -61,8 +64,8 @@ pub(super) fn render_popup_toolbar(
         ui.separator();
 
         if protocol == ChannelProtocol::Can {
-            if ui.button(format!("➕ Add CAN {channel} DBC")).clicked() {
-                load_dbc_with_dialog(channel, dbc, dbc_error);
+            if ui.button(format!("➕ Add CAN {channel} DB")).clicked() {
+                load_can_db_with_dialog(channel, dbc, arxml_db, dbc_error, arxml_error);
             }
 
             if !dbc.loaded_file_paths.is_empty() {
@@ -80,6 +83,26 @@ pub(super) fn render_popup_toolbar(
             } else {
                 ui.label(
                     RichText::new("No DBC")
+                        .color(AppColors::TEXT_MUTED)
+                        .italics(),
+                );
+            }
+
+            if !arxml_db.loaded_file_paths.is_empty() {
+                ui.label(
+                    RichText::new(format!("📄 {} ARXML(s)", arxml_db.loaded_file_paths.len()))
+                        .color(AppColors::DBC_NAME),
+                )
+                .on_hover_text(
+                    arxml_db.loaded_file_paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No ARXML")
                         .color(AppColors::TEXT_MUTED)
                         .italics(),
                 );
@@ -188,31 +211,6 @@ fn export_channel_traces(
     }
 }
 
-fn load_dbc_with_dialog(channel: u8, dbc: &mut DbcDatabase, dbc_error: &mut Option<String>) {
-    let Some(paths) = rfd::FileDialog::new()
-        .add_filter("Vector DBC", &["dbc"])
-        .pick_files()
-    else {
-        return;
-    };
-
-    let mut errors = Vec::new();
-    for path in paths {
-        match dbc.add_from_path(&path) {
-            Ok(_) => {}
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
-        }
-    }
-    *dbc_error = if errors.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "CAN {channel} DBC load errors:\n{}",
-            errors.join("\n")
-        ))
-    }
-}
-
 fn load_ldf_with_dialog(channel: u8, ldf_db: &mut LdfDatabase, ldf_error: &mut Option<String>) {
     let Some(paths) = rfd::FileDialog::new()
         .add_filter("LIN Description File", &["ldf"])
@@ -236,6 +234,49 @@ fn load_ldf_with_dialog(channel: u8, ldf_db: &mut LdfDatabase, ldf_error: &mut O
             errors.join("\n")
         ))
     }
+}
+
+fn load_can_db_with_dialog(
+    channel: u8,
+    dbc: &mut DbcDatabase,
+    arxml_db: &mut ArxmlDatabase,
+    dbc_error: &mut Option<String>,
+    arxml_error: &mut Option<String>,
+) {
+    let Some(paths) = rfd::FileDialog::new()
+        .add_filter("Database Files", &["dbc", "arxml"])
+        .pick_files()
+    else {
+        return;
+    };
+
+    let mut dbc_errors = Vec::new();
+    let mut arxml_errors = Vec::new();
+    for path in paths {
+        match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) {
+            Some(ext) if ext == "dbc" => {
+                if let Err(error) = dbc.add_from_path(&path) {
+                    dbc_errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+            Some(ext) if ext == "arxml" => {
+                if let Err(error) = arxml_db.add_from_path(&path) {
+                    arxml_errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+            _ => {}
+        }
+    }
+    *dbc_error = if dbc_errors.is_empty() {
+        None
+    } else {
+        Some(format!("CAN {channel} DBC load errors:\n{}", dbc_errors.join("\n")))
+    };
+    *arxml_error = if arxml_errors.is_empty() {
+        None
+    } else {
+        Some(format!("CAN {channel} ARXML load errors:\n{}", arxml_errors.join("\n")))
+    };
 }
 
 fn pick_export_path(default_file_name: &str) -> Option<(PathBuf, ExportFormat)> {

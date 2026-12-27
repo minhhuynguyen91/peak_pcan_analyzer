@@ -383,10 +383,13 @@ fn render_popup_contents(
         filter_can2,
         dbc_can1,
         dbc_can2,
+        arxml_can1,
+        arxml_can2,
         ldf_can1,
         ldf_can2,
         dbc_error,
         ldf_error,
+        arxml_error,
         expanded_rows,
         paused_can1,
         paused_can2,
@@ -395,10 +398,11 @@ fn render_popup_contents(
         ..
     } = &mut *ui_guard;
 
-    let (filter, dbc, ldf_db, paused, paused_frames) = if channel == 1 {
+    let (filter, dbc, arxml_db, ldf_db, paused, paused_frames) = if channel == 1 {
         (
             filter_can1,
             dbc_can1,
+            arxml_can1,
             ldf_can1,
             paused_can1,
             paused_frames_can1,
@@ -407,6 +411,7 @@ fn render_popup_contents(
         (
             filter_can2,
             dbc_can2,
+            arxml_can2,
             ldf_can2,
             paused_can2,
             paused_frames_can2,
@@ -419,9 +424,11 @@ fn render_popup_contents(
             protocol,
             filter,
             dbc,
+            arxml_db,
             ldf_db,
             dbc_error,
             ldf_error,
+            arxml_error,
             expanded_rows,
             paused,
             paused_frames,
