@@ -210,6 +210,8 @@ fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFr
     let search_start = direction_index + 2;
     let search_end = fields.len().saturating_sub(4).min(direction_index + 6);
 
+    let mut fallback: Option<ReplayFrame> = None;
+
     for brs_idx in search_start..=search_end {
         let Some(brs_str) = fields.get(brs_idx) else { continue };
         let Some(esi_str) = fields.get(brs_idx + 1) else { continue };
@@ -238,7 +240,8 @@ fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFr
             continue;
         };
 
-        return Ok(ReplayFrame {
+        let is_well_formed = dlc == data_len as u8 && data.len() == dlc as usize;
+        let frame = ReplayFrame {
             timestamp_s,
             channel,
             id,
@@ -247,10 +250,17 @@ fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFr
             is_rx,
             dlc,
             data,
-        });
+        };
+
+        // Some exports include an extra flag before BRS/ESI. Prefer the layout
+        // where the DLC and data length agree, since that is the well-formed one.
+        if is_well_formed {
+            return Ok(frame);
+        }
+        fallback.get_or_insert(frame);
     }
 
-    Err("CAN-FD record has invalid DLC, data length, or payload".to_string())
+    fallback.ok_or_else(|| "CAN-FD record has invalid DLC, data length, or payload".to_string())
 }
 
 

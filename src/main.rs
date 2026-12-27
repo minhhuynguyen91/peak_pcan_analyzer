@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code, unused_imports)]
 
 // ============================================================================
 // 1. LIVE HARDWARE & BUS PROTOCOLS
@@ -11,7 +12,6 @@
     dead_code,
     unused_parens
 )]
-mod pcan_basic;
 #[cfg(target_os = "windows")]
 mod plin;
 mod isotp;
@@ -26,6 +26,7 @@ mod dbc;
 mod export;
 mod filter;
 mod ldf;
+mod lin;
 mod replay;
 mod session;
 mod state;
