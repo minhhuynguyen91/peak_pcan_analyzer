@@ -7,6 +7,7 @@ use crate::dbc::DbcDatabase;
 use crate::filter::{
     AnalysisFilter, CanErrorDetail, TraceDisplayMode, TraceEventKind, TraceFrame, TraceProtocol,
 };
+use crate::ldf::LdfDatabase;
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 
@@ -34,6 +35,7 @@ pub(super) fn render_channel_table(
     filter: &AnalysisFilter,
     stats: &SharedStats,
     dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
     paused_frames: Option<&[TraceFrame]>,
     expanded_rows: &mut HashSet<(u8, usize)>,
     ui: &mut egui::Ui,
@@ -53,6 +55,7 @@ pub(super) fn render_channel_table(
         channel,
         &display_frames,
         dbc,
+        ldf_db,
         paused_frames.is_some(),
         group_by_message,
         expanded_rows,
@@ -89,6 +92,7 @@ pub(super) fn render_channel_table(
                         paused_frames.is_some() || group_by_message,
                         *occurrences,
                         dbc,
+                        ldf_db,
                         expanded_rows,
                     );
                 }
@@ -157,6 +161,7 @@ fn build_display_rows<'a>(
     channel: u8,
     display_frames: &[DisplayFrame<'a>],
     dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
     paused: bool,
     group_by_message: bool,
     expanded_rows: &HashSet<(u8, usize)>,
@@ -167,9 +172,12 @@ fn build_display_rows<'a>(
         let frame = display_frame.frame;
         let is_error = frame.kind == TraceEventKind::CanError;
         let can_expand = is_error
-            || (frame.protocol == TraceProtocol::Can
+            || ((frame.protocol == TraceProtocol::Can
                 && (paused || group_by_message)
-                && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+                && dbc.lookup_name(frame.id, frame.is_extended).is_some())
+                || (frame.protocol == TraceProtocol::Lin
+                    && (paused || group_by_message)
+                    && ldf_db.frame(frame.id as u8).is_some()));
         let is_expanded = can_expand && expanded_rows.contains(&(channel, idx));
         rows.push(DisplayRow::Main {
             frame_idx: idx,
@@ -183,20 +191,35 @@ fn build_display_rows<'a>(
                 push_error_detail_rows(&mut rows, err);
             }
         } else if is_expanded {
-            if let Some(signals) =
-                dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data)
-            {
-                if signals.is_empty() {
-                    rows.push(DisplayRow::Detail {
-                        key: "Signals".to_string(),
-                        value: "No decodable signals".to_string(),
-                    });
-                } else {
-                    for signal in signals {
+            if frame.protocol == TraceProtocol::Can {
+                if let Some(signals) =
+                    dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data)
+                {
+                    if signals.is_empty() {
                         rows.push(DisplayRow::Detail {
-                            key: signal.name,
-                            value: signal.value,
+                            key: "Signals".to_string(),
+                            value: "No decodable signals".to_string(),
                         });
+                    } else {
+                        for signal in signals {
+                            rows.push(DisplayRow::Detail {
+                                key: signal.name,
+                                value: signal.value,
+                            });
+                        }
+                    }
+                }
+            } else if frame.protocol == TraceProtocol::Lin {
+                if let Some(signals) = ldf_db.decode_signal_values(frame.id as u8, &frame.data) {
+                    if signals.is_empty() {
+                        rows.push(DisplayRow::Detail {
+                            key: "Signals".to_string(),
+                            value: "No decodable signals".to_string(),
+                        });
+                    } else {
+                        for (name, value) in signals {
+                            rows.push(DisplayRow::Detail { key: name, value });
+                        }
                     }
                 }
             }
@@ -272,6 +295,7 @@ fn render_main_row(
     can_expand_message: bool,
     occurrences: usize,
     dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
 ) {
     let is_err = frame.kind == TraceEventKind::CanError;
@@ -282,7 +306,10 @@ fn render_main_row(
             let can_expand = is_err
                 || (frame.protocol == TraceProtocol::Can
                     && can_expand_message
-                    && dbc.lookup_name(frame.id, frame.is_extended).is_some());
+                    && dbc.lookup_name(frame.id, frame.is_extended).is_some())
+                || (frame.protocol == TraceProtocol::Lin
+                    && can_expand_message
+                    && ldf_db.frame(frame.id as u8).is_some());
             if can_expand {
                 let arrow = if expanded { "▼" } else { "▶" };
                 if ui.small_button(arrow).clicked() {
@@ -338,7 +365,10 @@ fn render_main_row(
             let msg_name = if frame.protocol == TraceProtocol::Can {
                 dbc.lookup_name(frame.id, frame.is_extended).unwrap_or("-")
             } else {
-                "-"
+                ldf_db
+                    .frame(frame.id as u8)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("-")
             };
             let name_color = if msg_name == "-" {
                 AppColors::TEXT_MUTED

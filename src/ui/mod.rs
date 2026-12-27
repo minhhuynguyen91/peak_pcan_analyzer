@@ -1,5 +1,6 @@
 mod cdd_panel;
 mod console_panel;
+mod lin_panel;
 mod script_panel;
 mod statusbar;
 pub mod theme;
@@ -18,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
+use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -59,6 +61,9 @@ pub struct TraceUiState {
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub dbc_error: Option<String>,
+    pub ldf_can1: LdfDatabase,
+    pub ldf_can2: LdfDatabase,
+    pub ldf_error: Option<String>,
     pub dark_mode: bool,
     pub expanded_rows: HashSet<(u8, usize)>,
     pub paused_can1: bool,
@@ -80,6 +85,9 @@ impl Default for TraceUiState {
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             dbc_error: None,
+            ldf_can1: LdfDatabase::default(),
+            ldf_can2: LdfDatabase::default(),
+            ldf_error: None,
             dark_mode: true,
             expanded_rows: HashSet::new(),
             paused_can1: false,
@@ -118,6 +126,8 @@ pub struct PcanProFdApp {
     pub(crate) lin1_bitrate: u16,
     pub(crate) lin2_bitrate: u16,
     pub(crate) trace_ui: Arc<Mutex<TraceUiState>>,
+    pub(crate) ldf_db: crate::ldf::LdfDatabase,
+    pub(crate) ldf_file_name: Option<String>,
     pub(crate) dark_mode: bool,
     pub(crate) script: SharedScriptController,
     pub(crate) offline_mode: bool,
@@ -145,6 +155,8 @@ impl PcanProFdApp {
             lin1_bitrate: 19_200,
             lin2_bitrate: 19_200,
             trace_ui: Arc::new(Mutex::new(TraceUiState::default())),
+            ldf_db: crate::ldf::LdfDatabase::default(),
+            ldf_file_name: None,
             dark_mode: true,
             script,
             offline_mode: false,
@@ -169,6 +181,7 @@ impl eframe::App for PcanProFdApp {
         statusbar::render_statusbar(self, ctx, is_running);
         workspace::render_workspace(self, ctx);
         tx_panel::render_tx_generator_window(self, ctx);
+        lin_panel::render_lin_generator_window(self, ctx);
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
         console_panel::render_console_window(self, ctx);
