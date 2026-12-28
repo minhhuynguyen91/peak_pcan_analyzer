@@ -1,4 +1,5 @@
 mod console;
+mod dtc_view;
 mod service_tree;
 mod toolbar;
 
@@ -10,8 +11,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::theme;
 use super::PcanProFdApp;
+use crate::ui::theme::AppColors;
 use crate::state::{
-    normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagnosticsState, WorkerCommand,
+    normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagnosticsState, DiagTab,
+    WorkerCommand,
 };
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
@@ -64,7 +67,43 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             let can_send = is_running && channel_protocol == ChannelProtocol::Can;
             toolbar::render_top_bar(&mut diag, &stats, can1_protocol, can2_protocol, popup_ctx);
             service_tree::render_service_tree_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
-            console::render_console_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
+            egui::CentralPanel::default().show(popup_ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("View:").strong().small().color(AppColors::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt("diag_view_tab")
+                    .selected_text(match diag.diag_view_tab {
+                        DiagTab::Console => "Console",
+                        DiagTab::FaultMemory => "Fault Memory",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut diag.diag_view_tab,
+                            DiagTab::Console,
+                            "Console",
+                        );
+                        ui.selectable_value(
+                            &mut diag.diag_view_tab,
+                            DiagTab::FaultMemory,
+                            "Fault Memory",
+                        );
+                    });
+                ui.separator();
+                match diag.diag_view_tab {
+                    DiagTab::Console => {
+                        console::render_console_panel(&mut diag, is_running, &cmd_tx, ui)
+                    }
+                    DiagTab::FaultMemory => dtc_view::render_dtc_view(
+                        &mut diag,
+                        is_running,
+                        can_send,
+                        &cmd_tx,
+                        popup_ctx,
+                        ui,
+                        &stats,
+                    ),
+                }
+            });
         },
     );
 }

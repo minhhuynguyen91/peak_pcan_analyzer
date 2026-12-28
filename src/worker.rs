@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::state::{SharedStats, UdsLogEntry, WorkerCommand};
+use crate::cdd::CddDtcEntry;
+use crate::state::{ChannelDiagnosticsState, SharedStats, UdsLogEntry, WorkerCommand};
+use crate::uds_dtc::{j2012::format_dtc, parser_19::DtcInfoResponse, status_mask::DtcStatusMask};
 
 struct TesterPresentTransmission {
     channel: u8,
@@ -154,6 +157,12 @@ fn handle_rx_uds_check(
     let is_first_frame = !data.is_empty() && ((data[0] & 0xF0) == 0x10);
     if let Some(pdu) = isotp.on_rx_frame(data) {
         let (_is_pos, summary) = crate::isotp::decode_uds_response_summary(&pdu);
+        let is_clear = pdu.first() == Some(&0x54);
+        let parsed_dtcinfo = if pdu.first() == Some(&0x59) {
+            crate::uds_dtc::parser_19::parse_59_response(&pdu).ok()
+        } else {
+            None
+        };
         if let Ok(mut diag) = stats.diagnostics.lock() {
             if let Some(channel_diag) = diag.channel_state_mut(channel) {
                 channel_diag.record_response_feedback(&pdu);
@@ -166,6 +175,18 @@ fn handle_rx_uds_check(
                 pdu,
                 summary,
             });
+
+            if is_clear {
+                if let Some(channel_diag) = diag.channel_state_mut(channel) {
+                    channel_diag.dtc_state.dtcs.clear();
+                    channel_diag.dtc_state.last_updated = Some(Instant::now());
+                }
+            }
+            if let Some(parsed) = parsed_dtcinfo {
+                if let Some(channel_diag) = diag.channel_state_mut(channel) {
+                    apply_dtc_information_response(channel_diag, parsed);
+                }
+            }
         }
     }
 
@@ -179,6 +200,81 @@ fn handle_rx_uds_check(
         ))
     } else {
         None
+    }
+}
+
+fn build_dtc_record(
+    raw: u32,
+    status: u8,
+    cdd_entries: &HashMap<u32, CddDtcEntry>,
+) -> crate::state::DtcRecord {
+    let formatted = format_dtc(raw);
+    let cdd_entry = cdd_entries.get(&raw);
+    crate::state::DtcRecord {
+        raw_code: raw,
+        formatted_code: formatted.display,
+        ftb_description: formatted.ftb_description,
+        cdd_description: cdd_entry.map(|entry| entry.description.clone()),
+        status: DtcStatusMask(status),
+        snapshots: Vec::new(),
+        extended_data: Vec::new(),
+    }
+}
+
+fn apply_dtc_information_response(
+    channel: &mut ChannelDiagnosticsState,
+    parsed: DtcInfoResponse,
+) {
+    let now = Instant::now();
+    channel.dtc_state.last_updated = Some(now);
+    match parsed {
+        DtcInfoResponse::ReportDtcByStatusMask {
+            availability_mask,
+            entries,
+        }
+        | DtcInfoResponse::ReportSupportedDtc {
+            availability_mask,
+            entries,
+        } => {
+            channel.dtc_state.availability_mask = Some(availability_mask);
+            channel.dtc_state.dtcs = entries
+                .into_iter()
+                .map(|entry| {
+                    build_dtc_record(
+                        entry.raw,
+                        entry.status,
+                        &channel.dtc_state.cdd_dtc_entries,
+                    )
+                })
+                .collect();
+        }
+        DtcInfoResponse::ReportDtcSnapshotRecordByDtcNumber { raw, records, .. } => {
+            if let Some(record) = channel
+                .dtc_state
+                .dtcs
+                .iter_mut()
+                .find(|record| record.raw_code == raw)
+            {
+                record.snapshots.extend(records.into_iter().map(|snapshot| crate::state::DtcSnapshotRecord {
+                    record_number: snapshot.record_number,
+                    num_dids: snapshot.num_dids,
+                    data: snapshot.data,
+                }));
+            }
+        }
+        DtcInfoResponse::ReportExtendedDataRecordByDtcNumber { raw, records, .. } => {
+            if let Some(record) = channel
+                .dtc_state
+                .dtcs
+                .iter_mut()
+                .find(|record| record.raw_code == raw)
+            {
+                record.extended_data.extend(records.into_iter().map(|extended| crate::state::DtcExtendedRecord {
+                    record_number: extended.record_number,
+                    data: extended.data,
+                }));
+            }
+        }
     }
 }
 
@@ -1046,6 +1142,77 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 collect_due_tester_present(&stats, [false, false], &mut schedules, now).is_empty()
             );
             assert!(schedules[0].is_none());
+        }
+
+        #[test]
+        fn uds_59_response_populates_per_channel_dtc_state() {
+            let stats = SharedStats::default();
+            {
+                let mut diag = stats.diagnostics.lock().unwrap();
+                let channel = diag.channel_state_mut(1).unwrap();
+                channel.resp_id = 0x7E8;
+            }
+            let mut isotp = IsoTpReassembler::default();
+            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+            let mut frame = vec![0x07];
+            frame.extend_from_slice(&pdu);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            let state = diag.channel_state(1).unwrap();
+            assert_eq!(state.dtc_state.availability_mask, Some(0xFF));
+            assert_eq!(state.dtc_state.dtcs.len(), 1);
+            assert_eq!(state.dtc_state.dtcs[0].raw_code, 0x012313);
+            assert_eq!(state.dtc_state.dtcs[0].formatted_code, "P0123-13");
+            assert_eq!(state.dtc_state.dtcs[0].ftb_description, "Circuit Open");
+            assert!(state.dtc_state.dtcs[0].status.test_failed());
+            assert!(state.dtc_state.dtcs[0].status.confirmed_dtc());
+            assert!(!state.dtc_state.dtcs[0].status.pending_dtc());
+            assert!(state.dtc_state.dtcs[0].cdd_description.is_none());
+            assert!(state.dtc_state.last_updated.is_some());
+        }
+
+        #[test]
+        fn uds_54_response_clears_dtc_state() {
+            let stats = SharedStats::default();
+            {
+                let mut diag = stats.diagnostics.lock().unwrap();
+                let channel = diag.channel_state_mut(1).unwrap();
+                channel.resp_id = 0x7E8;
+            }
+            let mut isotp = IsoTpReassembler::default();
+            let present = [
+                0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09, 0x00, 0x10, 0x05, 0x04,
+            ];
+            let mut present_frame = vec![0x07];
+            present_frame.extend_from_slice(&present);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &present_frame, &mut isotp, &stats);
+            {
+                let diag = stats.diagnostics.lock().unwrap();
+                assert!(!diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+            }
+            let cleared = [0x54, 0xFF, 0xFF, 0xFF];
+            let mut cleared_frame = vec![0x04];
+            cleared_frame.extend_from_slice(&cleared);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &cleared_frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            let state = diag.channel_state(1).unwrap();
+            assert!(state.dtc_state.dtcs.is_empty());
+            assert!(state.dtc_state.last_updated.is_some());
+        }
+
+        #[test]
+        fn uds_response_on_wrong_response_id_is_ignored() {
+            let stats = SharedStats::default();
+            let mut isotp = IsoTpReassembler::default();
+            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+            let mut frame = vec![0x07];
+            frame.extend_from_slice(&pdu);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E9, &frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            assert!(diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
         }
     }
 }

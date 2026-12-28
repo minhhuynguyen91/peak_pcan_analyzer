@@ -12,13 +12,11 @@ pub(super) fn render_console_panel(
     diag: &mut DiagnosticsState,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
 ) {
-    egui::CentralPanel::default().show(ctx, |ui| {
-        render_request_composer(diag, is_running, cmd_tx, ui);
-        ui.separator();
-        render_console_log(&diag.log, ui);
-    });
+    render_request_composer(diag, is_running, cmd_tx, ui);
+    ui.separator();
+    render_console_log(&diag.log, ui);
 }
 
 fn render_request_composer(

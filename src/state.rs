@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{
@@ -8,10 +8,11 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use crate::cdd::{CddDatabase, CddTransportConfig};
+use crate::cdd::{CddDatabase, CddDtcEntry, CddTransportConfig};
 use crate::filter::{TraceEventKind, TraceFrame};
 use crate::lin_generator::ChannelLinList;
 use crate::tx_generator::ChannelTxList;
+use crate::uds_dtc::status_mask::DtcStatusMask;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +90,14 @@ impl LinChecksumType {
             Self::Enhanced => "Enhanced",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagTab {
+    #[default]
+    Console,
+    FaultMemory,
 }
 
 pub enum WorkerCommand {
@@ -185,6 +194,61 @@ pub struct UdsLogEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct DtcSnapshotRecord {
+    pub record_number: u8,
+    pub num_dids: u8,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DtcExtendedRecord {
+    pub record_number: u8,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DtcRecord {
+    pub raw_code: u32,
+    pub formatted_code: String,
+    pub ftb_description: String,
+    pub cdd_description: Option<String>,
+    pub status: DtcStatusMask,
+    pub snapshots: Vec<DtcSnapshotRecord>,
+    pub extended_data: Vec<DtcExtendedRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelDtcState {
+    pub availability_mask: Option<u8>,
+    pub filter_mask: u8,
+    pub dtcs: Vec<DtcRecord>,
+    pub selected_dtc: Option<u32>,
+    pub last_updated: Option<Instant>,
+    pub last_auto_read: Option<Instant>,
+    pub auto_refresh: bool,
+    pub show_clear_confirm: bool,
+    pub clear_confirm_safety: bool,
+    pub cdd_dtc_entries: HashMap<u32, CddDtcEntry>,
+}
+
+impl Default for ChannelDtcState {
+    fn default() -> Self {
+        Self {
+            availability_mask: None,
+            filter_mask: 0xFF,
+            dtcs: Vec::new(),
+            selected_dtc: None,
+            last_updated: None,
+            last_auto_read: None,
+            auto_refresh: false,
+            show_clear_confirm: false,
+            clear_confirm_safety: false,
+            cdd_dtc_entries: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CanMessage {
     pub id: u32,
     pub dlc: usize,
@@ -232,6 +296,8 @@ pub struct ChannelDiagnosticsState {
     pub custom_dataset_name: String,
     pub custom_dataset_category: String,
     pub custom_dataset_hex: String,
+    pub diag_view_tab: DiagTab,
+    pub dtc_state: ChannelDtcState,
 }
 
 impl ChannelDiagnosticsState {
@@ -263,6 +329,8 @@ impl ChannelDiagnosticsState {
             custom_dataset_name: String::new(),
             custom_dataset_category: "Custom".to_string(),
             custom_dataset_hex: String::new(),
+            diag_view_tab: DiagTab::Console,
+            dtc_state: ChannelDtcState::default(),
         }
     }
 }
@@ -384,6 +452,7 @@ impl ChannelDiagnosticsState {
         self.active_req_sid = None;
         self.active_service_idx = None;
         self.last_feedback = None;
+        self.dtc_state.cdd_dtc_entries = db.dtcs.clone();
     }
 
     pub fn clear_loaded_cdd(&mut self) {
@@ -405,6 +474,7 @@ impl ChannelDiagnosticsState {
         self.active_req_sid = None;
         self.active_service_idx = None;
         self.last_feedback = None;
+        self.dtc_state.cdd_dtc_entries.clear();
     }
 
     pub fn sync_ids_from_inputs(&mut self) {
@@ -1038,5 +1108,38 @@ mod tests {
         assert_eq!(logs[1].kind, ConsoleLogKind::CanTxErr);
         assert_eq!(logs[1].source, "CAN 2 (TxErr)");
         assert!(logs[1].message.contains("Stuff Error"));
+    }
+
+    #[test]
+    fn diag_tab_defaults_to_console() {
+        assert_eq!(DiagTab::default(), DiagTab::Console);
+    }
+
+    #[test]
+    fn dtc_state_default_filter_mask_is_all() {
+        let channel = ChannelDiagnosticsState::new(1);
+        assert_eq!(channel.dtc_state.filter_mask, 0xFF);
+        assert!(channel.dtc_state.dtcs.is_empty());
+        assert!(channel.dtc_state.selected_dtc.is_none());
+    }
+
+    #[test]
+    fn dtc_state_applies_and_clears_cdd_entries() {
+        let mut channel = ChannelDiagnosticsState::new(1);
+        channel.dtc_state.cdd_dtc_entries.insert(
+            0x012313,
+            CddDtcEntry {
+                dtc_number: 0x012313,
+                display_code: Some("P0123-13".to_string()),
+                description: "Oxygen sensor circuit open".to_string(),
+                snapshot_dids: vec![0xF190],
+            },
+        );
+        assert_eq!(
+            channel.dtc_state.cdd_dtc_entries.get(&0x012313).unwrap().description,
+            "Oxygen sensor circuit open"
+        );
+        channel.dtc_state.cdd_dtc_entries.clear();
+        assert!(channel.dtc_state.cdd_dtc_entries.is_empty());
     }
 }
