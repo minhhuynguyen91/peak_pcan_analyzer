@@ -32,6 +32,7 @@ mod lin;
 mod replay;
 mod session;
 mod state;
+mod uds_dtc;
 
 // ============================================================================
 // 3. SIMULATION, AUTOMATION & VIRTUAL API

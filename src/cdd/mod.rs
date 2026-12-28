@@ -69,9 +69,21 @@ pub struct CddDatabase {
     pub loaded_file_name: Option<String>,
     pub transport: CddTransportConfig,
     pub services: Vec<DiagServiceItem>,
+    pub dtcs: HashMap<u32, CddDtcEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CddDtcEntry {
+    pub dtc_number: u32,
+    pub display_code: Option<String>,
+    pub description: String,
+    pub snapshot_dids: Vec<u16>,
 }
 
 impl CddDatabase {
+    pub fn dtc_entry(&self, raw: u32) -> Option<&CddDtcEntry> {
+        self.dtcs.get(&raw)
+    }
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let xml = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read CDD file: {e}"))?;
@@ -266,11 +278,33 @@ impl CddDatabase {
                 description: "ClearDiagnosticInformation (All Groups)".to_string(),
             });
         }
+        // 5. Parse <DTC> entries inside <DTCS> / <FAULTMEMORY> blocks
+        let mut dtcs = HashMap::new();
+        for dtc_node in doc.descendants().filter(|n| n.has_tag_name("DTC")) {
+            let in_fault_block = dtc_node
+                .ancestors()
+                .any(|a| a.has_tag_name("DTCS") || a.has_tag_name("FAULTMEMORY"));
+            if !in_fault_block {
+                continue;
+            }
+            let Some(raw) = extract_dtc_number(&dtc_node) else {
+                continue;
+            };
+            let entry = CddDtcEntry {
+                dtc_number: raw,
+                display_code: extract_dtc_display_code(&dtc_node),
+                description: extract_dtc_description(&dtc_node),
+                snapshot_dids: extract_dtc_snapshot_dids(&dtc_node),
+            };
+            dtcs.insert(raw, entry);
+        }
+
         Ok(Self {
             loaded_file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
             loaded_file_path: Some(path.to_path_buf()),
             transport,
             services,
+            dtcs,
         })
     }
 }
@@ -353,6 +387,89 @@ fn parse_hex_or_dec(s: &str) -> Option<u32> {
     }
 }
 
+fn parse_u32_flex(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed
+            .parse::<u32>()
+            .ok()
+            .or_else(|| u32::from_str_radix(trimmed, 16).ok())
+    }
+}
+
+fn parse_u16_flex(text: &str) -> Option<u16> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed
+            .parse::<u16>()
+            .ok()
+            .or_else(|| u16::from_str_radix(trimmed, 16).ok())
+    }
+}
+
+fn node_inner_text(node: &roxmltree::Node) -> Option<String> {
+    node.descendants()
+        .find(|n| n.has_tag_name("TUV"))
+        .and_then(|n| n.text())
+        .or_else(|| node.text())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_dtc_number(node: &roxmltree::Node) -> Option<u32> {
+    let text = node
+        .attribute("dtcnumber")
+        .or_else(|| node.attribute("number"))
+        .or_else(|| {
+            node.descendants()
+                .find(|n| {
+                    n.has_tag_name("DTCNUMBER") || n.has_tag_name("DTCDISPLAYID")
+                })
+                .and_then(|n| n.text().map(|t| t.trim()))
+        });
+    let text = text?;
+    parse_u32_flex(text)
+}
+
+fn extract_dtc_display_code(node: &roxmltree::Node) -> Option<String> {
+    node.attribute("displaycode")
+        .map(|s| s.to_string())
+        .or_else(|| {
+            node.descendants()
+                .find(|n| n.has_tag_name("DISPLAYCODE"))
+                .and_then(|n| n.text().map(|t| t.trim().to_string()))
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_dtc_description(node: &roxmltree::Node) -> String {
+    for tag in ["QUAL", "NAME", "TEXT", "LONGNAME"] {
+        if let Some(text) = node
+            .children()
+            .find(|c| c.has_tag_name(tag))
+            .and_then(|c| node_inner_text(&c))
+        {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn extract_dtc_snapshot_dids(node: &roxmltree::Node) -> Vec<u16> {
+    node.children()
+        .filter(|c| c.has_tag_name("DID"))
+        .filter_map(|n| {
+            n.attribute("did")
+                .or_else(|| n.attribute("id"))
+                .and_then(|text| parse_u16_flex(text))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +485,77 @@ mod tests {
         assert_eq!(transport.req_can_id, 0x7E0);
         assert_eq!(transport.res_can_id, 0x7E8);
         assert_eq!(transport.func_can_id, 0x7DF);
+    }
+
+    #[test]
+    fn parses_dtc_entries_from_dtc_block() {
+        let xml = r#"<?xml version="1.0"?>
+<CDD>
+  <DTCS>
+    <DTC dtcnumber="0x012313" displaycode="P0123-13">
+      <NAME><TUV>Oxygen sensor circuit open</TUV></NAME>
+      <DID did="0xF190"/>
+    </DTC>
+    <DTC dtcnumber="0xC10087">
+      <QUAL><TUV>Lost communication with ECU</TUV></QUAL>
+      <LONGNAME><TUV>U0100 long description</TUV></LONGNAME>
+    </DTC>
+    <DTC dtcnumber="xyz">
+      <NAME><TUV>Invalid DTC</TUV></NAME>
+    </DTC>
+  </DTCS>
+</CDD>"#;
+        let path = std::env::temp_dir().join("pcan_uds_dtc_cdd_test_parse.xml");
+        std::fs::write(&path, xml).unwrap();
+        let db = CddDatabase::load_from_path(&path).unwrap();
+
+        let entry_012313 = db.dtc_entry(0x012313).unwrap();
+        assert_eq!(entry_012313.dtc_number, 0x012313);
+        assert_eq!(entry_012313.display_code.as_deref(), Some("P0123-13"));
+        assert_eq!(entry_012313.description, "Oxygen sensor circuit open");
+        assert_eq!(entry_012313.snapshot_dids, vec![0xF190]);
+
+        let entry_c10087 = db.dtc_entry(0xC10087).unwrap();
+        assert_eq!(entry_c10087.description, "Lost communication with ECU");
+        assert!(entry_c10087.display_code.is_none());
+        assert!(entry_c10087.snapshot_dids.is_empty());
+
+        assert!(db.dtc_entry(0xDEADBEEF).is_none());
+        assert_eq!(db.dtcs.len(), 2);
+    }
+
+    #[test]
+    fn parses_dtc_entries_from_fault_memory_block() {
+        let xml = r#"<?xml version="1.0"?>
+<CDD>
+  <FAULTMEMORY>
+    <DTC dtcnumber="0x412313">
+      <TEXT><TUV>Chassis fault example</TUV></TEXT>
+    </DTC>
+  </FAULTMEMORY>
+</CDD>"#;
+        let path = std::env::temp_dir().join("pcan_uds_dtc_cdd_test_faultmem.xml");
+        std::fs::write(&path, xml).unwrap();
+        let db = CddDatabase::load_from_path(&path).unwrap();
+
+        let entry = db.dtc_entry(0x412313).unwrap();
+        assert_eq!(entry.description, "Chassis fault example");
+        assert_eq!(db.dtcs.len(), 1);
+    }
+
+    #[test]
+    fn cdd_without_dtc_nodes_loads_with_empty_dtc_table() {
+        let xml = r#"<?xml version="1.0"?>
+<CDD>
+  <ECU qual="ENGINE">
+    <COMMONSTRING>CAN_FD.ReqCanId=0x7E0</COMMONSTRING>
+  </ECU>
+</CDD>"#;
+        let path = std::env::temp_dir().join("pcan_uds_dtc_cdd_test_nodtc.xml");
+        std::fs::write(&path, xml).unwrap();
+        let db = CddDatabase::load_from_path(&path).unwrap();
+
+        assert!(db.dtcs.is_empty());
+        assert_eq!(db.transport.ecu_qualifier, "ENGINE");
     }
 }

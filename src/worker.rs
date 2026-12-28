@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::state::{SharedStats, UdsLogEntry, WorkerCommand};
+use crate::cdd::CddDtcEntry;
+use crate::state::{ChannelDiagnosticsState, SharedStats, UdsLogEntry, WorkerCommand};
+use crate::uds_dtc::{j2012::format_dtc, parser_19::DtcInfoResponse, status_mask::DtcStatusMask};
 
 struct TesterPresentTransmission {
     channel: u8,
@@ -110,6 +113,87 @@ fn record_uds_request(stats: &SharedStats, channel: u8, can_id: u32, pdu: &[u8])
     });
 }
 
+struct DtcCyclicTransmission {
+    channel: u8,
+    can_id: u32,
+    is_extended: bool,
+    is_fd: bool,
+    pdu: Vec<u8>,
+    transport: crate::cdd::CddTransportConfig,
+}
+
+struct DtcCyclicSchedule {
+    config: crate::state::DtcCyclicConfig,
+    next_send: Instant,
+}
+
+fn collect_due_dtc_cyclic(
+    stats: &SharedStats,
+    active_channels: [bool; 2],
+    schedules: &mut [Option<DtcCyclicSchedule>; 2],
+    now: Instant,
+) -> Vec<DtcCyclicTransmission> {
+    let Ok(diagnostics) = stats.diagnostics.lock() else {
+        stats.set_error(Some(
+            "Unable to read cyclic DTC settings: diagnostics state lock is poisoned."
+                .to_string(),
+        ));
+        return Vec::new();
+    };
+
+    let mut due = Vec::new();
+    for (index, channel) in [1, 2].into_iter().enumerate() {
+        let Some(channel_state) = diagnostics.channel_state(channel) else {
+            schedules[index] = None;
+            continue;
+        };
+        let config = channel_state.dtc_state.dtc_cyclic.clone();
+        if !active_channels[index] || !config.enabled {
+            schedules[index] = None;
+            continue;
+        }
+
+        let interval = Duration::from_millis(u64::from(config.interval_ms.max(1)));
+        let is_due = match &schedules[index] {
+            Some(schedule) if schedule.config == config => now >= schedule.next_send,
+            _ => {
+                schedules[index] = Some(DtcCyclicSchedule {
+                    config: config.clone(),
+                    next_send: now + interval,
+                });
+                false
+            }
+        };
+        if !is_due {
+            continue;
+        }
+
+        schedules[index] = Some(DtcCyclicSchedule {
+            config,
+            next_send: now + interval,
+        });
+        let can_id = match channel_state.uds_addressing {
+            crate::state::UdsAddressing::Physical => channel_state.req_id,
+            crate::state::UdsAddressing::Functional => channel_state.transport.func_can_id,
+        };
+        let is_extended = match channel_state.uds_addressing {
+            crate::state::UdsAddressing::Physical => channel_state.is_extended,
+            crate::state::UdsAddressing::Functional => can_id > 0x7FF,
+        };
+        let mut transport = channel_state.transport.clone();
+        transport.channel = channel;
+        due.push(DtcCyclicTransmission {
+            channel,
+            can_id,
+            is_extended,
+            is_fd: channel_state.is_fd,
+            pdu: vec![0x19, 0x02, channel_state.dtc_state.filter_mask],
+            transport,
+        });
+    }
+    due
+}
+
 pub fn spawn_can_worker(cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>, stats: Arc<SharedStats>) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -154,6 +238,12 @@ fn handle_rx_uds_check(
     let is_first_frame = !data.is_empty() && ((data[0] & 0xF0) == 0x10);
     if let Some(pdu) = isotp.on_rx_frame(data) {
         let (_is_pos, summary) = crate::isotp::decode_uds_response_summary(&pdu);
+        let is_clear = pdu.first() == Some(&0x54);
+        let parsed_dtcinfo = if pdu.first() == Some(&0x59) {
+            crate::uds_dtc::parser_19::parse_59_response(&pdu).ok()
+        } else {
+            None
+        };
         if let Ok(mut diag) = stats.diagnostics.lock() {
             if let Some(channel_diag) = diag.channel_state_mut(channel) {
                 channel_diag.record_response_feedback(&pdu);
@@ -166,6 +256,18 @@ fn handle_rx_uds_check(
                 pdu,
                 summary,
             });
+
+            if is_clear {
+                if let Some(channel_diag) = diag.channel_state_mut(channel) {
+                    channel_diag.dtc_state.dtcs.clear();
+                    channel_diag.dtc_state.last_updated = Some(Instant::now());
+                }
+            }
+            if let Some(parsed) = parsed_dtcinfo {
+                if let Some(channel_diag) = diag.channel_state_mut(channel) {
+                    apply_dtc_information_response(channel_diag, parsed);
+                }
+            }
         }
     }
 
@@ -182,6 +284,81 @@ fn handle_rx_uds_check(
     }
 }
 
+fn build_dtc_record(
+    raw: u32,
+    status: u8,
+    cdd_entries: &HashMap<u32, CddDtcEntry>,
+) -> crate::state::DtcRecord {
+    let formatted = format_dtc(raw);
+    let cdd_entry = cdd_entries.get(&raw);
+    crate::state::DtcRecord {
+        raw_code: raw,
+        formatted_code: formatted.display,
+        ftb_description: formatted.ftb_description,
+        cdd_description: cdd_entry.map(|entry| entry.description.clone()),
+        status: DtcStatusMask(status),
+        snapshots: Vec::new(),
+        extended_data: Vec::new(),
+    }
+}
+
+fn apply_dtc_information_response(
+    channel: &mut ChannelDiagnosticsState,
+    parsed: DtcInfoResponse,
+) {
+    let now = Instant::now();
+    channel.dtc_state.last_updated = Some(now);
+    match parsed {
+        DtcInfoResponse::ReportDtcByStatusMask {
+            availability_mask,
+            entries,
+        }
+        | DtcInfoResponse::ReportSupportedDtc {
+            availability_mask,
+            entries,
+        } => {
+            channel.dtc_state.availability_mask = Some(availability_mask);
+            channel.dtc_state.dtcs = entries
+                .into_iter()
+                .map(|entry| {
+                    build_dtc_record(
+                        entry.raw,
+                        entry.status,
+                        &channel.dtc_state.cdd_dtc_entries,
+                    )
+                })
+                .collect();
+        }
+        DtcInfoResponse::ReportDtcSnapshotRecordByDtcNumber { raw, records, .. } => {
+            if let Some(record) = channel
+                .dtc_state
+                .dtcs
+                .iter_mut()
+                .find(|record| record.raw_code == raw)
+            {
+                record.snapshots.extend(records.into_iter().map(|snapshot| crate::state::DtcSnapshotRecord {
+                    record_number: snapshot.record_number,
+                    num_dids: snapshot.num_dids,
+                    data: snapshot.data,
+                }));
+            }
+        }
+        DtcInfoResponse::ReportExtendedDataRecordByDtcNumber { raw, records, .. } => {
+            if let Some(record) = channel
+                .dtc_state
+                .dtcs
+                .iter_mut()
+                .find(|record| record.raw_code == raw)
+            {
+                record.extended_data.extend(records.into_iter().map(|extended| crate::state::DtcExtendedRecord {
+                    record_number: extended.record_number,
+                    data: extended.data,
+                }));
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 1. WINDOWS BACKEND: PEAK PCANBasic.dll + Inline CAN Error Rows + UDS
 // =========================================================================
@@ -192,7 +369,7 @@ mod windows_pcan {
 
     use tokio::sync::mpsc;
 
-    use super::{collect_due_tester_present, handle_rx_uds_check, record_uds_request};
+    use super::{collect_due_dtc_cyclic, collect_due_tester_present, handle_rx_uds_check, record_uds_request};
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
     use crate::pcan_basic as pcan;
@@ -216,6 +393,7 @@ mod windows_pcan {
         let mut lin2_hardware = None;
         let mut isotp = IsoTpReassembler::default();
         let mut tester_present_schedules = [None, None];
+        let mut dtc_cyclic_schedules = [None, None];
 
         loop {
             if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
@@ -285,6 +463,29 @@ mod windows_pcan {
                     }
                 }
 
+                let dtc_cyclic_requests = collect_due_dtc_cyclic(
+                    &stats,
+                    [ch1_open, ch2_open],
+                    &mut dtc_cyclic_schedules,
+                    Instant::now(),
+                );
+                for request in dtc_cyclic_requests {
+                    if let Some(handle) = can_handle(request.channel, ch1_open, ch2_open) {
+                        record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
+                        for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
+                            send_fd_frame(
+                                handle,
+                                request.channel,
+                                request.can_id,
+                                request.is_extended,
+                                request.is_fd,
+                                &frame,
+                                &stats,
+                            );
+                        }
+                    }
+                }
+
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
@@ -297,6 +498,7 @@ mod windows_pcan {
                                 lin2_hardware = None;
                                 lin_manager = None;
                                 tester_present_schedules = [None, None];
+                                dtc_cyclic_schedules = [None, None];
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
@@ -675,7 +877,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
 // =========================================================================
 #[cfg(not(target_os = "windows"))]
 mod unix_automotive {
-    use super::{collect_due_tester_present, handle_rx_uds_check, record_uds_request};
+    use super::{collect_due_dtc_cyclic, collect_due_tester_present, handle_rx_uds_check, record_uds_request};
     use crate::filter::{CanErrorDetail, TraceFrame};
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
     use crate::state::CanMessage;
@@ -695,6 +897,7 @@ mod unix_automotive {
         let mut active_channels = [false, false];
         let mut isotp = IsoTpReassembler::default();
         let mut tester_present_schedules = [None, None];
+        let mut dtc_cyclic_schedules = [None, None];
         loop {
             if let Some(adapter) = active_adapter.as_mut() {
                 let due_frames = stats
@@ -745,6 +948,29 @@ mod unix_automotive {
                         .await;
                     }
                 }
+
+                let dtc_cyclic_requests = collect_due_dtc_cyclic(
+                    &stats,
+                    active_channels,
+                    &mut dtc_cyclic_schedules,
+                    Instant::now(),
+                );
+                for request in dtc_cyclic_requests {
+                    record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
+                    for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
+                        send_unix_frame(
+                            adapter,
+                            request.channel,
+                            request.can_id,
+                            request.is_extended,
+                            request.is_fd,
+                            &frame,
+                            &stats,
+                        )
+                        .await;
+                    }
+                }
+
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
@@ -752,6 +978,7 @@ mod unix_automotive {
                                 active_adapter = None;
                                 active_channels = [false, false];
                                 tester_present_schedules = [None, None];
+                                dtc_cyclic_schedules = [None, None];
                                 stats.is_running.store(false, Ordering::Relaxed);
                             }
                             WorkerCommand::SendTestFrame { channel } => {
@@ -962,7 +1189,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::state::{TesterPresentConfig, TesterPresentSubfunction, UdsAddressing};
+        use crate::state::{DtcCyclicConfig, TesterPresentConfig, TesterPresentSubfunction, UdsAddressing};
 
         #[test]
         fn tester_present_waits_for_interval_and_uses_configured_target_and_payload() {
@@ -1044,6 +1271,161 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
             }
             assert!(
                 collect_due_tester_present(&stats, [false, false], &mut schedules, now).is_empty()
+            );
+            assert!(schedules[0].is_none());
+        }
+
+        #[test]
+        fn uds_59_response_populates_per_channel_dtc_state() {
+            let stats = SharedStats::default();
+            {
+                let mut diag = stats.diagnostics.lock().unwrap();
+                let channel = diag.channel_state_mut(1).unwrap();
+                channel.resp_id = 0x7E8;
+            }
+            let mut isotp = IsoTpReassembler::default();
+            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+            let mut frame = vec![0x07];
+            frame.extend_from_slice(&pdu);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            let state = diag.channel_state(1).unwrap();
+            assert_eq!(state.dtc_state.availability_mask, Some(0xFF));
+            assert_eq!(state.dtc_state.dtcs.len(), 1);
+            assert_eq!(state.dtc_state.dtcs[0].raw_code, 0x012313);
+            assert_eq!(state.dtc_state.dtcs[0].formatted_code, "P0123-13");
+            assert_eq!(state.dtc_state.dtcs[0].ftb_description, "Circuit Open");
+            assert!(state.dtc_state.dtcs[0].status.test_failed());
+            assert!(state.dtc_state.dtcs[0].status.confirmed_dtc());
+            assert!(!state.dtc_state.dtcs[0].status.pending_dtc());
+            assert!(state.dtc_state.dtcs[0].cdd_description.is_none());
+            assert!(state.dtc_state.last_updated.is_some());
+        }
+
+        #[test]
+        fn uds_54_response_clears_dtc_state() {
+            let stats = SharedStats::default();
+            {
+                let mut diag = stats.diagnostics.lock().unwrap();
+                let channel = diag.channel_state_mut(1).unwrap();
+                channel.resp_id = 0x7E8;
+            }
+            let mut isotp = IsoTpReassembler::default();
+            let present = [
+                0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09, 0x00, 0x10, 0x05, 0x04,
+            ];
+            let mut present_frame = vec![0x07];
+            present_frame.extend_from_slice(&present);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &present_frame, &mut isotp, &stats);
+            {
+                let diag = stats.diagnostics.lock().unwrap();
+                assert!(!diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+            }
+            let cleared = [0x54, 0xFF, 0xFF, 0xFF];
+            let mut cleared_frame = vec![0x04];
+            cleared_frame.extend_from_slice(&cleared);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &cleared_frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            let state = diag.channel_state(1).unwrap();
+            assert!(state.dtc_state.dtcs.is_empty());
+            assert!(state.dtc_state.last_updated.is_some());
+        }
+
+        #[test]
+        fn uds_response_on_wrong_response_id_is_ignored() {
+            let stats = SharedStats::default();
+            let mut isotp = IsoTpReassembler::default();
+            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+            let mut frame = vec![0x07];
+            frame.extend_from_slice(&pdu);
+            let _ = super::super::handle_rx_uds_check(1, 0x7E9, &frame, &mut isotp, &stats);
+
+            let diag = stats.diagnostics.lock().unwrap();
+            assert!(diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+        }
+
+        #[test]
+        fn cyclic_dtc_collector_fires_after_interval_and_uses_channel_transport() {
+            let stats = SharedStats::default();
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                let channel = diagnostics.channel_state_mut(1).unwrap();
+                channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
+                    enabled: true,
+                    interval_ms: 500,
+                };
+            }
+
+            let start = Instant::now();
+            let mut schedules = [None, None];
+            assert!(
+                collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, start).is_empty()
+            );
+            let due = collect_due_dtc_cyclic(
+                &stats,
+                [true, false],
+                &mut schedules,
+                start + Duration::from_millis(500),
+            );
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].channel, 1);
+            assert_eq!(due[0].pdu, [0x19, 0x02, 0xFF]);
+            assert_eq!(due[0].can_id, 0x7E0);
+        }
+
+        #[test]
+        fn cyclic_dtc_collector_respects_functional_addressing() {
+            let stats = SharedStats::default();
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                let channel = diagnostics.channel_state_mut(1).unwrap();
+                channel.uds_addressing = UdsAddressing::Functional;
+                channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
+                    enabled: true,
+                    interval_ms: 100,
+                };
+            }
+
+            let start = Instant::now();
+            let mut schedules = [None, None];
+            let _ = collect_due_dtc_cyclic(
+                &stats,
+                [true, false],
+                &mut schedules,
+                start,
+            );
+            let due = collect_due_dtc_cyclic(
+                &stats,
+                [true, false],
+                &mut schedules,
+                start + Duration::from_millis(100),
+            );
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].can_id, 0x7DF);
+        }
+
+        #[test]
+        fn cyclic_dtc_collector_skips_when_disabled_or_channel_inactive() {
+            let stats = SharedStats::default();
+            let mut schedules = [None, None];
+            let now = Instant::now();
+            assert!(
+                collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, now).is_empty()
+            );
+
+            {
+                let mut diagnostics = stats.diagnostics.lock().unwrap();
+                diagnostics
+                    .channel_state_mut(1)
+                    .unwrap()
+                    .dtc_state
+                    .dtc_cyclic
+                    .enabled = true;
+            }
+            assert!(
+                collect_due_dtc_cyclic(&stats, [false, false], &mut schedules, now).is_empty()
             );
             assert!(schedules[0].is_none());
         }
