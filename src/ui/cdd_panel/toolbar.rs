@@ -133,10 +133,9 @@ pub(super) fn render_top_bar(
         egui::Window::new("📖 UDS Security Access (0x27) Help")
             .open(&mut open)
             .resizable(true)
-            .default_width(660.0)
-            .default_height(540.0)
+            .default_width(680.0)
+            .default_height(560.0)
             .show(ctx, |ui| {
-                // Theme-aware colors
                 let is_dark = ui.visuals().dark_mode;
                 let sig_color = if is_dark {
                     egui::Color32::from_rgb(130, 190, 255)
@@ -153,15 +152,87 @@ pub(super) fn render_top_bar(
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
+                        // =========================================================
+                        // PART 1: MANUAL GUI WORKFLOW + INPUT FIELDS
+                        // =========================================================
+                        ui.heading("1. Manual GUI (CDD / UDS Panel)");
                         ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.label("Open the \"Security Access (0x27)\" section in the CDD/UDS view:");
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("• Configure the fields below, then click");
+                                    ui.label(egui::RichText::new("Unlock ECU").strong());
+                                    ui.label(".");
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("• Status line reports:");
+                                    ui.label(egui::RichText::new("Unlocked").color(egui::Color32::from_rgb(80, 200, 120)));
+                                    ui.label("/");
+                                    ui.label(egui::RichText::new("Already unlocked").weak());
+                                    ui.label("/");
+                                    ui.label(egui::RichText::new("Failed").color(egui::Color32::from_rgb(235, 87, 87)));
+                                    ui.label(".");
+                                });
+
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Panel Input Fields").strong());
+                                ui.add_space(4.0);
+
+                                let name_width = 120.0;
+                                let desc_width = (ui.available_width() - name_width - 16.0).max(200.0);
+                                egui::Grid::new("cdd_security_fields")
+                                    .num_columns(2)
+                                    .spacing([16.0, 8.0])
+                                    .min_col_width(name_width)
+                                    .max_col_width(desc_width)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        let fields = [
+                                            (
+                                                "Provider",
+                                                "VectorDll: use a Windows SeedKey DLL.\nPythonScript: use the active script's generate_key(seed, level, variant).",
+                                            ),
+                                            (
+                                                "DLL path",
+                                                "Path to the Vector SeedKey DLL (Windows only). Leave empty when using PythonScript.",
+                                            ),
+                                            (
+                                                "Options",
+                                                "Optional DLL options string passed to the provider (e.g. extra flags).",
+                                            ),
+                                            (
+                                                "Variant",
+                                                "ECU variant name passed to the provider (e.g. \"CommonDiagnostics\"). Defaults to empty.",
+                                            ),
+                                            (
+                                                "Security level",
+                                                "UDS 0x27 seed level (odd, 0x01..0x7D). Defined by the OEM/ECU, not fixed. CDD levels shown as hints.",
+                                            ),
+                                        ];
+
+                                        for (field, desc) in fields {
+                                            ui.label(egui::RichText::new(field).strong().monospace());
+                                            ui.add(egui::Label::new(desc).wrap());
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(16.0);
+
+                        // =========================================================
+                        // PART 2: PYTHON SCRIPTING GLOBALS
+                        // =========================================================
+                        ui.heading("2. Python Scripting Globals");
                         ui.label(
                             egui::RichText::new("Available to Python scripts (including those run via the Control API):")
                                 .weak(),
                         );
-                        ui.add_space(10.0);
-
-                        // --- Section 1: Globals ---
-                        ui.heading("Security Access Globals");
                         ui.add_space(4.0);
                         egui::Frame::group(ui.style())
                             .inner_margin(10.0)
@@ -208,58 +279,12 @@ pub(super) fn render_top_bar(
                                     });
                             });
 
-                        ui.add_space(14.0);
+                        ui.add_space(16.0);
 
-                        // --- Section 2: Input Fields ---
-                        ui.heading("Input Fields");
-                        ui.add_space(4.0);
-                        egui::Frame::group(ui.style())
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                let name_width = 130.0;
-                                let desc_width = (ui.available_width() - name_width - 16.0).max(200.0);
-                                egui::Grid::new("cdd_security_fields")
-                                    .num_columns(2)
-                                    .spacing([16.0, 10.0])
-                                    .min_col_width(name_width)
-                                    .max_col_width(desc_width)
-                                    .striped(true)
-                                    .show(ui, |ui| {
-                                        let fields = [
-                                            (
-                                                "Provider",
-                                                "VectorDll: use a Windows SeedKey DLL.\nPythonScript: use the active script's generate_key(seed, level, variant).",
-                                            ),
-                                            (
-                                                "DLL path",
-                                                "Path to the Vector SeedKey DLL (Windows only). Leave empty when using PythonScript.",
-                                            ),
-                                            (
-                                                "Options",
-                                                "Optional DLL options string passed to the provider (e.g. extra flags).",
-                                            ),
-                                            (
-                                                "Variant",
-                                                "ECU variant name passed to the provider (e.g. \"CommonDiagnostics\"). Defaults to empty.",
-                                            ),
-                                            (
-                                                "Security level",
-                                                "UDS 0x27 seed level (odd, 0x01..0x7D). Defined by the OEM/ECU, not fixed. CDD levels shown as hints.",
-                                            ),
-                                        ];
-
-                                        for (field, desc) in fields {
-                                            ui.label(egui::RichText::new(field).strong().monospace());
-                                            ui.add(egui::Label::new(desc).wrap());
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-
-                        ui.add_space(14.0);
-
-                        // --- Section 3: Examples ---
-                        ui.heading("Examples");
+                        // =========================================================
+                        // PART 3: PYTHON EXAMPLES
+                        // =========================================================
+                        ui.heading("3. Script Examples");
                         ui.add_space(4.0);
 
                         let examples = [
@@ -278,7 +303,7 @@ pub(super) fn render_top_bar(
                         ];
 
                         for (title, code) in examples {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(title).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
