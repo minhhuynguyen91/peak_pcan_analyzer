@@ -1,3 +1,5 @@
 /target
 /release_pkg
 /dist
+__pycache__/
+*.py[cod]
