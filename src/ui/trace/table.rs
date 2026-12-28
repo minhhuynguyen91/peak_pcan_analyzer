@@ -20,9 +20,17 @@ enum DisplayRow<'a> {
         expanded: bool,
         occurrences: usize,
     },
-    Detail {
-        key: String,
+    ErrorDetail {
+        key: &'static str,
         value: String,
+    },
+    SignalDetail {
+        frame: &'a TraceFrame,
+        signal_idx: usize,
+    },
+    EmptyDetail {
+        key: &'static str,
+        value: &'static str,
     },
 }
 
@@ -53,27 +61,68 @@ pub(super) fn render_channel_table(
     expanded_rows: &mut HashSet<(u8, usize)>,
     ui: &mut egui::Ui,
 ) {
-    let live_frames = if paused_frames.is_none() {
-        Some(collect_channel_frames(stats, channel))
-    } else {
-        None
-    };
-    let channel_frames = paused_frames
-        .or_else(|| live_frames.as_deref())
-        .unwrap_or_default();
+    if let Some(paused) = paused_frames {
+        let channel_frames: Vec<&TraceFrame> =
+            paused.iter().filter(|f| f.channel == channel).collect();
+        render_filtered_channel_table(
+            channel,
+            &channel_frames,
+            true,
+            filter,
+            dbc,
+            ldf_db,
+            expanded_rows,
+            ui,
+        );
+        return;
+    }
 
+    if let Ok(guard) = stats.trace_frames.lock() {
+        let channel_frames: Vec<&TraceFrame> =
+            guard.iter().filter(|f| f.channel == channel).collect();
+        render_filtered_channel_table(
+            channel,
+            &channel_frames,
+            false,
+            filter,
+            dbc,
+            ldf_db,
+            expanded_rows,
+            ui,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_filtered_channel_table(
+    channel: u8,
+    channel_frames: &[&TraceFrame],
+    is_paused: bool,
+    filter: &AnalysisFilter,
+    dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
+    expanded_rows: &mut HashSet<(u8, usize)>,
+    ui: &mut egui::Ui,
+) {
     let order_id = channel_order_id(channel);
     let mut seen_order = ui.data_mut(|data| {
         data.get_temp::<Vec<MessageKey>>(order_id)
             .unwrap_or_default()
     });
 
-    // If the underlying trace buffer was cleared, reset the remembered order automatically
     if channel_frames.is_empty() && !seen_order.is_empty() {
         seen_order.clear();
     }
 
-    let filtered = filter.apply(&channel_frames, dbc);
+    let owned_refs: Vec<TraceFrame>;
+    let slice_for_filter: &[TraceFrame] = if channel_frames.is_empty() {
+        &[]
+    } else {
+        owned_refs = channel_frames.iter().map(|f| (*f).clone()).collect();
+        &owned_refs
+    };
+
+    let filtered = filter.apply(slice_for_filter, dbc);
     let display_frames =
         prepare_display_frames(&filtered, filter.display_mode, &mut seen_order);
 
@@ -87,10 +136,13 @@ pub(super) fn render_channel_table(
         &display_frames,
         dbc,
         ldf_db,
-        paused_frames.is_some(),
+        is_paused,
         group_by_message,
         expanded_rows,
     );
+
+    let mut signal_cache: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    let table_clip_rect = ui.clip_rect();
 
     TableBuilder::new(ui)
         .id_salt(format!("popup_trace_table_ch_{channel}"))
@@ -107,6 +159,10 @@ pub(super) fn render_channel_table(
         .column(Column::remainder().at_least(180.0)) // Data / Error Summary
         .header(22.0, |mut header| render_table_header(&mut header))
         .body(|body| {
+            // Account for the 22px header height so overlay detail rows don't paint over the header
+            let mut body_clip_rect = table_clip_rect;
+            body_clip_rect.min.y = (body_clip_rect.min.y + 22.0).min(body_clip_rect.max.y);
+
             body.rows(20.0, rows.len(), |mut row| match &rows[row.index()] {
                 DisplayRow::Main {
                     frame_idx,
@@ -120,20 +176,63 @@ pub(super) fn render_channel_table(
                         *frame_idx,
                         frame,
                         *expanded,
-                        paused_frames.is_some() || group_by_message,
+                        is_paused || group_by_message,
                         *occurrences,
                         dbc,
                         ldf_db,
                         expanded_rows,
                     );
                 }
-                DisplayRow::Detail { key, value } => {
-                    render_detail_row(&mut row, key, value);
+                DisplayRow::ErrorDetail { key, value } => {
+                    render_detail_row(&mut row, body_clip_rect, key, value);
+                }
+                DisplayRow::EmptyDetail { key, value } => {
+                    render_detail_row(&mut row, body_clip_rect, key, value);
+                }
+                DisplayRow::SignalDetail { frame, signal_idx } => {
+                    let frame_ptr = *frame as *const TraceFrame as usize;
+                    let signals = signal_cache
+                        .entry(frame_ptr)
+                        .or_insert_with(|| decode_frame_signals(frame, dbc, ldf_db));
+
+                    if let Some((name, value)) = signals.get(*signal_idx) {
+                        render_detail_row(&mut row, body_clip_rect, name, value);
+                    }
                 }
             });
         });
 }
 
+fn decode_frame_signals(
+    frame: &TraceFrame,
+    dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
+) -> Vec<(String, String)> {
+    match frame.protocol {
+        TraceProtocol::Can => dbc
+            .decode_signal_values(frame.id, frame.is_extended, &frame.data)
+            .map(|signals| signals.into_iter().map(|s| (s.name, s.value)).collect())
+            .unwrap_or_default(),
+        TraceProtocol::Lin => ldf_db
+            .decode_signal_values(frame.id as u8, &frame.data)
+            .unwrap_or_default(),
+    }
+}
+
+fn count_frame_signals(frame: &TraceFrame, dbc: &DbcDatabase, ldf_db: &LdfDatabase) -> usize {
+    match frame.protocol {
+        TraceProtocol::Can => dbc
+            .decode_signal_values(frame.id, frame.is_extended, &frame.data)
+            .map(|s| s.len())
+            .unwrap_or(0),
+        TraceProtocol::Lin => ldf_db
+            .decode_signal_values(frame.id as u8, &frame.data)
+            .map(|s| s.len())
+            .unwrap_or(0),
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn collect_channel_frames(stats: &SharedStats, channel: u8) -> Vec<TraceFrame> {
     stats
         .trace_frames
@@ -237,36 +336,15 @@ fn build_display_rows<'a>(
                 push_error_detail_rows(&mut rows, err);
             }
         } else if is_expanded {
-            if frame.protocol == TraceProtocol::Can {
-                if let Some(signals) =
-                    dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data)
-                {
-                    if signals.is_empty() {
-                        rows.push(DisplayRow::Detail {
-                            key: "Signals".to_string(),
-                            value: "No decodable signals".to_string(),
-                        });
-                    } else {
-                        for signal in signals {
-                            rows.push(DisplayRow::Detail {
-                                key: signal.name,
-                                value: signal.value,
-                            });
-                        }
-                    }
-                }
-            } else if frame.protocol == TraceProtocol::Lin {
-                if let Some(signals) = ldf_db.decode_signal_values(frame.id as u8, &frame.data) {
-                    if signals.is_empty() {
-                        rows.push(DisplayRow::Detail {
-                            key: "Signals".to_string(),
-                            value: "No decodable signals".to_string(),
-                        });
-                    } else {
-                        for (name, value) in signals {
-                            rows.push(DisplayRow::Detail { key: name, value });
-                        }
-                    }
+            let signal_count = count_frame_signals(frame, dbc, ldf_db);
+            if signal_count == 0 {
+                rows.push(DisplayRow::EmptyDetail {
+                    key: "Signals",
+                    value: "No decodable signals",
+                });
+            } else {
+                for signal_idx in 0..signal_count {
+                    rows.push(DisplayRow::SignalDetail { frame, signal_idx });
                 }
             }
         }
@@ -276,27 +354,27 @@ fn build_display_rows<'a>(
 }
 
 fn push_error_detail_rows(rows: &mut Vec<DisplayRow<'_>>, err: &CanErrorDetail) {
-    rows.push(DisplayRow::Detail {
-        key: "ECC".to_string(),
+    rows.push(DisplayRow::ErrorDetail {
+        key: "ECC",
         value: err.ecc.clone(),
     });
-    rows.push(DisplayRow::Detail {
-        key: "Code".to_string(),
+    rows.push(DisplayRow::ErrorDetail {
+        key: "Code",
         value: err.code.clone(),
     });
-    rows.push(DisplayRow::Detail {
-        key: "Position".to_string(),
+    rows.push(DisplayRow::ErrorDetail {
+        key: "Position",
         value: err.position.clone(),
     });
     if let Some(rel_id) = err.related_id {
-        rows.push(DisplayRow::Detail {
-            key: "ID".to_string(),
+        rows.push(DisplayRow::ErrorDetail {
+            key: "ID",
             value: format!("{:011b}b ({:X})", rel_id & 0x7FF, rel_id),
         });
     }
     if let Some(rel_dlc) = err.related_dlc {
-        rows.push(DisplayRow::Detail {
-            key: "DLC".to_string(),
+        rows.push(DisplayRow::ErrorDetail {
+            key: "DLC",
             value: format!("{rel_dlc}"),
         });
     }
@@ -307,8 +385,8 @@ fn push_error_detail_rows(rows: &mut Vec<DisplayRow<'_>>, err: &CanErrorDetail) 
                 .map(|b| format!("{:02X}", b))
                 .collect::<Vec<_>>()
                 .join(" ");
-            rows.push(DisplayRow::Detail {
-                key: "Data 00-07".to_string(),
+            rows.push(DisplayRow::ErrorDetail {
+                key: "Data 00-07",
                 value: hex,
             });
         }
@@ -332,6 +410,7 @@ fn render_table_header(header: &mut TableRow<'_, '_>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_main_row(
     row: &mut TableRow<'_, '_>,
     channel: u8,
@@ -504,22 +583,78 @@ fn render_main_row(
     });
 }
 
-fn render_detail_row(row: &mut TableRow<'_, '_>, key: &str, value: &str) {
-    row.col(|ui| {
-        let signal = format!("└ {key}");
-        ui.add(
-            egui::Label::new(
-                RichText::new(signal)
-                    .monospace()
-                    .color(AppColors::DBC_NAME),
-            )
-            .truncate(),
+fn row_opaque_bg(ui: &egui::Ui, row_idx: usize) -> Color32 {
+    let base = ui.visuals().window_fill;
+    if row_idx % 2 == 1 {
+        let stripe = ui.visuals().faint_bg_color;
+        let a = stripe.a() as f32 / 255.0;
+        let blend = |b: u8, s: u8| -> u8 {
+            ((b as f32 * (1.0 - a) + s as f32 * a).round()).clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgb(
+            blend(base.r(), stripe.r()),
+            blend(base.g(), stripe.g()),
+            blend(base.b(), stripe.b()),
         )
-        .on_hover_text(key);
+    } else {
+        base
+    }
+}
+
+fn render_detail_row(
+    row: &mut TableRow<'_, '_>,
+    table_clip_rect: egui::Rect,
+    key: &str,
+    value: &str,
+) {
+    let row_idx = row.index();
+    let mut start_x = 0.0;
+    row.col(|ui| {
+        start_x = ui.max_rect().min.x;
     });
-    for _ in 0..6 {
+    for _ in 0..5 {
         row.col(|_| {});
     }
+    row.col(|ui| {
+        let end_x = ui.max_rect().max.x;
+        let span_rect = egui::Rect::from_min_max(
+            egui::pos2(start_x, ui.max_rect().min.y),
+            egui::pos2(end_x, ui.max_rect().max.y),
+        );
+        let clipped_span = table_clip_rect.intersect(span_rect);
+        if clipped_span.is_positive() {
+            let overlay_layer = egui::LayerId::new(
+                ui.layer_id().order,
+                ui.id().with("trace_detail_row_overlay"),
+            );
+            let painter = egui::Painter::new(
+                ui.ctx().clone(),
+                overlay_layer,
+                clipped_span,
+            );
+
+            painter.rect_filled(span_rect, 0.0, row_opaque_bg(ui, row_idx));
+
+            let font_id = egui::FontId::new(
+                ui.text_style_height(&egui::TextStyle::Body),
+                egui::FontFamily::Monospace,
+            );
+            painter.text(
+                egui::pos2(span_rect.min.x + 6.0, span_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("└ {key}"),
+                font_id,
+                AppColors::DBC_NAME,
+            );
+        }
+
+        let response = ui.interact(
+            span_rect,
+            ui.id().with(("detail_key", row_idx, key)),
+            egui::Sense::hover(),
+        );
+        response.on_hover_text(key);
+    });
     row.col(|ui| {
         ui.add(
             egui::Label::new(
@@ -584,7 +719,6 @@ mod tests {
     fn preserves_existing_row_order_when_earlier_frames_are_evicted() {
         let mut seen_order = Vec::new();
 
-        // First batch: 0x100 appears before 0x200
         let batch1 = vec![
             TraceFrame::new_frame(1.0, 1, 0x100, false, true, vec![1]),
             TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![2]),
@@ -595,7 +729,6 @@ mod tests {
         assert_eq!(grouped1[0].frame.id, 0x100);
         assert_eq!(grouped1[1].frame.id, 0x200);
 
-        // Second batch: old 0x100 frame evicted from ring buffer, new 0x100 arrives after 0x200, plus new 0x300
         let batch2 = vec![
             TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![2]),
             TraceFrame::new_frame(3.0, 1, 0x100, false, true, vec![9]),
@@ -606,10 +739,10 @@ mod tests {
             prepare_display_frames(&refs2, TraceDisplayMode::GroupByMessage, &mut seen_order);
 
         assert_eq!(grouped2.len(), 3);
-        assert_eq!(grouped2[0].frame.id, 0x100); // Stays in row 0
+        assert_eq!(grouped2[0].frame.id, 0x100);
         assert_eq!(grouped2[0].frame.data, vec![9]);
-        assert_eq!(grouped2[1].frame.id, 0x200); // Stays in row 1
-        assert_eq!(grouped2[2].frame.id, 0x300); // Appended at the end
+        assert_eq!(grouped2[1].frame.id, 0x200);
+        assert_eq!(grouped2[2].frame.id, 0x300);
     }
 
     #[test]
