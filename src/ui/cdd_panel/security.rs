@@ -126,31 +126,29 @@ pub(super) fn render_security_access_panel(
                 );
             });
 
-            let mut level_text = format!("0x{:02X}", channel.security_level);
-            let preset_levels: Vec<u32> = if channel.cdd_security_levels.is_empty() {
-                vec![0x01, 0x03, 0x05, 0x11]
-            } else {
-                channel.cdd_security_levels.clone()
-            };
-
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Security level:").small());
-                egui::ComboBox::from_id_salt("security_level")
-                    .selected_text(format!("0x{:02X}", channel.security_level))
-                    .show_ui(ui, |ui| {
-                        for &level in &preset_levels {
-                            ui.selectable_value(
-                                &mut channel.security_level,
-                                level,
-                                format!("0x{level:02X}"),
-                            );
-                        }
-                    });
+                let mut level_text = format!("0x{:02X}", channel.security_level);
                 ui.text_edit_singleline(&mut level_text);
                 if let Ok(value) = u32::from_str_radix(level_text.trim_start_matches("0x"), 16) {
-                    if value <= 0x7D {
+                    if crate::uds_security::is_valid_seed_level(value) {
                         channel.security_level = value;
                     }
+                }
+                if !channel.cdd_security_levels.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "CDD levels: {}",
+                            channel
+                                .cdd_security_levels
+                                .iter()
+                                .map(|l| format!("0x{l:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                        .small()
+                        .color(AppColors::TEXT_MUTED),
+                    );
                 }
             });
 

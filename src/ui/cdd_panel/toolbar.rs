@@ -42,6 +42,10 @@ pub(super) fn render_top_bar(
 
                 ui.add_space(4.0);
                 render_can_id_inputs(diag, ui);
+                ui.add_space(4.0);
+                if ui.button("❔ Security Help").clicked() {
+                    diag.show_security_help = true;
+                }
             });
 
             columns[1].vertical(|ui| {
@@ -123,6 +127,187 @@ pub(super) fn render_top_bar(
         });
         ui.add_space(4.0);
     });
+
+    if diag.show_security_help {
+        let mut open = diag.show_security_help;
+        egui::Window::new("📖 UDS Security Access (0x27) Help")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(660.0)
+            .default_height(540.0)
+            .show(ctx, |ui| {
+                // Theme-aware colors
+                let is_dark = ui.visuals().dark_mode;
+                let sig_color = if is_dark {
+                    egui::Color32::from_rgb(130, 190, 255)
+                } else {
+                    egui::Color32::from_rgb(15, 85, 180)
+                };
+                let code_bg = if is_dark {
+                    egui::Color32::from_gray(24)
+                } else {
+                    egui::Color32::from_gray(242)
+                };
+                let code_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Available to Python scripts (including those run via the Control API):")
+                                .weak(),
+                        );
+                        ui.add_space(10.0);
+
+                        // --- Section 1: Globals ---
+                        ui.heading("Security Access Globals");
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                let col_width = (ui.available_width() * 0.48).max(200.0);
+                                egui::Grid::new("cdd_security_help")
+                                    .num_columns(2)
+                                    .spacing([16.0, 10.0])
+                                    .min_col_width(col_width)
+                                    .max_col_width(col_width)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        let globals = [
+                                            (
+                                                "uds_security_unlock1(level, dll_path=None, variant=\"\")",
+                                                "Full 0x27 exchange on Ch 1; returns the computed key as bytes.",
+                                            ),
+                                            (
+                                                "uds_security_unlock2(level, dll_path=None, variant=\"\")",
+                                                "Full 0x27 exchange on Ch 2; returns the computed key as bytes.",
+                                            ),
+                                            (
+                                                "unlock_security(channel, level, dll_path=None, variant=\"\")",
+                                                "Full 0x27 exchange on the given channel (1 or 2).",
+                                            ),
+                                            (
+                                                "compute_seed_key_dll(dll_path, seed, level, variant=\"\", options=None)",
+                                                "Compute a key from a seed using a Vector SeedKey DLL (Windows only).",
+                                            ),
+                                        ];
+
+                                        for (sig, desc) in globals {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(sig)
+                                                        .monospace()
+                                                        .color(sig_color),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(egui::Label::new(desc).wrap());
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(14.0);
+
+                        // --- Section 2: Input Fields ---
+                        ui.heading("Input Fields");
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                let name_width = 130.0;
+                                let desc_width = (ui.available_width() - name_width - 16.0).max(200.0);
+                                egui::Grid::new("cdd_security_fields")
+                                    .num_columns(2)
+                                    .spacing([16.0, 10.0])
+                                    .min_col_width(name_width)
+                                    .max_col_width(desc_width)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        let fields = [
+                                            (
+                                                "Provider",
+                                                "VectorDll: use a Windows SeedKey DLL.\nPythonScript: use the active script's generate_key(seed, level, variant).",
+                                            ),
+                                            (
+                                                "DLL path",
+                                                "Path to the Vector SeedKey DLL (Windows only). Leave empty when using PythonScript.",
+                                            ),
+                                            (
+                                                "Options",
+                                                "Optional DLL options string passed to the provider (e.g. extra flags).",
+                                            ),
+                                            (
+                                                "Variant",
+                                                "ECU variant name passed to the provider (e.g. \"CommonDiagnostics\"). Defaults to empty.",
+                                            ),
+                                            (
+                                                "Security level",
+                                                "UDS 0x27 seed level (odd, 0x01..0x7D). Defined by the OEM/ECU, not fixed. CDD levels shown as hints.",
+                                            ),
+                                        ];
+
+                                        for (field, desc) in fields {
+                                            ui.label(egui::RichText::new(field).strong().monospace());
+                                            ui.add(egui::Label::new(desc).wrap());
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(14.0);
+
+                        // --- Section 3: Examples ---
+                        ui.heading("Examples");
+                        ui.add_space(4.0);
+
+                        let examples = [
+                            (
+                                "Vector DLL provider",
+                                "key = unlock_security(1, 0x01, \"C:/path/to/SeedKey.dll\", \"CommonDiagnostics\")\nprint(\"unlocked, key =\", key.hex())",
+                            ),
+                            (
+                                "Python script provider (active tab defines generate_key)",
+                                "def generate_key(seed, level, variant):\n    mask = level & 0xFF\n    return bytes([b ^ mask for b in seed])\n\nkey = uds_security_unlock2(0x03, variant=\"CommonDiagnostics\")\nprint(\"unlocked, key =\", key.hex())",
+                            ),
+                            (
+                                "Manual key computation",
+                                "seed = [0x11, 0x22, 0x33]\nkey = compute_seed_key_dll(\"C:/path/to/SeedKey.dll\", seed, 0x01, \"CommonDiagnostics\")\nprint(\"key =\", key.hex())",
+                            ),
+                        ];
+
+                        for (title, code) in examples {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(title).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("📋 Copy").clicked() {
+                                        ui.ctx().copy_text(code.to_owned());
+                                    }
+                                });
+                            });
+
+                            egui::Frame::NONE
+                                .fill(code_bg)
+                                .stroke(code_stroke)
+                                .corner_radius(6.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(code).monospace(),
+                                        )
+                                        .selectable(true),
+                                    );
+                                });
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+        diag.show_security_help = open;
+    }
 }
 
 fn render_loaded_cdd_status(diag: &mut DiagnosticsState, ui: &mut egui::Ui) {

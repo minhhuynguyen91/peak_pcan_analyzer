@@ -302,6 +302,7 @@ struct ScriptMessageSubscriber {
 #[derive(Clone, Debug)]
 pub struct DiagnosticsState {
     pub show_window: bool,
+    pub show_security_help: bool,
     pub channel: u8,
     pub log: Vec<UdsLogEntry>,
     can1: ChannelDiagnosticsState,
@@ -395,6 +396,7 @@ impl Default for DiagnosticsState {
     fn default() -> Self {
         Self {
             show_window: false,
+            show_security_help: false,
             channel: 1,
             log: Vec::new(),
             can1: ChannelDiagnosticsState::new(1),
