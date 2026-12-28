@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
-use crate::state::{parse_hex_bytes, ChannelProtocol, LinMode, TesterPresentConfig, UdsAddressing, UdsServiceEntry};
+use crate::state::{
+    parse_hex_bytes, ChannelProtocol, LinMode, SecurityProviderType, TesterPresentConfig,
+    UdsAddressing, UdsServiceEntry,
+};
 use crate::tx_generator::{ChannelTxList, TxMessageEntry};
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
 
@@ -69,6 +72,26 @@ pub struct SessionConfig {
     pub tester_present_can1: TesterPresentConfig,
     #[serde(default)]
     pub tester_present_can2: TesterPresentConfig,
+    #[serde(default)]
+    pub seed_key_dll_path_can1: Option<PathBuf>,
+    #[serde(default)]
+    pub seed_key_dll_path_can2: Option<PathBuf>,
+    #[serde(default)]
+    pub ecu_variant_can1: String,
+    #[serde(default)]
+    pub ecu_variant_can2: String,
+    #[serde(default)]
+    pub dll_options_can1: String,
+    #[serde(default)]
+    pub dll_options_can2: String,
+    #[serde(default)]
+    pub security_level_can1: u32,
+    #[serde(default)]
+    pub security_level_can2: u32,
+    #[serde(default)]
+    pub security_provider_type_can1: SecurityProviderType,
+    #[serde(default)]
+    pub security_provider_type_can2: SecurityProviderType,
     #[serde(default)]
     pub custom_cdd_services_can1: Vec<CustomCddServiceConfig>,
     #[serde(default)]
@@ -166,6 +189,44 @@ impl SessionConfig {
                 .channel_state(2)
                 .map(|state| state.custom_pdu_input.clone())
                 .unwrap_or_default(),
+            seed_key_dll_path_can1: diagnostics
+                .channel_state(1)
+                .and_then(|state| state.seed_key_dll_path.clone()),
+            seed_key_dll_path_can2: diagnostics
+                .channel_state(2)
+                .and_then(|state| state.seed_key_dll_path.clone()),
+            ecu_variant_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.ecu_variant.clone())
+                .unwrap_or_default(),
+            ecu_variant_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.ecu_variant.clone())
+                .unwrap_or_default(),
+            dll_options_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.dll_options.clone())
+                .unwrap_or_default(),
+            dll_options_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.dll_options.clone())
+                .unwrap_or_default(),
+            security_level_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.security_level)
+                .unwrap_or_default(),
+            security_level_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.security_level)
+                .unwrap_or_default(),
+            security_provider_type_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.security_provider_type)
+                .unwrap_or_default(),
+            security_provider_type_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.security_provider_type)
+                .unwrap_or_default(),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             ldf_can1_path: ui_guard.ldf_can1.loaded_file_paths.first().cloned(),
@@ -215,6 +276,16 @@ impl SessionConfig {
         let custom_cdd_services_can2 = self.custom_cdd_services_can2;
         let custom_pdu_can1 = self.custom_pdu_can1;
         let custom_pdu_can2 = self.custom_pdu_can2;
+        let seed_key_dll_path_can1 = self.seed_key_dll_path_can1;
+        let seed_key_dll_path_can2 = self.seed_key_dll_path_can2;
+        let ecu_variant_can1 = self.ecu_variant_can1;
+        let ecu_variant_can2 = self.ecu_variant_can2;
+        let dll_options_can1 = self.dll_options_can1;
+        let dll_options_can2 = self.dll_options_can2;
+        let security_level_can1 = self.security_level_can1;
+        let security_level_can2 = self.security_level_can2;
+        let security_provider_type_can1 = self.security_provider_type_can1;
+        let security_provider_type_can2 = self.security_provider_type_can2;
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -350,10 +421,20 @@ impl SessionConfig {
         if let Some(state) = diagnostics.channel_state_mut(1) {
             state.uds_addressing = uds_addressing_can1;
             state.tester_present = tester_present_can1;
+            state.seed_key_dll_path = seed_key_dll_path_can1;
+            state.ecu_variant = ecu_variant_can1;
+            state.dll_options = dll_options_can1;
+            state.security_level = security_level_can1;
+            state.security_provider_type = security_provider_type_can1;
         }
         if let Some(state) = diagnostics.channel_state_mut(2) {
             state.uds_addressing = uds_addressing_can2;
             state.tester_present = tester_present_can2;
+            state.seed_key_dll_path = seed_key_dll_path_can2;
+            state.ecu_variant = ecu_variant_can2;
+            state.dll_options = dll_options_can2;
+            state.security_level = security_level_can2;
+            state.security_provider_type = security_provider_type_can2;
         }
         drop(diagnostics);
 
@@ -515,6 +596,16 @@ mod tests {
             custom_cdd_services_can2: Vec::new(),
             custom_pdu_can1: "2E F1 90 31 32 33".to_string(),
             custom_pdu_can2: String::new(),
+            seed_key_dll_path_can1: Some(PathBuf::from("/tmp/seedkey.dll")),
+            seed_key_dll_path_can2: None,
+            ecu_variant_can1: "CommonDiagnostics".to_string(),
+            ecu_variant_can2: String::new(),
+            dll_options_can1: "OptA=1".to_string(),
+            dll_options_can2: String::new(),
+            security_level_can1: 0x11,
+            security_level_can2: 0x03,
+            security_provider_type_can1: SecurityProviderType::VectorDll,
+            security_provider_type_can2: SecurityProviderType::PythonScript,
             dbc_can1_paths: vec![
                 PathBuf::from("/tmp/can1/first.dbc"),
                 PathBuf::from("/tmp/can1/second.dbc"),
@@ -600,6 +691,22 @@ mod tests {
         assert_eq!(loaded.custom_cdd_services_can2, cfg.custom_cdd_services_can2);
         assert_eq!(loaded.custom_pdu_can1, cfg.custom_pdu_can1);
         assert_eq!(loaded.custom_pdu_can2, cfg.custom_pdu_can2);
+        assert_eq!(loaded.seed_key_dll_path_can1, cfg.seed_key_dll_path_can1);
+        assert_eq!(loaded.seed_key_dll_path_can2, cfg.seed_key_dll_path_can2);
+        assert_eq!(loaded.ecu_variant_can1, cfg.ecu_variant_can1);
+        assert_eq!(loaded.ecu_variant_can2, cfg.ecu_variant_can2);
+        assert_eq!(loaded.dll_options_can1, cfg.dll_options_can1);
+        assert_eq!(loaded.dll_options_can2, cfg.dll_options_can2);
+        assert_eq!(loaded.security_level_can1, cfg.security_level_can1);
+        assert_eq!(loaded.security_level_can2, cfg.security_level_can2);
+        assert_eq!(
+            loaded.security_provider_type_can1,
+            cfg.security_provider_type_can1
+        );
+        assert_eq!(
+            loaded.security_provider_type_can2,
+            cfg.security_provider_type_can2
+        );
         assert_eq!(loaded.graph_windows, cfg.graph_windows);
         assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
         assert_eq!(loaded.can2_protocol, cfg.can2_protocol);

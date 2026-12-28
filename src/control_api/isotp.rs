@@ -100,6 +100,7 @@ pub(super) async fn receive_isotp(
         let cancel = AtomicBool::new(false);
         let rx_res = receive_isotp_payload(
             &tx,
+            &stats,
             &msg_rx,
             &cancel,
             request.channel,
@@ -204,7 +205,7 @@ pub(super) fn wait_for_isotp_message_with_data(
 
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match receive_isotp_payload(tx, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining)
+        match receive_isotp_payload(tx, &stats, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining)
         {
             Ok(payload) if expected_data.is_none_or(|expected| payload.as_slice() == expected) => {
                 timestamp_ms = ((stats.elapsed_sec() * 1000.0).round() as u64).max(1);

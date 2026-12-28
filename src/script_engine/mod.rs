@@ -2,12 +2,15 @@ mod bus;
 mod can_utils;
 mod isotp;
 
+pub(crate) use can_utils::can_utils::make_module;
+
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
+    mpsc as std_mpsc,
     Arc, Mutex,
 };
 use std::thread;
@@ -18,14 +21,22 @@ use tokio::sync::mpsc;
 use vm::{
     builtins::{PyBaseExceptionRef, PyListRef},
     function::OptionalArg,
-    Interpreter, PyObjectRef, VirtualMachine,
+    scope::Scope,
+    Interpreter, PyObjectRef, PyResult, VirtualMachine,
 };
 
 use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop, MessageFilter};
 use isotp::ISOTP_DEFAULT_RX_TIMEOUT_MS;
-pub(crate) use isotp::{receive_isotp_payload, request_isotp_payload, send_isotp_payload};
+pub(crate) use isotp::{
+    receive_uds_payload, receive_isotp_payload, request_isotp_payload, send_uds_payload,
+    send_isotp_payload,
+};
 
 use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats, WorkerCommand};
+use crate::uds_security::{
+    perform_security_access, PythonProvider, KeyGenRequest, SecurityAccessOutcome, SecurityError,
+    SeedKeyProvider, VectorDllProvider,
+};
 
 const DEFAULT_SCRIPT_CODE: &str = r#"# Python Test Script for CAN 1 & CAN 2
 # Standard library examples: import json, struct, time, math
@@ -82,7 +93,12 @@ impl ScriptEntry {
         }
     }
 
-    pub fn start(&self, cmd_tx: mpsc::UnboundedSender<WorkerCommand>, stats: Arc<SharedStats>) {
+    pub fn start(
+        &self,
+        cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+        stats: Arc<SharedStats>,
+        script_ctrl: Arc<Mutex<ScriptController>>,
+    ) {
         if self.is_running.load(Ordering::Relaxed) {
             return;
         }
@@ -115,7 +131,15 @@ impl ScriptEntry {
                 let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
                     Rc::new(RefCell::new(Vec::new()));
 
-                register_can_globals(vm, &scope, &cmd_tx, &stats, &stop_flag, &callback_active);
+                register_can_globals(
+                    vm,
+                    &scope,
+                    &cmd_tx,
+                    &stats,
+                    &stop_flag,
+                    &callback_active,
+                    Arc::clone(&script_ctrl),
+                );
                 register_print_global(vm, &scope, &script_name, &stats);
 
                 let message_class =
@@ -192,11 +216,12 @@ pub(super) fn format_python_error(
 
 fn register_can_globals(
     vm: &VirtualMachine,
-    scope: &vm::scope::Scope,
+    scope: &Scope,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &Arc<SharedStats>,
     stop_flag: &Arc<AtomicBool>,
     callback_active: &Arc<AtomicBool>,
+    script_ctrl: Arc<Mutex<ScriptController>>,
 ) {
     let make_sender = |channel: u8, is_fd: bool| {
         let tx = cmd_tx.clone();
@@ -395,6 +420,264 @@ fn register_can_globals(
             )
             .unwrap();
     }
+
+    register_security_globals(vm, scope, cmd_tx, stats, Arc::clone(&script_ctrl));
+}
+
+fn register_security_globals(
+    vm: &VirtualMachine,
+    scope: &Scope,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &Arc<SharedStats>,
+    script_ctrl: Arc<Mutex<ScriptController>>,
+) {
+    let cmd_tx = cmd_tx.clone();
+    let stats = Arc::clone(stats);
+    let script_ctrl = Arc::clone(&script_ctrl);
+
+    register_locked_security_function(
+        vm,
+        scope,
+        "uds_security_unlock1",
+        make_unlock(1, &cmd_tx, &stats, Arc::clone(&script_ctrl)),
+    );
+    register_locked_security_function(
+        vm,
+        scope,
+        "uds_security_unlock2",
+        make_unlock(2, &cmd_tx, &stats, Arc::clone(&script_ctrl)),
+    );
+    register_locked_security_function5(
+        vm,
+        scope,
+        "unlock_security",
+        make_unlock_channel(&cmd_tx, &stats, Arc::clone(&script_ctrl)),
+    );
+
+    scope
+        .globals
+        .set_item(
+            "compute_seed_key_dll",
+            vm.new_function(
+                "compute_seed_key_dll",
+                move |dll_path: PyObjectRef,
+                      seed: PyListRef,
+                      level: u32,
+                      variant: OptionalArg<PyObjectRef>,
+                      options: OptionalArg<PyObjectRef>,
+                      vm: &VirtualMachine|
+                      -> PyResult<Vec<u8>> {
+                    let dll_path = dll_path.str(vm)?.to_string();
+                    let variant = match variant {
+                        OptionalArg::Missing => String::new(),
+                        OptionalArg::Present(obj) => obj.str(vm)?.to_string(),
+                    };
+                    let options = match options {
+                        OptionalArg::Missing => None,
+                        OptionalArg::Present(obj) if vm.is_none(&obj) => None,
+                        OptionalArg::Present(obj) => Some(obj.str(vm)?.to_string()),
+                    };
+                    let req = KeyGenRequest {
+                        seed: extract_byte_list(&seed, vm)?,
+                        security_level: level,
+                        variant,
+                        options,
+                        max_key_size: 64,
+                    };
+                    let provider = VectorDllProvider::new(PathBuf::from(dll_path))
+                        .map_err(|e| vm.new_runtime_error(e.to_string()))?;
+                    provider
+                        .generate_key(&req)
+                        .map_err(|e| vm.new_runtime_error(e.to_string()))
+                },
+            )
+            .into(),
+            vm,
+        )
+        .unwrap();
+}
+
+fn register_locked_security_function(
+    vm: &VirtualMachine,
+    scope: &Scope,
+    name: &'static str,
+    func: impl Fn(
+        u32,
+        OptionalArg<PyObjectRef>,
+        OptionalArg<PyObjectRef>,
+        &VirtualMachine,
+    ) -> PyResult<Vec<u8>>
+    + 'static,
+) {
+    scope
+        .globals
+        .set_item(name, vm.new_function(name, func).into(), vm)
+        .unwrap();
+}
+
+fn register_locked_security_function5(
+    vm: &VirtualMachine,
+    scope: &Scope,
+    name: &'static str,
+    func: impl Fn(
+        u8,
+        u32,
+        OptionalArg<PyObjectRef>,
+        OptionalArg<PyObjectRef>,
+        &VirtualMachine,
+    ) -> PyResult<Vec<u8>>
+    + 'static,
+) {
+    scope
+        .globals
+        .set_item(name, vm.new_function(name, func).into(), vm)
+        .unwrap();
+}
+
+fn make_unlock(
+    channel: u8,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &Arc<SharedStats>,
+    script_ctrl: Arc<Mutex<ScriptController>>,
+) -> impl Fn(
+    u32,
+    OptionalArg<PyObjectRef>,
+    OptionalArg<PyObjectRef>,
+    &VirtualMachine,
+) -> PyResult<Vec<u8>> + 'static {
+    let cmd_tx = cmd_tx.clone();
+    let stats = Arc::clone(stats);
+    move |level: u32,
+          dll_path: OptionalArg<PyObjectRef>,
+          variant: OptionalArg<PyObjectRef>,
+          vm: &VirtualMachine|
+          -> PyResult<Vec<u8>> {
+        let dll_path = match dll_path {
+            OptionalArg::Missing => None,
+            OptionalArg::Present(obj) if vm.is_none(&obj) => None,
+            OptionalArg::Present(obj) => Some(obj.str(vm)?.to_string()),
+        };
+        let variant = match variant {
+            OptionalArg::Missing => String::new(),
+            OptionalArg::Present(obj) => obj.str(vm)?.to_string(),
+        };
+        run_unlock(channel, level, dll_path, variant, &cmd_tx, &stats, &script_ctrl, vm)
+    }
+}
+
+fn make_unlock_channel(
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &Arc<SharedStats>,
+    script_ctrl: Arc<Mutex<ScriptController>>,
+) -> impl Fn(
+    u8,
+    u32,
+    OptionalArg<PyObjectRef>,
+    OptionalArg<PyObjectRef>,
+    &VirtualMachine,
+) -> PyResult<Vec<u8>> + 'static {
+    let cmd_tx = cmd_tx.clone();
+    let stats = Arc::clone(stats);
+    move |channel: u8,
+          level: u32,
+          dll_path: OptionalArg<PyObjectRef>,
+          variant: OptionalArg<PyObjectRef>,
+          vm: &VirtualMachine|
+          -> PyResult<Vec<u8>> {
+        let dll_path = match dll_path {
+            OptionalArg::Missing => None,
+            OptionalArg::Present(obj) if vm.is_none(&obj) => None,
+            OptionalArg::Present(obj) => Some(obj.str(vm)?.to_string()),
+        };
+        let variant = match variant {
+            OptionalArg::Missing => String::new(),
+            OptionalArg::Present(obj) => obj.str(vm)?.to_string(),
+        };
+        run_unlock(channel, level, dll_path, variant, &cmd_tx, &stats, &script_ctrl, vm)
+    }
+}
+
+fn run_unlock(
+    channel: u8,
+    level: u32,
+    dll_path: Option<String>,
+    variant: String,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &Arc<SharedStats>,
+    script_ctrl: &Arc<Mutex<ScriptController>>,
+    vm: &VirtualMachine,
+) -> PyResult<Vec<u8>> {
+    let result = (|| -> Result<Vec<u8>, String> {
+        let diag = stats
+            .diagnostics
+            .lock()
+            .map_err(|_| "diagnostics state lock is poisoned".to_string())?;
+        let channel_state = diag
+            .channel_state(channel)
+            .ok_or_else(|| format!("no diagnostics state for channel {channel}"))?;
+        let is_fd = channel_state.is_fd;
+        let (tx_id, _is_extended) = channel_state.outgoing_request_target();
+        let rx_id = channel_state.resp_id;
+        drop(diag);
+
+        let provider: Box<dyn SeedKeyProvider> = match &dll_path {
+            Some(path) => Box::new(
+                VectorDllProvider::new(PathBuf::from(path)).map_err(|e| e.to_string())?,
+            ),
+            None => Box::new(PythonProvider::new(Arc::clone(script_ctrl))),
+        };
+
+        let cancel = AtomicBool::new(false);
+        let (msg_tx, msg_rx) = std_mpsc::sync_channel(512);
+        let (_sub_id, _dropped) = stats.subscribe_script_messages(msg_tx)?;
+
+        let mut send = |pdu: &[u8]| -> Result<(), SecurityError> {
+            send_uds_payload(
+                cmd_tx,
+                stats,
+                &cancel,
+                channel,
+                is_fd,
+                tx_id,
+                rx_id,
+                Some(&msg_rx),
+                pdu,
+            )
+            .map_err(|e| SecurityError::Transport(e))
+        };
+        let mut recv = |timeout: Duration| -> Result<Vec<u8>, SecurityError> {
+            receive_uds_payload(
+                cmd_tx,
+                stats,
+                &cancel,
+                channel,
+                is_fd,
+                tx_id,
+                rx_id,
+                &msg_rx,
+                timeout,
+            )
+            .map_err(|e| SecurityError::Transport(e))
+        };
+
+        let outcome = perform_security_access(
+            provider.as_ref(),
+            level,
+            &variant,
+            None,
+            &mut send,
+            &mut recv,
+            Duration::from_secs(10),
+        )
+        .map_err(|e| e.to_string())?;
+
+        match outcome {
+            SecurityAccessOutcome::Unlocked { key, .. } => Ok(key),
+            SecurityAccessOutcome::AlreadyUnlocked { .. } => Ok(Vec::new()),
+        }
+    })();
+
+    result.map_err(|e| vm.new_runtime_error(e))
 }
 
 fn register_print_global(
@@ -624,7 +907,7 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
 "#,
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()));
+        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Finished successfully");
     }
@@ -649,7 +932,7 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
 
         let script = ScriptEntry::new("main.py", Some(script_path.clone()), code);
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()));
+        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
         wait_for_status(&script, "Finished successfully");
 
         fs::remove_dir_all(directory).unwrap();
@@ -663,7 +946,7 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
             "import unavailable_helper\n",
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()));
+        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Import help:");
         let status = script.last_status.lock().unwrap().clone();
@@ -690,7 +973,7 @@ def handle_message(message):
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats));
+        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Listening for CAN messages");
         stats
@@ -733,7 +1016,7 @@ def handle_any_message(message):
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats));
+        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Listening for CAN messages");
         stats
@@ -810,7 +1093,7 @@ assert on_wait == 1
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats));
+        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         let publisher_stats = Arc::clone(&stats);
         let stop_pub = Arc::new(AtomicBool::new(false));
@@ -853,7 +1136,7 @@ assert on_invalid_id == -1
 "#,
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()));
+        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Finished successfully");
     }
@@ -870,7 +1153,7 @@ print("line two")
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats));
+        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
 
         wait_for_status(&script, "Finished successfully");
         let logs = stats.console_logs.lock().unwrap();

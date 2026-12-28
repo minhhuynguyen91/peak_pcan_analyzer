@@ -66,7 +66,11 @@ pub(super) async fn run_script(
         .get_mut(script_index)
         .ok_or_else(|| ApiError::internal("script controller returned an invalid index"))?;
     script.name = request.name;
-    script.start(state.backend.script_command_sender(), state.backend.stats());
+    script.start(
+        state.backend.script_command_sender(),
+        state.backend.stats(),
+        state.scripts.clone(),
+    );
     let response = RunScriptResponse {
         name: script.name.clone(),
         path: script

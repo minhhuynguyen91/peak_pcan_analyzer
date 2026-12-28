@@ -68,7 +68,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
     if trigger_start {
         if let Some(active) = script.active_script() {
-            active.start(app.cmd_tx.clone(), app.stats.clone());
+            active.start(app.cmd_tx.clone(), app.stats.clone(), app.script.clone());
         }
     }
     if trigger_stop {

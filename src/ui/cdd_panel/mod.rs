@@ -1,5 +1,6 @@
 mod console;
 mod dtc_view;
+mod security;
 mod service_tree;
 mod toolbar;
 
@@ -33,6 +34,7 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let dark_mode = app.dark_mode;
     let stats = app.stats.clone();
     let cmd_tx = app.cmd_tx.clone();
+    let script_ctrl = app.script.clone();
     let can1_protocol = app.can1_protocol;
     let can2_protocol = app.can2_protocol;
 
@@ -68,6 +70,17 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             toolbar::render_top_bar(&mut diag, &stats, can1_protocol, can2_protocol, popup_ctx);
             service_tree::render_service_tree_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
             egui::CentralPanel::default().show(popup_ctx, |ui| {
+                let channel_id = diag.channel;
+                security::render_security_access_panel(
+                    &stats,
+                    &script_ctrl,
+                    &mut diag,
+                    channel_id,
+                    is_running,
+                    &cmd_tx,
+                    ui,
+                );
+                ui.separator();
                 ui.label(
                     egui::RichText::new("View:").strong().small().color(AppColors::TEXT_MUTED),
                 );

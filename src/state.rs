@@ -40,6 +40,26 @@ pub enum UdsAddressing {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SecurityProviderType {
+    #[default]
+    VectorDll,
+    PythonScript,
+}
+
+impl SecurityProviderType {
+    pub const VARIANTS: [SecurityProviderType; 2] =
+        [SecurityProviderType::VectorDll, SecurityProviderType::PythonScript];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VectorDll => "Vector DLL",
+            Self::PythonScript => "Python Script",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TesterPresentSubfunction {
     #[default]
     Standard,
@@ -282,6 +302,7 @@ struct ScriptMessageSubscriber {
 #[derive(Clone, Debug)]
 pub struct DiagnosticsState {
     pub show_window: bool,
+    pub show_security_help: bool,
     pub channel: u8,
     pub log: Vec<UdsLogEntry>,
     can1: ChannelDiagnosticsState,
@@ -315,6 +336,18 @@ pub struct ChannelDiagnosticsState {
     pub custom_dataset_hex: String,
     pub diag_view_tab: DiagTab,
     pub dtc_state: ChannelDtcState,
+
+    /// Persisted per-channel SeedKey configuration (session save/load).
+    pub seed_key_dll_path: Option<PathBuf>,
+    pub ecu_variant: String,
+    pub dll_options: String,
+    pub security_level: u32,
+    pub security_provider_type: SecurityProviderType,
+    /// Last security access status shown in the UI status indicator.
+    pub security_status: String,
+    /// Security access levels (service 0x27 subfunctions) advertised by a
+    /// loaded .cdd, used to pre-populate the UI level selector.
+    pub cdd_security_levels: Vec<u32>,
 }
 
 impl ChannelDiagnosticsState {
@@ -348,6 +381,13 @@ impl ChannelDiagnosticsState {
             custom_dataset_hex: String::new(),
             diag_view_tab: DiagTab::Console,
             dtc_state: ChannelDtcState::default(),
+            seed_key_dll_path: None,
+            ecu_variant: String::new(),
+            dll_options: String::new(),
+            security_level: 0x01,
+            security_provider_type: SecurityProviderType::default(),
+            security_status: String::new(),
+            cdd_security_levels: Vec::new(),
         }
     }
 }
@@ -356,6 +396,7 @@ impl Default for DiagnosticsState {
     fn default() -> Self {
         Self {
             show_window: false,
+            show_security_help: false,
             channel: 1,
             log: Vec::new(),
             can1: ChannelDiagnosticsState::new(1),
@@ -464,8 +505,11 @@ impl ChannelDiagnosticsState {
             .first()
             .map(|first| first.request_hex.clone())
             .unwrap_or_default();
-        self.cdd_file_name = db.loaded_file_name;
-        self.cdd_file_path = db.loaded_file_path;
+        self.cdd_file_name = db.loaded_file_name.clone();
+        let loaded_file_path = db.loaded_file_path.clone();
+        self.cdd_file_path = loaded_file_path;
+        self.ecu_variant = db.ecu_variant_name().unwrap_or_default();
+        self.cdd_security_levels = db.security_levels();
         self.active_req_sid = None;
         self.active_service_idx = None;
         self.last_feedback = None;

@@ -151,6 +151,30 @@ Sends an ISO-TP request and waits for the reassembled ISO-TP response (`request_
 
 ---
 
+### 5. UDS Security Access (`0x27`) (script globals)
+
+Scripts run via `/scripts/run` can use the following globals (all return the computed key as `bytes`, or an empty `bytes` when the ECU is already unlocked):
+
+| Global | Signature | Description |
+| :--- | :--- | :--- |
+| `uds_security_unlock1` | `uds_security_unlock1(level, dll_path=None, variant="")` | Performs the full 0x27 Seed/Key exchange on channel 1. |
+| `uds_security_unlock2` | `uds_security_unlock2(level, dll_path=None, variant="")` | Performs the full 0x27 Seed/Key exchange on channel 2. |
+| `unlock_security` | `unlock_security(channel, level, dll_path=None, variant="")` | Performs the full 0x27 Seed/Key exchange on the given channel (1 or 2). |
+| `compute_seed_key_dll` | `compute_seed_key_dll(dll_path, seed, level, variant="", options=None)` | Computes a key from a seed using a Vector SeedKey DLL (Windows only). `seed` is a list of bytes. |
+
+- `dll_path`: optional path to a Vector SeedKey `.dll`. When omitted, the active Python script must define `generate_key(seed, level, variant) -> bytes`.
+- `variant`: ECU variant name (e.g. `"CommonDiagnostics"`); defaults to `""`.
+- `level`: UDS security access level (`0x01`, `0x03`, …).
+- Returns `bytes` (the computed key, or empty bytes when already unlocked).
+- Raises on transport error, NRC, or DLL failure.
+
+```python
+key = unlock_security(1, 0x01, "C:/path/to/SeedKey.dll", "CommonDiagnostics")
+print("unlocked, key =", key.hex())
+```
+
+---
+
 ## Example (`curl`)
 
 ```bash
