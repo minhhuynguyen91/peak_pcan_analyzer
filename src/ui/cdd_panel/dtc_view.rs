@@ -52,10 +52,14 @@ fn render_dtc_toolbar(
     let read_enabled = is_running && can_send;
 
     ui.group(|ui| {
+        // Ensure the group shrinks/expands cleanly with the parent container
+        ui.set_max_width(ui.available_width());
+
         ui.label(RichText::new("Fault Memory (UDS 0x19 / 0x14)").strong());
         ui.add_space(4.0);
 
-        ui.horizontal(|ui| {
+        // Row 1: Manual DTC actions (wraps if window is narrow)
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     read_enabled,
@@ -66,6 +70,7 @@ fn render_dtc_toolbar(
                 let mask = diag.dtc_state.filter_mask;
                 send_uds_request(diag, cmd_tx, vec![0x19, 0x02, mask], 0x19);
             }
+
             ui.label("Status mask:");
             egui::ComboBox::from_id_salt("dtc_status_mask_combo")
                 .selected_text(format!("0x{:02X}", diag.dtc_state.filter_mask))
@@ -82,20 +87,28 @@ fn render_dtc_toolbar(
                         "Pending (0x04)",
                     );
                 });
+
             if ui
                 .add_enabled(read_enabled, egui::Button::new("Read Supported (19 0A)"))
                 .clicked()
             {
                 send_uds_request(diag, cmd_tx, vec![0x19, 0x0A, 0xFF], 0x19);
             }
+
             if ui
                 .add_enabled(read_enabled, egui::Button::new("Clear All DTCs (14 FF FF FF)"))
                 .clicked()
             {
                 diag.dtc_state.show_clear_confirm = true;
             }
-            ui.add_space(8.0);
+        });
+
+        ui.add_space(4.0);
+
+        // Row 2: Auto-Refresh & Cyclic Read on a new line (also wraps if narrow)
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut diag.dtc_state.auto_refresh, "Auto-Refresh (1 s)");
+            ui.add_space(8.0);
             ui.checkbox(&mut diag.dtc_state.dtc_cyclic.enabled, "Cyclic Read (19 02)");
             ui.add_enabled(
                 diag.dtc_state.dtc_cyclic.enabled,
@@ -111,6 +124,7 @@ fn render_dtc_toolbar(
         render_export_button(diag, stats, ui);
     });
 }
+
 
 fn render_clear_confirm_dialog(
     diag: &mut DiagnosticsState,
