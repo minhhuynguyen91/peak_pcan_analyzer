@@ -96,6 +96,15 @@ fn render_dtc_toolbar(
             }
             ui.add_space(8.0);
             ui.checkbox(&mut diag.dtc_state.auto_refresh, "Auto-Refresh (1 s)");
+            ui.checkbox(&mut diag.dtc_state.dtc_cyclic.enabled, "Cyclic Read (19 02)");
+            ui.add_enabled(
+                diag.dtc_state.dtc_cyclic.enabled,
+                egui::DragValue::new(&mut diag.dtc_state.dtc_cyclic.interval_ms)
+                    .range(100..=60_000)
+                    .speed(100)
+                    .suffix(" ms"),
+            )
+            .on_hover_text("Periodically send Read DTCs over the active channel's ISO-TP transport.");
         });
 
         render_clear_confirm_dialog(diag, cmd_tx, ctx);

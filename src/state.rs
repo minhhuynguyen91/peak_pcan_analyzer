@@ -217,6 +217,21 @@ pub struct DtcRecord {
     pub extended_data: Vec<DtcExtendedRecord>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DtcCyclicConfig {
+    pub enabled: bool,
+    pub interval_ms: u32,
+}
+
+impl Default for DtcCyclicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: 1000,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ChannelDtcState {
     pub availability_mask: Option<u8>,
@@ -226,6 +241,7 @@ pub struct ChannelDtcState {
     pub last_updated: Option<Instant>,
     pub last_auto_read: Option<Instant>,
     pub auto_refresh: bool,
+    pub dtc_cyclic: DtcCyclicConfig,
     pub show_clear_confirm: bool,
     pub clear_confirm_safety: bool,
     pub cdd_dtc_entries: HashMap<u32, CddDtcEntry>,
@@ -241,6 +257,7 @@ impl Default for ChannelDtcState {
             last_updated: None,
             last_auto_read: None,
             auto_refresh: false,
+            dtc_cyclic: DtcCyclicConfig::default(),
             show_clear_confirm: false,
             clear_confirm_safety: false,
             cdd_dtc_entries: HashMap::new(),
