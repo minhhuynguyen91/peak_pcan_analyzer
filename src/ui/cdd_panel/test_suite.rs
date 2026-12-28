@@ -296,94 +296,69 @@ pub fn render_test_suite_panel(
         }
     }
 
-    ui.horizontal(|ui| {
+    // Header + Metadata
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new("CANdelaStudio Lite - Test Sequence")
                 .strong()
-                .size(16.0),
+                .size(15.0),
         );
         ui.separator();
         ui.label(format!("{} queued", diag.test_queue.len()));
+        ui.separator();
         ui.label(format!("{} results", results.len()));
-    });
-    ui.add_space(4.0);
+        ui.separator();
 
-    ui.group(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let cdd = diag
-                .cdd_file_name
-                .clone()
-                .or_else(|| {
-                    diag.cdd_file_path
-                        .as_ref()
-                        .and_then(|path| path.file_name())
-                        .map(|name| name.to_string_lossy().to_string())
-                })
-                .unwrap_or_else(|| "not loaded".to_string());
-            let provider = match diag.security_provider_type {
-                SecurityProviderType::VectorDll => diag
-                    .seed_key_dll_path
+        let cdd = diag
+            .cdd_file_name
+            .clone()
+            .or_else(|| {
+                diag.cdd_file_path
                     .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "Vector DLL not selected".to_string()),
-                SecurityProviderType::PythonScript => "Python callback".to_string(),
-            };
-            ui.label(
-                egui::RichText::new(format!(
-                    "CDD: {cdd} | Provider: {provider} | Req/Resp: 0x{:03X}/0x{:03X} | Functional: 0x{:03X} | Addressing: {} | {} | {} | Tester Present: {}",
-                    diag.req_id,
-                    diag.resp_id,
-                    diag.transport.func_can_id,
-                    if diag.uds_addressing == UdsAddressing::Physical {
-                        "Physical"
-                    } else {
-                        "Functional"
-                    },
-                    if diag.is_fd { "CAN FD" } else { "CAN" },
-                    if diag.transport.brs { "on" } else { "off" },
-                    if diag.tester_present.enabled {
-                        format!(
-                            "active (0x{:02X}, {} ms)",
-                            diag.tester_present.subfunction as u8,
-                            diag.tester_present.interval_ms
-                        )
-                    } else {
-                        "disabled".to_string()
-                    },
-                ))
-                .size(11.0)
-                .color(AppColors::TEXT_MUTED),
-            );
-        });
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "not loaded".to_string());
+        let provider = match diag.security_provider_type {
+            SecurityProviderType::VectorDll => diag
+                .seed_key_dll_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Vector DLL not selected".to_string()),
+            SecurityProviderType::PythonScript => "Python callback".to_string(),
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "CDD: {cdd} | Provider: {provider} | Req/Resp: 0x{:03X}/0x{:03X} | Func: 0x{:03X} | {} | {} | BRS: {} | TP: {}",
+                diag.req_id,
+                diag.resp_id,
+                diag.transport.func_can_id,
+                if diag.uds_addressing == UdsAddressing::Physical {
+                    "Physical"
+                } else {
+                    "Functional"
+                },
+                if diag.is_fd { "CAN FD" } else { "CAN" },
+                if diag.transport.brs { "on" } else { "off" },
+                if diag.tester_present.enabled {
+                    format!(
+                        "active (0x{:02X}, {} ms)",
+                        diag.tester_present.subfunction as u8,
+                        diag.tester_present.interval_ms
+                    )
+                } else {
+                    "disabled".to_string()
+                },
+            ))
+            .size(11.0)
+            .color(AppColors::TEXT_MUTED),
+        );
     });
-    ui.add_space(6.0);
-
-    if running {
-        let current = diag.test_run.current_step();
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                egui::RichText::new(format!(
-                    "Running{}",
-                    current
-                        .as_ref()
-                        .map(|step| format!(" - {} ({})", step.service_name, step.target_label()))
-                        .unwrap_or_default()
-                ))
-                .color(AppColors::PASS_GREEN),
-            );
-        });
-    } else if !diag.test_run_error.is_empty() {
-        ui.label(egui::RichText::new(&diag.test_run_error).color(AppColors::STOP_CORAL));
-    } else if let Ok(status) = diag.export_status.lock() {
-        if !status.is_empty() {
-            ui.label(egui::RichText::new(status.as_str()).size(11.0));
-        }
-    }
     ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
+    // Run Toolbar
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!running, egui::Button::new("Run Selected"))
             .clicked()
@@ -414,15 +389,56 @@ pub fn render_test_suite_panel(
         if ui.button("Export HTML Report").clicked() {
             export_html(diag);
         }
-    });
-    ui.add_space(6.0);
 
-    ui.group(|ui| {
-        ui.label(egui::RichText::new("CD&D Services (add to queue)").strong());
+        ui.separator();
+
+        if running {
+            let current = diag.test_run.current_step();
+            ui.spinner();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Running{}",
+                    current
+                        .as_ref()
+                        .map(|step| format!(" - {} ({})", step.service_name, step.target_label()))
+                        .unwrap_or_default()
+                ))
+                .color(AppColors::PASS_GREEN),
+            );
+        } else if !diag.test_run_error.is_empty() {
+            ui.label(egui::RichText::new(&diag.test_run_error).color(AppColors::STOP_CORAL));
+        } else if let Ok(status) = diag.export_status.lock() {
+            if !status.is_empty() {
+                ui.label(egui::RichText::new(status.as_str()).size(11.0));
+            }
+        }
+    });
+
+    ui.separator();
+
+    // Left Panel: CD&D Services (uses show_inside for clean height filling in egui 0.31)
+    egui::SidePanel::left("cdd_services_side_panel")
+        .resizable(true)
+        .default_width(300.0)
+        .width_range(220.0..=450.0)
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("CD&D Services").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} loaded", diag.services.len()))
+                            .size(10.0)
+                            .color(AppColors::TEXT_MUTED),
+                    );
+                });
+            });
+
             ui.add(
                 egui::TextEdit::singleline(&mut diag.test_suite_search)
+                    .desired_width(f32::INFINITY)
                     .hint_text("Filter by service name or PDU..."),
             );
+
             ui.horizontal(|ui| {
                 if ui.button("Add All").clicked() {
                     let services: Vec<(String, String)> = diag
@@ -438,11 +454,8 @@ pub fn render_test_suite_panel(
                     diag.test_queue.clear();
                 }
             });
-            ui.label(
-                egui::RichText::new(format!("{} services loaded", diag.services.len()))
-                    .size(10.0)
-                    .color(AppColors::TEXT_MUTED),
-            );
+
+            ui.separator();
 
             let query = diag.test_suite_search.to_lowercase();
             let entries: Vec<(String, String)> = diag
@@ -456,185 +469,239 @@ pub fn render_test_suite_panel(
                 .map(|service| (service.name.clone(), service.request_hex.clone()))
                 .collect();
 
-            egui::ScrollArea::vertical()
-                .max_height(300.0)
-                .show(ui, |ui| {
-                    TableBuilder::new(ui)
-                        .column(Column::auto())
-                        .column(Column::remainder())
-                        .header(20.0, |mut row| {
-                            row.col(|ui| {
-                                ui.label("Service / Request");
-                            });
-                            row.col(|_ui| {});
-                        })
-                        .body(|mut body| {
-                            for (_, (name, request_hex)) in entries.iter().enumerate() {
-                                body.row(24.0, |mut row| {
-                                    row.col(|ui| {
-                                        if ui.button("+").clicked() {
-                                            add_service_step(diag, name, request_hex);
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.label(name);
-                                            ui.label(
+            ui.push_id("cdd_services_table", |ui| {
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::exact(28.0))
+                    .column(Column::remainder().clip(true))
+                    .header(22.0, |mut row| {
+                        row.col(|_| {});
+                        row.col(|ui| {
+                            ui.strong("Service / Request");
+                        });
+                    })
+                    .body(|mut body| {
+                        for (name, request_hex) in &entries {
+                            body.row(36.0, |mut row| {
+                                row.col(|ui| {
+                                    if ui.button("+").clicked() {
+                                        add_service_step(diag, name, request_hex);
+                                    }
+                                });
+                                row.col(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(name).truncate());
+                                        ui.add(
+                                            egui::Label::new(
                                                 egui::RichText::new(request_hex)
                                                     .monospace()
                                                     .size(10.0)
                                                     .color(AppColors::TEXT_MUTED),
-                                            );
-                                        });
-                                    });
-                                    row.col(|_ui| {});
-                                });
-                            }
-                        });
-                });
-        });
-
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Test Queue").strong());
-                ui.separator();
-                if ui.button("Select All").clicked() {
-                    for step in &mut diag.test_queue {
-                        step.enabled = true;
-                    }
-                }
-                if ui.button("Clear").clicked() {
-                    diag.test_queue.clear();
-                }
-            });
-            ui.label(
-                egui::RichText::new("Edit payload hex, reorder, then run. Results update live.")
-                    .size(10.0)
-                    .color(AppColors::TEXT_MUTED),
-            );
-
-            let queue: Vec<UdsTestStep> = diag.test_queue.clone();
-            let mut latest: std::collections::HashMap<u64, &UdsTestResult> =
-                std::collections::HashMap::new();
-            for result in &results {
-                latest.insert(result.step.id, result);
-            }
-            let current_id = diag.test_run.current_step().map(|step| step.id);
-            let mut actions: Vec<RowAction> = Vec::new();
-
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                TableBuilder::new(ui)
-                    .column(Column::auto())
-                    .column(Column::auto())
-                    .column(Column::auto())
-                    .column(Column::auto())
-                    .column(Column::remainder())
-                    .header(20.0, |mut row| {
-                        row.col(|ui| {
-                            ui.label("En");
-                        });
-                        row.col(|ui| {
-                            ui.label("#");
-                        });
-                        row.col(|ui| {
-                            ui.label("Service / SID-Sub");
-                        });
-                        row.col(|ui| {
-                            ui.label("Request payload (hex)");
-                        });
-                        row.col(|ui| {
-                            ui.label("Status");
-                        });
-                        row.col(|ui| {
-                            ui.label("Move / Remove");
-                        });
-                    })
-                    .body(|mut body| {
-                        for (index, step) in queue.iter().enumerate() {
-                            body.row(24.0, |mut row| {
-                                let mut enabled = step.enabled;
-                                row.col(|ui| {
-                                    ui.checkbox(&mut enabled, "");
-                                    if enabled != step.enabled {
-                                        actions.push(RowAction::SetEnabled(index, enabled));
-                                    }
-                                });
-                                row.col(|ui| {
-                                    ui.label(format!("{}", index + 1));
-                                });
-                                row.col(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(&step.service_name);
-                                        ui.label(
-                                            egui::RichText::new(step.target_label())
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(AppColors::TEXT_MUTED),
+                                            )
+                                            .truncate(),
                                         );
-                                    });
-                                });
-                                row.col(|ui| {
-                                    let mut payload = step.payload_hex.clone();
-                                    let response = ui.text_edit_singleline(&mut payload);
-                                    if response.changed() {
-                                        actions.push(RowAction::SetPayload(index, payload));
-                                    }
-                                });
-                                row.col(|ui| {
-                                    let status_text = if running && current_id == Some(step.id) {
-                                        "Running...".to_string()
-                                    } else if let Some(result) = latest.get(&step.id) {
-                                        match &result.status {
-                                            TestStepStatus::Pass => "PASS".to_string(),
-                                            TestStepStatus::FailNrc(nrc, _) => {
-                                                format!("NRC 0x{nrc:02X}")
-                                            }
-                                            TestStepStatus::Timeout => "TIMEOUT".to_string(),
-                                            TestStepStatus::Error(_) => "ERROR".to_string(),
-                                        }
-                                    } else {
-                                        "Queued".to_string()
-                                    };
-                                    let color = if running && current_id == Some(step.id) {
-                                        AppColors::PASS_GREEN
-                                    } else {
-                                        match latest.get(&step.id).map(|result| &result.status) {
-                                            Some(TestStepStatus::Pass) => AppColors::PASS_GREEN,
-                                            Some(TestStepStatus::FailNrc(_, _))
-                                            | Some(TestStepStatus::Timeout)
-                                            | Some(TestStepStatus::Error(_)) => AppColors::STOP_CORAL,
-                                            None => AppColors::TEXT_MUTED,
-                                        }
-                                    };
-                                    ui.label(egui::RichText::new(status_text).color(color));
-                                });
-                                row.col(|ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui.button("★").clicked() {
-                                            actions.push(RowAction::Select(index));
-                                        }
-                                        if ui.button("↑").clicked() {
-                                            actions.push(RowAction::Move(index, -1));
-                                        }
-                                        if ui.button("↓").clicked() {
-                                            actions.push(RowAction::Move(index, 1));
-                                        }
-                                        if ui.button("✕").clicked() {
-                                            actions.push(RowAction::Remove(index));
-                                        }
                                     });
                                 });
                             });
                         }
                     });
             });
-
-            let (updated_queue, selected) = apply_row_actions(queue, &actions);
-            diag.test_queue = updated_queue;
-            if let Some(selected) = selected {
-                diag.test_suite_selected_row =
-                Some(selected.min(diag.test_queue.len().saturating_sub(1)));
-            }
         });
+
+    // Right Area: Test Queue
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Test Queue").strong());
+            ui.separator();
+            if ui.button("Select All").clicked() {
+                for step in &mut diag.test_queue {
+                    step.enabled = true;
+                }
+            }
+            if ui.button("Clear").clicked() {
+                diag.test_queue.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("Edit payload hex, reorder, then run.")
+                        .size(10.0)
+                        .color(AppColors::TEXT_MUTED),
+                );
+            });
+        });
+
+        ui.separator();
+
+        let queue: Vec<UdsTestStep> = diag.test_queue.clone();
+        let mut latest: std::collections::HashMap<u64, &UdsTestResult> =
+            std::collections::HashMap::new();
+        for result in &results {
+            latest.insert(result.step.id, result);
+        }
+        let current_id = diag.test_run.current_step().map(|step| step.id);
+        let mut actions: Vec<RowAction> = Vec::new();
+
+        ui.push_id("uds_test_queue_table", |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::exact(28.0))
+                .column(Column::exact(28.0))
+                .column(Column::initial(190.0).at_least(110.0).clip(true))
+                .column(Column::remainder().at_least(130.0).clip(true))
+                .column(Column::exact(88.0))
+                .column(Column::exact(106.0))
+                .header(22.0, |mut row| {
+                    row.col(|ui| {
+                        ui.strong("En");
+                    });
+                    row.col(|ui| {
+                        ui.strong("#");
+                    });
+                    row.col(|ui| {
+                        ui.strong("Service / SID-Sub");
+                    });
+                    row.col(|ui| {
+                        ui.strong("Request payload (hex)");
+                    });
+                    row.col(|ui| {
+                        ui.strong("Status");
+                    });
+                    row.col(|ui| {
+                        ui.strong("Move / Remove");
+                    });
+                })
+                .body(|mut body| {
+                    for (index, step) in queue.iter().enumerate() {
+                        let is_selected = diag.test_suite_selected_row == Some(index);
+                        body.row(44.0, |mut row| {
+                            row.set_selected(is_selected);
+
+                            let mut enabled = step.enabled;
+                            row.col(|ui| {
+                                ui.checkbox(&mut enabled, "");
+                                if enabled != step.enabled {
+                                    actions.push(RowAction::SetEnabled(index, enabled));
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.label(format!("{}", index + 1));
+                            });
+                            row.col(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(&step.service_name).truncate());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(step.target_label())
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(AppColors::TEXT_MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            row.col(|ui| {
+                                let mut payload = step.payload_hex.clone();
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut payload)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if response.changed() {
+                                    actions.push(RowAction::SetPayload(index, payload));
+                                }
+                            });
+                            row.col(|ui| {
+                                let status_text = if running && current_id == Some(step.id) {
+                                    "Running...".to_string()
+                                } else if let Some(result) = latest.get(&step.id) {
+                                    match &result.status {
+                                        TestStepStatus::Pass => "PASS".to_string(),
+                                        TestStepStatus::FailNrc(nrc, _) => {
+                                            format!("NRC 0x{nrc:02X}")
+                                        }
+                                        TestStepStatus::Timeout => "TIMEOUT".to_string(),
+                                        TestStepStatus::Error(_) => "ERROR".to_string(),
+                                    }
+                                } else {
+                                    "Queued".to_string()
+                                };
+                                let color = if running && current_id == Some(step.id) {
+                                    AppColors::PASS_GREEN
+                                } else {
+                                    match latest.get(&step.id).map(|result| &result.status) {
+                                        Some(TestStepStatus::Pass) => AppColors::PASS_GREEN,
+                                        Some(TestStepStatus::FailNrc(_, _))
+                                        | Some(TestStepStatus::Timeout)
+                                        | Some(TestStepStatus::Error(_)) => AppColors::STOP_CORAL,
+                                        None => AppColors::TEXT_MUTED,
+                                    }
+                                };
+                                ui.label(egui::RichText::new(status_text).color(color));
+                            });
+                            row.col(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                let star = if is_selected {
+                                    egui::RichText::new("★").color(AppColors::PASS_GREEN)
+                                } else {
+                                    egui::RichText::new("☆")
+                                };
+                                if ui.small_button(star).clicked() {
+                                    actions.push(RowAction::Select(index));
+                                }
+
+                                ui.vertical(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            index > 0,
+                                            egui::Button::new("Up")
+                                                .small()
+                                                .min_size(egui::vec2(42.0, 16.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(RowAction::Move(index, -1));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            index + 1 < queue.len(),
+                                            egui::Button::new("Down")
+                                                .small()
+                                                .min_size(egui::vec2(42.0, 16.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(RowAction::Move(index, 1));
+                                    }
+                                });
+
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("X").color(AppColors::STOP_CORAL),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(RowAction::Remove(index));
+                                }
+                            });
+                        });
+                    }
+                });
+        });
+
+        let (updated_queue, selected) = apply_row_actions(queue, &actions);
+        diag.test_queue = updated_queue;
+        if let Some(selected) = selected {
+            diag.test_suite_selected_row =
+                Some(selected.min(diag.test_queue.len().saturating_sub(1)));
+        }
+    });
 }
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

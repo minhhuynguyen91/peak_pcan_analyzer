@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::mpsc;
 
+use crate::arxml::ArxmlDatabase;
 use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
-use crate::arxml::ArxmlDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
@@ -124,6 +124,7 @@ pub struct PcanProFdApp {
     pub(crate) cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
     pub(crate) stats: Arc<SharedStats>,
     pub(crate) start_time: Option<Instant>,
+    pub(crate) show_test_suite_window: bool,
     pub(crate) can1_enabled: bool,
     pub(crate) can2_enabled: bool,
     pub(crate) can1_protocol: ChannelProtocol,
@@ -157,6 +158,7 @@ impl PcanProFdApp {
             cmd_tx,
             stats,
             start_time: None,
+            show_test_suite_window: false,
             can1_enabled: true,
             can2_enabled: true,
             can1_protocol: ChannelProtocol::Can,
@@ -195,6 +197,7 @@ impl eframe::App for PcanProFdApp {
         toolbar::render_toolbar(self, ctx, is_running);
         statusbar::render_statusbar(self, ctx, is_running);
         workspace::render_workspace(self, ctx);
+        workspace::render_test_suite_window(self, ctx);
         tx_panel::render_tx_generator_window(self, ctx);
         lin_panel::render_lin_generator_window(self, ctx);
         script_panel::render_script_window(self, ctx);

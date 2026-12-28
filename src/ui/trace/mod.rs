@@ -103,10 +103,22 @@ fn render_launcher_bar(
         ui.horizontal_wrapped(|ui| {
             render_group_box(ui, "Trace channels", |ui| {
                 render_channel_toggle(
-                    ui, 1, app.can1_protocol, show_can1, dbc1_name, ldf1_name, &app.trace_ui,
+                    ui,
+                    1,
+                    app.can1_protocol,
+                    show_can1,
+                    dbc1_name,
+                    ldf1_name,
+                    &app.trace_ui,
                 );
                 render_channel_toggle(
-                    ui, 2, app.can2_protocol, show_can2, dbc2_name, ldf2_name, &app.trace_ui,
+                    ui,
+                    2,
+                    app.can2_protocol,
+                    show_can2,
+                    dbc2_name,
+                    ldf2_name,
+                    &app.trace_ui,
                 );
             });
 
@@ -153,6 +165,10 @@ fn render_launcher_bar(
                 if ui.toggle_value(&mut show_console, console_label).changed() {
                     app.trace_ui.lock().unwrap().show_console_window = show_console;
                 }
+                ui.separator();
+                if ui.button("🧪 UDS Test Suite").clicked() {
+                    app.show_test_suite_window = true;
+                }
                 if ui.button("📈 Add Graph").clicked() {
                     if let Ok(mut trace_guard) = app.trace_ui.lock() {
                         graph::add_graph_window(&mut trace_guard);
@@ -163,14 +179,15 @@ fn render_launcher_bar(
 
         // Row 2: Actions (normal left-to-right, compact height)
         ui.horizontal(|ui| {
-        // Group 3: Global Trace Actions
+            // Group 3: Global Trace Actions
             render_group_box(ui, "Actions", |ui| {
                 if ui.button("💾 Export Combined").clicked() {
                     toolbar::export_combined_traces(&app.stats, &app.trace_ui);
                 }
 
                 let confirm_id = ui.make_persistent_id("confirm_clear_all_traces");
-                let is_confirming = ui.memory(|mem| mem.data.get_temp::<bool>(confirm_id).unwrap_or(false));
+                let is_confirming =
+                    ui.memory(|mem| mem.data.get_temp::<bool>(confirm_id).unwrap_or(false));
 
                 if is_confirming {
                     let confirm_btn = egui::Button::new(
@@ -206,7 +223,10 @@ fn render_group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&m
         .fill(visuals.faint_bg_color) // Subtle card background contrast
         .inner_margin(egui::Margin::symmetric(10, 6))
         .corner_radius(6.0)
-        .stroke(Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color))
+        .stroke(Stroke::new(
+            1.0_f32,
+            visuals.widgets.noninteractive.bg_stroke.color,
+        ))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
