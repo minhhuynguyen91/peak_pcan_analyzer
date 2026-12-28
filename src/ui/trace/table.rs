@@ -145,22 +145,25 @@ fn render_filtered_channel_table(
     let mut signal_cache: HashMap<usize, Vec<(String, String)>> = HashMap::new();
     let table_clip_rect = ui.clip_rect();
 
-    TableBuilder::new(ui)
-        .id_salt(format!("popup_trace_table_ch_{channel}"))
-        .sense(egui::Sense::click())
-        .striped(true)
-        .resizable(true)
-        .stick_to_bottom(!group_by_message)
-        .column(Column::initial(95.0).at_least(75.0)) // Time + Expander
-        .column(Column::initial(50.0).at_least(40.0)) // Chn
-        .column(Column::initial(65.0).at_least(50.0)) // ID
-        .column(Column::initial(130.0).at_least(80.0)) // Name
-        .column(Column::initial(78.0).at_least(65.0)) // Event Type
-        .column(Column::initial(48.0).at_least(36.0)) // Dir
-        .column(Column::initial(36.0).at_least(28.0)) // DLC
-        .column(Column::remainder().at_least(180.0)) // Data / Error Summary
-        .header(22.0, |mut header| render_table_header(&mut header))
-        .body(|body| {
+    egui::ScrollArea::horizontal()
+        .id_salt(format!("popup_trace_hscroll_ch_{channel}"))
+        .show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt(format!("popup_trace_table_ch_{channel}"))
+                .sense(egui::Sense::click())
+                .striped(true)
+                .resizable(true)
+                .stick_to_bottom(!group_by_message)
+                .column(Column::initial(95.0).at_least(85.0))   // Time + Expander
+                .column(Column::initial(55.0).at_least(45.0))   // Chn
+                .column(Column::initial(65.0).at_least(55.0))   // ID
+                .column(Column::initial(120.0).at_least(70.0))  // Name
+                .column(Column::initial(80.0).at_least(65.0))   // Event Type
+                .column(Column::initial(42.0).at_least(35.0))   // Dir
+                .column(Column::initial(38.0).at_least(30.0))   // DLC
+                .column(Column::remainder().at_least(200.0))    // Data / Error Summary
+                .header(24.0, |mut header| render_table_header(&mut header))
+                .body(|body| {
             // Account for the 22px header height so overlay detail rows don't paint over the header
             let mut body_clip_rect = table_clip_rect;
             body_clip_rect.min.y = (body_clip_rect.min.y + 22.0).min(body_clip_rect.max.y);
@@ -204,6 +207,7 @@ fn render_filtered_channel_table(
                 }
             });
         });
+    });
 }
 
 fn decode_frame_signals(
@@ -430,13 +434,31 @@ fn render_main_row(
     let is_err = frame.kind == TraceEventKind::CanError;
     let is_anchor = filter.delta_t1 == Some(frame.timestamp_sec)
         || filter.delta_t2 == Some(frame.timestamp_sec);
+
+    let is_group_mode = filter.display_mode == TraceDisplayMode::GroupByMessage;
     let is_inspected = filter.inspected_frame.as_ref().is_some_and(|inspected| {
-        inspected.timestamp_sec == frame.timestamp_sec
-            && inspected.channel == frame.channel
+        let same_msg = inspected.channel == frame.channel
             && inspected.protocol == frame.protocol
             && inspected.id == frame.id
+            && inspected.is_extended == frame.is_extended;
+
+        if is_group_mode {
+            same_msg
+        } else {
+            same_msg && inspected.timestamp_sec == frame.timestamp_sec
+        }
     });
+
     row.set_selected(is_anchor || is_inspected);
+
+    // Helper to bold text when this row is actively inspected
+    let style_text = |rt: RichText| -> RichText {
+        if is_inspected {
+            rt.strong()
+        } else {
+            rt
+        }
+    };
 
     // Time + Expander
     row.col(|ui| {
@@ -448,6 +470,7 @@ fn render_main_row(
                 || (frame.protocol == TraceProtocol::Lin
                     && can_expand_message
                     && ldf_db.frame(frame.id as u8).is_some());
+
             if can_expand {
                 let arrow = if expanded { "▼" } else { "▶" };
                 if ui.small_button(arrow).clicked() {
@@ -457,19 +480,23 @@ fn render_main_row(
                         expanded_rows.insert((channel, frame_idx));
                     }
                 }
-            } else {
+            } else if can_expand_message {
+                // Only pad when other rows in this view have expander arrows
                 ui.add_space(18.0);
             }
+
             let time_color = if is_err {
                 AppColors::STOP_CORAL
+            } else if is_inspected {
+                AppColors::TEXT_PRIMARY
             } else {
                 AppColors::TIMESTAMP
             };
-            ui.label(
+            ui.label(style_text(
                 RichText::new(format!("{:.6}", frame.timestamp_sec))
                     .monospace()
                     .color(time_color),
-            );
+            ));
         });
     });
 
@@ -480,9 +507,9 @@ fn render_main_row(
         } else {
             AppColors::TEXT_MUTED
         };
-        ui.label(
+        ui.label(style_text(
             RichText::new(format!("{} {}", frame.protocol.label(), frame.channel)).color(ch_color),
-        );
+        ));
     });
 
     // ID
@@ -513,9 +540,15 @@ fn render_main_row(
             } else {
                 AppColors::DBC_NAME
             };
-            ui.label(RichText::new(msg_name).color(name_color));
+            let resp = ui.add(
+                egui::Label::new(style_text(RichText::new(msg_name).color(name_color))).truncate(),
+            );
+            if msg_name != "-" {
+                resp.on_hover_text(msg_name);
+            }
         }
     });
+
 
     // Event Type
     row.col(|ui| {
@@ -538,7 +571,10 @@ fn render_main_row(
                 (format!("{} Frame", frame.protocol.label()), None)
             };
             let response = ui.add(
-                egui::Label::new(RichText::new(event_type).color(AppColors::TEXT_MUTED)).truncate(),
+                egui::Label::new(style_text(
+                    RichText::new(event_type).color(AppColors::TEXT_MUTED),
+                ))
+                .truncate(),
             );
             if let Some(hover_text) = hover_text {
                 let _ = response.on_hover_text(hover_text);
@@ -560,56 +596,72 @@ fn render_main_row(
     // DLC
     row.col(|ui| {
         if !is_err {
-            ui.label(
+            ui.label(style_text(
                 RichText::new(format!("{}", frame.data.len()))
                     .monospace()
                     .color(AppColors::TEXT_MUTED),
-            );
+            ));
         }
     });
 
     // Data / Error Summary
-    let mut ctrl_or_command = false;
     row.col(|ui| {
-        ctrl_or_command = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
         if is_err {
             let summary = error_summary_text(frame);
             ui.add(
-                egui::Label::new(
+                egui::Label::new(style_text(
                     RichText::new(summary.clone())
                         .monospace()
                         .color(AppColors::STOP_CORAL),
-                )
+                ))
                 .truncate(),
             )
             .on_hover_text(summary);
         } else {
             let data = frame.data_hex();
             ui.add(
-                egui::Label::new(
+                egui::Label::new(style_text(
                     RichText::new(data.clone())
                         .monospace()
                         .color(AppColors::TEXT_PRIMARY),
-                )
+                ))
                 .truncate(),
             )
             .on_hover_text(data);
         }
     });
 
-    if row.response().clicked() && ctrl_or_command {
-        filter.inspected_frame = Some(frame.clone());
-        filter.sidebar_open = true;
-        filter.sidebar_view = SidebarView::Inspector;
-        if filter.delta_t1.is_none() && filter.delta_t2.is_none() {
-            filter.delta_t1 = Some(frame.timestamp_sec);
-        } else {
-            if let Some(previous_t2) = filter.delta_t2.take() {
-                filter.delta_t1 = Some(previous_t2);
+
+    // Toggle inspection on click; ctrl+click groups two messages for Δt
+    let row_resp = row.response();
+    if row_resp.clicked() {
+        let is_ctrl = row_resp.ctx.input(|i| i.modifiers.ctrl);
+
+        if is_ctrl {
+            if filter.delta_t1.is_none() && filter.delta_t2.is_none() {
+                filter.delta_t1 = Some(frame.timestamp_sec);
+            } else {
+                if let Some(previous_t2) = filter.delta_t2.take() {
+                    filter.delta_t1 = Some(previous_t2);
+                }
+                filter.delta_t2 = Some(frame.timestamp_sec);
             }
-            filter.delta_t2 = Some(frame.timestamp_sec);
+        } else if is_inspected {
+            filter.inspected_frame = None;
+        } else {
+            filter.inspected_frame = Some(frame.clone());
+            filter.sidebar_open = true;
+            filter.sidebar_view = SidebarView::Inspector;
         }
     }
+
+    // Esc ungroups Δt and unbolds the message row
+    if row_resp.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        filter.inspected_frame = None;
+        filter.delta_t1 = None;
+        filter.delta_t2 = None;
+    }
+
 }
 
 fn row_opaque_bg(ui: &egui::Ui, row_idx: usize) -> Color32 {

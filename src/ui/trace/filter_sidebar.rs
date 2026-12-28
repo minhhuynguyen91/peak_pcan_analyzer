@@ -96,12 +96,10 @@ pub(super) fn render_inspector_sidebar(
             ui.heading("Result Inspector");
             let Some(frame) = filter.inspected_frame.as_ref() else {
                 ui.add_space(12.0);
-                ui.label(
-                    RichText::new(
-                        "Ctrl + Click any message row to inspect payload, decoded signals, and Δt.",
-                    )
-                    .color(AppColors::TEXT_MUTED),
-                );
+                    ui.label(
+                        RichText::new("Click any message row to inspect its payload and signals.\nCtrl + Click two rows to measure Δt.")
+                            .color(AppColors::TEXT_MUTED),
+                    );
                 return;
             };
 
