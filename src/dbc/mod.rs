@@ -18,6 +18,7 @@ pub struct DecodedSignal {
     pub name: String,
     pub value: String,
     pub numeric_value: f64,
+    pub raw_value: u64,
     pub value_description: Option<String>,
 }
 
@@ -392,6 +393,7 @@ fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
         name: signal.definition.name().clone(),
         value,
         numeric_value,
+        raw_value: raw,
         value_description,
     })
 }
