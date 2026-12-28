@@ -34,21 +34,49 @@ pub(super) fn render_popup_toolbar(
 ) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let filter_btn = egui::Button::new("⧩ Filter").selected(filter.sidebar_open);
+        // 1. Sidebar Toggle Group
+        let inspector_active =
+            filter.sidebar_open && filter.sidebar_view == crate::filter::SidebarView::Inspector;
+        let filter_active =
+            filter.sidebar_open && filter.sidebar_view == crate::filter::SidebarView::Filter;
+
+        if ui.selectable_label(inspector_active, "Inspector").clicked() {
+            if inspector_active {
+                filter.sidebar_open = false;
+            } else {
+                filter.sidebar_view = crate::filter::SidebarView::Inspector;
+                filter.sidebar_open = true;
+            }
+        }
+        if ui.selectable_label(filter_active, "⧩ Filter").clicked() {
+            if filter_active {
+                filter.sidebar_open = false;
+            } else {
+                filter.sidebar_view = crate::filter::SidebarView::Filter;
+                filter.sidebar_open = true;
+            }
+        }
+
+        // Filter ON/OFF Pill
+        let (filter_text, filter_color) = if filter.filter_enabled {
+            ("ON", AppColors::PASS_GREEN)
+        } else {
+            ("OFF", AppColors::TEXT_MUTED)
+        };
         if ui
-            .add(filter_btn)
-            .on_hover_text("Show/Hide Analysis Filter Tree")
+            .button(RichText::new(filter_text).strong().color(filter_color))
+            .on_hover_text("Toggle active filters")
             .clicked()
         {
-            filter.sidebar_open = !filter.sidebar_open;
+            filter.filter_enabled = !filter.filter_enabled;
         }
 
         ui.separator();
 
+        // 2. Capture Controls
         let pause_label = if *paused { "▶ Resume" } else { "⏸ Pause" };
         if ui
             .add(egui::Button::new(pause_label).selected(*paused))
-            .on_hover_text("Pause trace updates to inspect decoded signal values")
             .clicked()
         {
             if *paused {
@@ -61,107 +89,120 @@ pub(super) fn render_popup_toolbar(
             }
         }
 
-        ui.separator();
-
+        // 3. Database Loader & Compact Status
         if protocol == ChannelProtocol::Can {
-            if ui.button(format!("➕ Add CAN {channel} DB")).clicked() {
+            let total_dbs = dbc.loaded_file_paths.len() + arxml_db.loaded_file_paths.len();
+            let db_btn_label = if total_dbs > 0 {
+                format!("📄 DB ({total_dbs})")
+            } else {
+                "➕ Add DB".to_string()
+            };
+
+            let resp = ui.button(db_btn_label);
+            if resp.clicked() {
                 load_can_db_with_dialog(channel, dbc, arxml_db, dbc_error, arxml_error);
             }
-
-            if !dbc.loaded_file_paths.is_empty() {
-                ui.label(
-                    RichText::new(format!("📄 {} DBC(s)", dbc.loaded_file_paths.len()))
-                        .color(AppColors::DBC_NAME),
-                )
-                .on_hover_text(
-                    dbc.loaded_file_paths
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No DBC")
-                        .color(AppColors::TEXT_MUTED)
-                        .italics(),
-                );
-            }
-
-            if !arxml_db.loaded_file_paths.is_empty() {
-                ui.label(
-                    RichText::new(format!("📄 {} ARXML(s)", arxml_db.loaded_file_paths.len()))
-                        .color(AppColors::DBC_NAME),
-                )
-                .on_hover_text(
-                    arxml_db.loaded_file_paths
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No ARXML")
-                        .color(AppColors::TEXT_MUTED)
-                        .italics(),
-                );
+            if total_dbs > 0 {
+                let mut paths: Vec<String> = dbc
+                    .loaded_file_paths
+                    .iter()
+                    .chain(arxml_db.loaded_file_paths.iter())
+                    .map(|p| p.display().to_string())
+                    .collect();
+                paths.sort();
+                resp.on_hover_text(paths.join("\n"));
             }
         } else {
-            if ui.button(format!("➕ Add LIN {channel} LDF")).clicked() {
+            let total_ldfs = ldf_db.loaded_file_paths.len();
+            let ldf_btn_label = if total_ldfs > 0 {
+                format!("📄 LDF ({total_ldfs})")
+            } else {
+                "➕ Add LDF".to_string()
+            };
+
+            let resp = ui.button(ldf_btn_label);
+            if resp.clicked() {
                 load_ldf_with_dialog(channel, ldf_db, ldf_error);
             }
-
-            if !ldf_db.loaded_file_paths.is_empty() {
-                ui.label(
-                    RichText::new(format!("📄 {} LDF(s)", ldf_db.loaded_file_paths.len()))
-                        .color(AppColors::DBC_NAME),
-                )
-                .on_hover_text(
-                    ldf_db.loaded_file_paths
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No LDF")
-                        .color(AppColors::TEXT_MUTED)
-                        .italics(),
-                );
+            if total_ldfs > 0 {
+                let paths: Vec<String> = ldf_db
+                    .loaded_file_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                resp.on_hover_text(paths.join("\n"));
             }
         }
 
         ui.separator();
 
-        ui.label("🔍");
+        // 4. Search Input
         ui.add(
             egui::TextEdit::singleline(&mut filter.search_query)
-                .hint_text("<Search Name, ID, Data>")
-                .desired_width(150.0),
+                .hint_text("🔍 Search Name, ID, Data...")
+                .desired_width(170.0),
         );
         if !filter.search_query.is_empty() && ui.small_button("✖").clicked() {
             filter.search_query.clear();
         }
 
-        ui.separator();
-
-        if ui.button("💾 Export").clicked() {
-            export_channel_traces(channel, protocol, stats, dbc);
-        }
-
-        if ui.button("🗑 Clear").clicked() {
-            if let Ok(mut trace) = stats.trace_frames.lock() {
-                trace.retain(|f| f.channel != channel);
+        // 5. Right-aligned Actions (Δt, Export, Clear)
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("🗑").on_hover_text("Clear trace").clicked() {
+                if let Ok(mut trace) = stats.trace_frames.lock() {
+                    trace.retain(|f| f.channel != channel);
+                }
+                if *paused {
+                    *paused_frames = Some(Vec::new());
+                }
+                expanded_rows.retain(|(ch, _)| *ch != channel);
             }
-            if *paused {
-                *paused_frames = Some(Vec::new());
+
+            if ui.button("💾 Export").clicked() {
+                export_channel_traces(channel, protocol, stats, dbc);
             }
-            expanded_rows.retain(|(ch, _)| *ch != channel);
-        }
+
+            // Only show Δt badge when active or keep it compact
+            let delta_label = match (filter.delta_t1, filter.delta_t2) {
+                (Some(t1), Some(t2)) => format!("Δt: {}", format_delta_t(t1, t2)),
+                (Some(_), None) => "Δt: pick 2nd".to_string(),
+                _ => "Δt".to_string(),
+            };
+            if ui
+                .button(RichText::new(delta_label).monospace())
+                .on_hover_text("Click two frames to measure Δt. Click here to reset.")
+                .clicked()
+            {
+                filter.delta_t1 = None;
+                filter.delta_t2 = None;
+            }
+        });
     });
     ui.add_space(4.0);
+}
+
+fn format_delta_t(t1: f64, t2: f64) -> String {
+    let delta = t2 - t1;
+    let abs_delta = delta.abs();
+    if abs_delta < 0.001 {
+        format!("{:.3} µs", delta * 1_000_000.0)
+    } else if abs_delta < 1.0 {
+        format!("{:.3} ms", delta * 1_000.0)
+    } else {
+        format!("{delta:.3} s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_delta_t;
+
+    #[test]
+    fn scales_delta_time_for_microseconds_milliseconds_and_seconds() {
+        assert_eq!(format_delta_t(1.0, 1.000012345), "12.345 µs");
+        assert_eq!(format_delta_t(1.0, 1.012345), "12.345 ms");
+        assert_eq!(format_delta_t(1.0, 13.345), "12.345 s");
+    }
 }
 
 pub(super) fn export_combined_traces(stats: &SharedStats, trace_ui: &Mutex<TraceUiState>) {

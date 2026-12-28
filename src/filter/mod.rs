@@ -16,6 +16,14 @@ pub enum TraceProtocol {
     Lin,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarView {
+    #[default]
+    Inspector,
+    Filter,
+}
+
 impl TraceProtocol {
     pub fn label(self) -> &'static str {
         match self {
@@ -200,11 +208,25 @@ impl FilterGroup {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnalysisFilter {
     pub sidebar_open: bool,
+    #[serde(default = "default_true")]
+    pub filter_enabled: bool,
     pub groups: Vec<FilterGroup>,
     pub next_group_idx: usize,
     pub search_query: String,
     #[serde(default)]
     pub display_mode: TraceDisplayMode,
+    #[serde(default)]
+    pub sidebar_view: SidebarView,
+    #[serde(default)]
+    pub delta_t1: Option<f64>,
+    #[serde(default)]
+    pub delta_t2: Option<f64>,
+    #[serde(skip)]
+    pub inspected_frame: Option<TraceFrame>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,10 +244,15 @@ impl Default for AnalysisFilter {
 
         Self {
             sidebar_open: true,
+            filter_enabled: true,
             groups: vec![group0],
             next_group_idx: 1,
             search_query: String::new(),
             display_mode: TraceDisplayMode::Chronological,
+            sidebar_view: SidebarView::Inspector,
+            delta_t1: None,
+            delta_t2: None,
+            inspected_frame: None,
         }
     }
 }
@@ -237,6 +264,10 @@ impl AnalysisFilter {
     }
 
     pub fn apply<'a>(&self, frames: &'a [TraceFrame], dbc: &DbcDatabase) -> Vec<&'a TraceFrame> {
+        if !self.filter_enabled {
+            return frames.iter().collect();
+        }
+
         let query = self.search_query.trim().to_ascii_lowercase();
 
         frames
@@ -299,5 +330,25 @@ mod tests {
         let restored: AnalysisFilter = serde_json::from_value(legacy).unwrap();
 
         assert_eq!(restored.display_mode, TraceDisplayMode::Chronological);
+        assert!(restored.filter_enabled);
+        assert_eq!(restored.sidebar_view, SidebarView::Inspector);
+    }
+
+    #[test]
+    fn disabling_filter_passes_all_frames_without_changing_groups() {
+        let mut filter = AnalysisFilter::default();
+        filter.filter_enabled = false;
+        filter.search_query = "does-not-match".to_string();
+        let original_groups = filter.groups.clone();
+        let frames = vec![
+            TraceFrame::new_frame(1.0, 1, 0x100, false, true, vec![1]),
+            TraceFrame::new_frame(2.0, 1, 0x404, false, true, vec![2]),
+        ];
+
+        let filtered = filter.apply(&frames, &DbcDatabase::default());
+
+        assert_eq!(filtered.len(), frames.len());
+        assert_eq!(filter.groups.len(), original_groups.len());
+        assert_eq!(filter.groups[0].pass_ids, original_groups[0].pass_ids);
     }
 }

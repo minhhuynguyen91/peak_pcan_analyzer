@@ -10,6 +10,7 @@ use eframe::egui::{self, RichText, Stroke};
 
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
+use crate::filter::SidebarView;
 use crate::state::{ChannelProtocol, SharedStats};
 
 const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
@@ -194,12 +195,9 @@ fn render_launcher_bar(
                     }
                 }
             });
-
         });
     });
 }
-
-
 
 /// Renders a subtle bordered container with a muted header label to visually group controls.
 fn render_group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -223,8 +221,6 @@ fn render_group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&m
             });
         });
 }
-
-
 
 fn render_channel_toggle(
     ui: &mut egui::Ui,
@@ -442,8 +438,13 @@ fn render_popup_contents(
             .resizable(true)
             .default_width(220.0)
             .min_width(180.0)
-            .show(ctx, |ui| {
-                filter_sidebar::render_filter_sidebar(filter, dbc, channel, expanded_rows, ui);
+            .show(ctx, |ui| match filter.sidebar_view {
+                SidebarView::Inspector => {
+                    filter_sidebar::render_inspector_sidebar(filter, dbc, ldf_db, ui)
+                }
+                SidebarView::Filter => {
+                    filter_sidebar::render_filter_sidebar(filter, dbc, channel, expanded_rows, ui)
+                }
             });
     }
 

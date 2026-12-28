@@ -5,7 +5,8 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::dbc::DbcDatabase;
 use crate::filter::{
-    AnalysisFilter, CanErrorDetail, TraceDisplayMode, TraceEventKind, TraceFrame, TraceProtocol,
+    AnalysisFilter, CanErrorDetail, SidebarView, TraceDisplayMode, TraceEventKind, TraceFrame,
+    TraceProtocol,
 };
 use crate::ldf::LdfDatabase;
 use crate::state::SharedStats;
@@ -53,7 +54,7 @@ pub(super) fn clear_channel_message_order(ui: &mut egui::Ui, channel: u8) {
 
 pub(super) fn render_channel_table(
     channel: u8,
-    filter: &AnalysisFilter,
+    filter: &mut AnalysisFilter,
     stats: &SharedStats,
     dbc: &DbcDatabase,
     ldf_db: &LdfDatabase,
@@ -98,7 +99,7 @@ fn render_filtered_channel_table(
     channel: u8,
     channel_frames: &[&TraceFrame],
     is_paused: bool,
-    filter: &AnalysisFilter,
+    filter: &mut AnalysisFilter,
     dbc: &DbcDatabase,
     ldf_db: &LdfDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
@@ -146,6 +147,7 @@ fn render_filtered_channel_table(
 
     TableBuilder::new(ui)
         .id_salt(format!("popup_trace_table_ch_{channel}"))
+        .sense(egui::Sense::click())
         .striped(true)
         .resizable(true)
         .stick_to_bottom(!group_by_message)
@@ -180,6 +182,7 @@ fn render_filtered_channel_table(
                         *occurrences,
                         dbc,
                         ldf_db,
+                        filter,
                         expanded_rows,
                     );
                 }
@@ -421,9 +424,19 @@ fn render_main_row(
     occurrences: usize,
     dbc: &DbcDatabase,
     ldf_db: &LdfDatabase,
+    filter: &mut AnalysisFilter,
     expanded_rows: &mut HashSet<(u8, usize)>,
 ) {
     let is_err = frame.kind == TraceEventKind::CanError;
+    let is_anchor = filter.delta_t1 == Some(frame.timestamp_sec)
+        || filter.delta_t2 == Some(frame.timestamp_sec);
+    let is_inspected = filter.inspected_frame.as_ref().is_some_and(|inspected| {
+        inspected.timestamp_sec == frame.timestamp_sec
+            && inspected.channel == frame.channel
+            && inspected.protocol == frame.protocol
+            && inspected.id == frame.id
+    });
+    row.set_selected(is_anchor || is_inspected);
 
     // Time + Expander
     row.col(|ui| {
@@ -556,7 +569,9 @@ fn render_main_row(
     });
 
     // Data / Error Summary
+    let mut ctrl_or_command = false;
     row.col(|ui| {
+        ctrl_or_command = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
         if is_err {
             let summary = error_summary_text(frame);
             ui.add(
@@ -581,6 +596,20 @@ fn render_main_row(
             .on_hover_text(data);
         }
     });
+
+    if row.response().clicked() && ctrl_or_command {
+        filter.inspected_frame = Some(frame.clone());
+        filter.sidebar_open = true;
+        filter.sidebar_view = SidebarView::Inspector;
+        if filter.delta_t1.is_none() && filter.delta_t2.is_none() {
+            filter.delta_t1 = Some(frame.timestamp_sec);
+        } else {
+            if let Some(previous_t2) = filter.delta_t2.take() {
+                filter.delta_t1 = Some(previous_t2);
+            }
+            filter.delta_t2 = Some(frame.timestamp_sec);
+        }
+    }
 }
 
 fn row_opaque_bg(ui: &egui::Ui, row_idx: usize) -> Color32 {
