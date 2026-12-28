@@ -358,6 +358,12 @@ pub struct ChannelDiagnosticsState {
     pub test_run: crate::cdd::uds_test::TestRunHandle,
     /// Selected row in the test-queue table.
     pub test_suite_selected_row: Option<usize>,
+    /// Run mode for the CANdelaStudio Lite test runner (PR + Possible NRCs, etc.).
+    pub test_suite_run_mode: crate::cdd::uds_test::TestSuiteRunMode,
+    /// Customizable semicolon-separated PDU template used by "Fill Auto" in the custom sequence editor.
+    pub test_suite_fill_auto_template: String,
+    /// Queue step ID currently open in the per-step custom sequence editor.
+    pub test_suite_seq_editor_step_id: Option<u64>,
     /// Search filter for the CD&D service list in the test-suite tab.
     pub test_suite_search: String,
     /// Last error surfaced by a background test-run thread.
@@ -408,6 +414,9 @@ impl ChannelDiagnosticsState {
             test_results: Vec::new(),
             test_run: crate::cdd::uds_test::TestRunHandle::new(),
             test_suite_selected_row: None,
+            test_suite_run_mode: crate::cdd::uds_test::TestSuiteRunMode::default(),
+            test_suite_fill_auto_template: "10 03; 27 01".to_string(),
+            test_suite_seq_editor_step_id: None,
             test_suite_search: String::new(),
             test_run_error: String::new(),
             export_status: Arc::new(std::sync::Mutex::new(String::new())),

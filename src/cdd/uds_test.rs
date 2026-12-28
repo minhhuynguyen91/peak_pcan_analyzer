@@ -124,6 +124,13 @@ pub struct UdsTestStep {
     /// `expected_nrc` (or any NRC when that is `None`).
     #[serde(default)]
     pub expected_nrc: Option<u8>,
+    /// Optional parent queue step ID when expanded into PR/NRC test cases.
+    #[serde(default)]
+    pub parent_step_id: Option<u64>,
+    /// Optional per-step custom precondition sequence (hex PDUs, e.g. `["10 03", "27 01"]`).
+    /// When non-empty, overrides automatic preconditions for this step.
+    #[serde(default)]
+    pub custom_sequence: Vec<String>,
 }
 
 impl UdsTestStep {
@@ -145,6 +152,8 @@ impl UdsTestStep {
             payload_hex: payload_hex.into(),
             expected_positive,
             expected_nrc: None,
+            parent_step_id: None,
+            custom_sequence: Vec::new(),
         }
     }
 
@@ -172,6 +181,16 @@ impl UdsTestStep {
             hex_pdu(pdu),
             expected_positive,
         ))
+    }
+
+    pub fn expect_label(&self) -> String {
+        if self.expected_positive {
+            format!("PR 0x{:02X}", self.sid.wrapping_add(0x40))
+        } else if let Some(nrc) = self.expected_nrc {
+            format!("NRC 0x{nrc:02X}")
+        } else {
+            "Any NRC".to_string()
+        }
     }
 
     /// Build the request PDU, preferring the editable hex payload and falling
@@ -382,6 +401,546 @@ impl UdsTestTransport {
     pub fn p2_star_timeout(&self) -> Duration {
         self.p2_timeout().saturating_mul(10).max(Duration::from_secs(1))
     }
+}
+
+/// Execution mode for the CANdelaStudio Lite test runner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TestSuiteRunMode {
+    /// Run Positive Response (PR) and all ISO 14229-1 possible NRCs for each enabled UDS service.
+    #[default]
+    PrAndPossibleNrcs,
+    /// Run only the Positive Response (PR) check for each enabled UDS service.
+    PrOnly,
+    /// Run only the ISO 14229-1 possible NRC checks for each enabled UDS service.
+    PossibleNrcsOnly,
+    /// Run each enabled step once exactly as configured in the queue.
+    QueueOnly,
+}
+
+impl TestSuiteRunMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PrAndPossibleNrcs => "PR + Possible NRCs",
+            Self::PrOnly => "PR Only",
+            Self::PossibleNrcsOnly => "Possible NRCs Only",
+            Self::QueueOnly => "Queue Only",
+        }
+    }
+}
+
+/// Returns `true` if the UDS service (SID) uses a sub-function byte per ISO 14229-1.
+pub fn has_subfunction(sid: u8) -> bool {
+    matches!(
+        sid,
+        0x10 | 0x11 | 0x19 | 0x27 | 0x28 | 0x2C | 0x31 | 0x3E | 0x83 | 0x85 | 0x86 | 0x87
+    )
+}
+
+/// Returns the standard ISO 14229-1 possible Negative Response Codes (NRCs) for a UDS SID,
+/// mirroring CANdelaStudio's per-service NRC test matrix.
+pub fn possible_nrcs_for_sid(sid: u8) -> &'static [u8] {
+    match sid {
+        0x10 => &[0x11, 0x12, 0x13, 0x22, 0x7F],
+        0x11 => &[0x11, 0x12, 0x13, 0x22, 0x33, 0x7E, 0x7F],
+        0x14 => &[0x11, 0x13, 0x22, 0x31, 0x72, 0x7F],
+        0x19 => &[0x11, 0x12, 0x13, 0x31, 0x7E, 0x7F],
+        0x22 => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
+        0x23 => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
+        0x27 => &[0x11, 0x12, 0x13, 0x22, 0x24, 0x31, 0x35, 0x36, 0x37, 0x7E, 0x7F],
+        0x28 => &[0x11, 0x12, 0x13, 0x22, 0x31, 0x7E, 0x7F],
+        0x2E => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x72, 0x7F],
+        0x2F => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
+        0x31 => &[0x11, 0x12, 0x13, 0x22, 0x24, 0x31, 0x33, 0x72, 0x7E, 0x7F],
+        0x34 | 0x35 => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x70, 0x7F],
+        0x36 => &[0x11, 0x13, 0x24, 0x31, 0x71, 0x72, 0x73, 0x7F],
+        0x37 => &[0x11, 0x13, 0x24, 0x72, 0x7F],
+        0x3E => &[0x11, 0x12, 0x13, 0x7E, 0x7F],
+        0x85 => &[0x11, 0x12, 0x13, 0x22, 0x31, 0x7E, 0x7F],
+        _ if has_subfunction(sid) => &[0x11, 0x12, 0x13, 0x22, 0x31, 0x33, 0x7E, 0x7F],
+        _ => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
+    }
+}
+
+/// Build a negative-test request PDU aimed at eliciting `nrc` from `sid`.
+pub fn build_nrc_test_pdu(base_pdu: &[u8], sid: u8, nrc: u8) -> Vec<u8> {
+    if base_pdu.is_empty() {
+        return vec![sid];
+    }
+    let mut pdu = base_pdu.to_vec();
+    match nrc {
+        // IncorrectMessageLengthOrInvalidFormat: send truncated or over-long PDU
+        0x13 => {
+            if pdu.len() > 1 {
+                pdu.truncate(1);
+            } else {
+                pdu.extend_from_slice(&[0x00, 0x00, 0x00]);
+            }
+        }
+        // SubFunctionNotSupported: use an unsupported sub-function byte
+        0x12 if has_subfunction(sid) => {
+            let bad_sub = if pdu.get(1) == Some(&0x7E) { 0x7D } else { 0x7E };
+            if pdu.len() >= 2 {
+                pdu[1] = bad_sub;
+            } else {
+                pdu.push(bad_sub);
+            }
+        }
+        // RequestOutOfRange: replace DID / RID / parameter bytes with out-of-range values
+        0x31 => match sid {
+            0x22 | 0x2E | 0x2F => {
+                let target = if pdu.get(1..3) == Some(&[0xFF, 0xFE][..]) {
+                    [0xFE, 0xFE]
+                } else {
+                    [0xFF, 0xFE]
+                };
+                if pdu.len() >= 3 {
+                    pdu[1] = target[0];
+                    pdu[2] = target[1];
+                } else {
+                    pdu = vec![sid, target[0], target[1]];
+                }
+            }
+            0x31 => {
+                let target = if pdu.get(2..4) == Some(&[0xFF, 0xFE][..]) {
+                    [0xFE, 0xFE]
+                } else {
+                    [0xFF, 0xFE]
+                };
+                if pdu.len() >= 4 {
+                    pdu[2] = target[0];
+                    pdu[3] = target[1];
+                } else {
+                    let sub = pdu.get(1).copied().unwrap_or(0x01);
+                    pdu = vec![sid, sub, target[0], target[1]];
+                }
+            }
+            0x14 => {
+                pdu = vec![0x14, 0xFE, 0xFE, 0xFE];
+            }
+            _ => {
+                let start = if has_subfunction(sid) { 2 } else { 1 };
+                if pdu.len() > start {
+                    for byte in &mut pdu[start..] {
+                        *byte = if *byte == 0xFE { 0xFF } else { 0xFE };
+                    }
+                } else {
+                    pdu.push(0xFE);
+                }
+            }
+        },
+        // RequestSequenceError: out-of-order sub-function or sendKey without seed
+        0x24 => match sid {
+            0x27 => {
+                pdu = vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00];
+            }
+            0x31 => {
+                let sub = pdu.get(1).copied().unwrap_or(0x01);
+                let bad_sub = if sub == 0x01 { 0x03 } else { 0x02 };
+                if pdu.len() >= 2 {
+                    pdu[1] = bad_sub;
+                } else {
+                    pdu.push(bad_sub);
+                }
+            }
+            _ => {}
+        },
+        // InvalidKey: send a zeroed key on the even sub-function
+        0x35 if sid == 0x27 => {
+            let sub = pdu.get(1).copied().unwrap_or(0x01);
+            let key_sub = if sub % 2 == 1 { sub.wrapping_add(1) } else { sub };
+            pdu = vec![0x27, key_sub, 0x00, 0x00, 0x00, 0x00];
+        }
+        _ => {}
+    }
+    pdu
+}
+
+/// Precondition configuration for protected or sequence-dependent UDS services
+/// (e.g., `0x2E`/`0x2F`/`0x31` requiring `Session -> SecurityAccess`, and
+/// `0x34`–`0x37` requiring `Programming Session -> SecurityAccess -> 0x34 -> 0x36 -> 0x37`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencePreconditions {
+    pub enabled: bool,
+    /// Session sub-function for `0x2E`, `0x2F`, `0x31` (default `0x03` Extended).
+    pub extended_session_sub: u8,
+    /// Session sub-function for `0x34`–`0x37` (default `0x02` Programming).
+    pub programming_session_sub: u8,
+    /// Odd `0x27` SecurityAccess seed sub-function level (default `0x01`).
+    pub security_level: u8,
+    /// Optional `0x34` RequestDownload PDU from CDD/queue when testing `0x36`/`0x37`.
+    pub request_download_pdu: Option<Vec<u8>>,
+    /// Optional `0x36` TransferData PDU from CDD/queue when testing `0x37`.
+    pub transfer_data_pdu: Option<Vec<u8>>,
+}
+
+impl Default for SequencePreconditions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extended_session_sub: 0x03,
+            programming_session_sub: 0x02,
+            security_level: 0x01,
+            request_download_pdu: None,
+            transfer_data_pdu: None,
+        }
+    }
+}
+
+impl SequencePreconditions {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+}
+
+fn required_session_for_sid(sid: u8, pre: &SequencePreconditions) -> Option<u8> {
+    match sid {
+        0x2E | 0x2F | 0x31 => Some(pre.extended_session_sub),
+        0x34 | 0x35 | 0x36 | 0x37 => Some(pre.programming_session_sub),
+        _ => None,
+    }
+}
+
+fn make_precondition_step(
+    id: &mut u64,
+    parent_id: u64,
+    enabled: bool,
+    label: impl Into<String>,
+    pdu: &[u8],
+) -> UdsTestStep {
+    let mut step = UdsTestStep::from_pdu(label, pdu, true).unwrap_or_else(|| {
+        UdsTestStep::new(
+            "Precondition",
+            pdu.first().copied().unwrap_or(0),
+            pdu.get(1).copied(),
+            None,
+            hex_pdu(pdu),
+            true,
+        )
+    });
+    step.id = *id;
+    *id += 1;
+    step.enabled = enabled;
+    step.parent_step_id = Some(parent_id);
+    step
+}
+
+/// Expand queued test steps according to the selected [`TestSuiteRunMode`].
+///
+/// Steps already configured as explicit negative tests (`!step.expected_positive`)
+/// are preserved as-is so custom NRC assertions are never overwritten.
+pub fn expand_steps_for_mode(steps: &[UdsTestStep], mode: TestSuiteRunMode) -> Vec<UdsTestStep> {
+    expand_steps_with_preconditions(steps, mode, &SequencePreconditions::disabled())
+}
+
+/// Return the default auto-generated precondition PDUs for a given step,
+/// useful for pre-populating the per-step custom sequence editor.
+pub fn default_precondition_pdus_for_step(
+    step: &UdsTestStep,
+    pre: &SequencePreconditions,
+) -> Vec<String> {
+    let Some(session_sub) = required_session_for_sid(step.sid, pre) else {
+        return Vec::new();
+    };
+    let sec_level = if pre.security_level % 2 == 1 {
+        pre.security_level
+    } else {
+        pre.security_level.saturating_sub(1).max(1)
+    };
+    let mut seq = vec![
+        format!("10 {session_sub:02X}"),
+        format!("27 {sec_level:02X}"),
+    ];
+    if step.sid == 0x31 && matches!(step.sub_id, Some(0x02 | 0x03)) {
+        if let Some(rid) = step.did_or_routine {
+            let [hi, lo] = rid.to_be_bytes();
+            seq.push(format!("31 01 {hi:02X} {lo:02X}"));
+        }
+    }
+    if matches!(step.sid, 0x36 | 0x37) {
+        let pdu_34 = pre
+            .request_download_pdu
+            .as_deref()
+            .unwrap_or(&[0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
+        seq.push(hex_pdu(pdu_34));
+    }
+    if step.sid == 0x37 {
+        let pdu_36 = pre
+            .transfer_data_pdu
+            .as_deref()
+            .unwrap_or(&[0x36, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        seq.push(hex_pdu(pdu_36));
+    }
+    seq
+}
+
+/// Expand queued test steps with optional UDS sequence preconditions
+/// (`Session -> SecurityAccess -> [0x34/0x36] -> Target`).
+pub fn expand_steps_with_preconditions(
+    steps: &[UdsTestStep],
+    mode: TestSuiteRunMode,
+    pre: &SequencePreconditions,
+) -> Vec<UdsTestStep> {
+    let has_custom = steps.iter().any(|s| !s.custom_sequence.is_empty());
+    if mode == TestSuiteRunMode::QueueOnly && !pre.enabled && !has_custom {
+        return steps.to_vec();
+    }
+
+    let mut expanded = Vec::new();
+    let mut next_id = 1u64;
+    let default_34: Vec<u8> = vec![0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10];
+    let default_36: Vec<u8> = vec![0x36, 0x01, 0x00, 0x00, 0x00, 0x00];
+
+    // Track active ECU state across consecutive PR-only / QueueOnly steps to avoid
+    // redundant Session/Security/Download setup when the user queues 0x34 -> 0x36 -> 0x37.
+    let mut active_session: Option<u8> = None;
+    let mut security_unlocked = false;
+    let mut download_active = false;
+    let mut transfer_sent = false;
+
+    for step in steps {
+        if !step.expected_positive {
+            let mut single = step.clone();
+            single.parent_step_id = Some(step.id);
+            single.id = next_id;
+            next_id += 1;
+            expanded.push(single);
+            continue;
+        }
+
+        let base_pdu = step.request_pdu();
+        let req_session = if pre.enabled {
+            required_session_for_sid(step.sid, pre)
+        } else {
+            None
+        };
+
+        let emit_pr = matches!(
+            mode,
+            TestSuiteRunMode::QueueOnly
+                | TestSuiteRunMode::PrOnly
+                | TestSuiteRunMode::PrAndPossibleNrcs
+        );
+
+        if emit_pr {
+            if !step.custom_sequence.is_empty() {
+                for raw_hex in &step.custom_sequence {
+                    let pdu = parse_hex_payload(raw_hex);
+                    if pdu.is_empty() {
+                        continue;
+                    }
+                    let sid = pdu[0];
+                    let label = format!("[Pre] {} ({})", uds_service_name(sid), hex_pdu(&pdu));
+                    expanded.push(make_precondition_step(
+                        &mut next_id,
+                        step.id,
+                        step.enabled,
+                        label,
+                        &pdu,
+                    ));
+                    match sid {
+                        0x10 => {
+                            active_session = pdu.get(1).copied();
+                            security_unlocked = false;
+                            download_active = false;
+                            transfer_sent = false;
+                        }
+                        0x27 => security_unlocked = true,
+                        0x34 | 0x35 => {
+                            download_active = true;
+                            transfer_sent = false;
+                        }
+                        0x36 => transfer_sent = true,
+                        0x37 => {
+                            download_active = false;
+                            transfer_sent = false;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(session_sub) = req_session {
+                if active_session != Some(session_sub) {
+                    expanded.push(make_precondition_step(
+                        &mut next_id,
+                        step.id,
+                        step.enabled,
+                        format!("[Pre] DiagnosticSessionControl (0x10 {session_sub:02X})"),
+                        &[0x10, session_sub],
+                    ));
+                    active_session = Some(session_sub);
+                    security_unlocked = false;
+                    download_active = false;
+                    transfer_sent = false;
+                }
+                if !security_unlocked {
+                    let sec_level = if pre.security_level % 2 == 1 {
+                        pre.security_level
+                    } else {
+                        pre.security_level.saturating_sub(1).max(1)
+                    };
+                    expanded.push(make_precondition_step(
+                        &mut next_id,
+                        step.id,
+                        step.enabled,
+                        format!("[Pre] SecurityAccess (0x27 {sec_level:02X})"),
+                        &[0x27, sec_level],
+                    ));
+                    security_unlocked = true;
+                }
+
+                // RoutineControl Stop (0x02) / RequestResults (0x03) require Start (0x01) first.
+                if step.sid == 0x31 && matches!(step.sub_id, Some(0x02 | 0x03)) {
+                    if let Some(rid) = step.did_or_routine {
+                        let [hi, lo] = rid.to_be_bytes();
+                        expanded.push(make_precondition_step(
+                            &mut next_id,
+                            step.id,
+                            step.enabled,
+                            format!("[Pre] RoutineControl Start (0x31 01 {hi:02X} {lo:02X})"),
+                            &[0x31, 0x01, hi, lo],
+                        ));
+                    }
+                }
+
+                // TransferData (0x36) / RequestTransferExit (0x37) require 0x34 (-> 0x36) first.
+                if matches!(step.sid, 0x36 | 0x37) && !download_active {
+                    let pdu_34 = pre.request_download_pdu.as_deref().unwrap_or(&default_34);
+                    expanded.push(make_precondition_step(
+                        &mut next_id,
+                        step.id,
+                        step.enabled,
+                        "[Pre] RequestDownload (0x34)",
+                        pdu_34,
+                    ));
+                    download_active = true;
+                }
+                if step.sid == 0x37 && !transfer_sent {
+                    let pdu_36 = pre.transfer_data_pdu.as_deref().unwrap_or(&default_36);
+                    expanded.push(make_precondition_step(
+                        &mut next_id,
+                        step.id,
+                        step.enabled,
+                        "[Pre] TransferData (0x36)",
+                        pdu_36,
+                    ));
+                    transfer_sent = true;
+                }
+            }
+
+            let mut pr = step.clone();
+            pr.id = next_id;
+            next_id += 1;
+            pr.parent_step_id = Some(step.id);
+            pr.expected_positive = true;
+            pr.expected_nrc = None;
+            if mode != TestSuiteRunMode::QueueOnly {
+                pr.service_name = format!(
+                    "{} [PR 0x{:02X}]",
+                    step.service_name,
+                    step.sid.wrapping_add(0x40)
+                );
+            }
+            expanded.push(pr);
+
+            // Update tracked state from the executed PR step.
+            match step.sid {
+                0x10 => {
+                    active_session = step.sub_id;
+                    security_unlocked = false;
+                    download_active = false;
+                    transfer_sent = false;
+                }
+                0x27 => security_unlocked = true,
+                0x34 | 0x35 => {
+                    download_active = true;
+                    transfer_sent = false;
+                }
+                0x36 => transfer_sent = true,
+                0x37 => {
+                    download_active = false;
+                    transfer_sent = false;
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(
+            mode,
+            TestSuiteRunMode::PossibleNrcsOnly | TestSuiteRunMode::PrAndPossibleNrcs
+        ) {
+            for &nrc in possible_nrcs_for_sid(step.sid) {
+                if pre.enabled {
+                    if let Some(session_sub) = req_session {
+                        match nrc {
+                            // ServiceNotSupportedInActiveSession / SubFunctionNotSupportedInActiveSession:
+                            // drop back to Default Session (0x01)
+                            0x7E | 0x7F => {
+                                if active_session != Some(0x01) {
+                                    expanded.push(make_precondition_step(
+                                        &mut next_id,
+                                        step.id,
+                                        step.enabled,
+                                        "[Pre] DefaultSession (0x10 01)",
+                                        &[0x10, 0x01],
+                                    ));
+                                    active_session = Some(0x01);
+                                    security_unlocked = false;
+                                    download_active = false;
+                                    transfer_sent = false;
+                                }
+                            }
+                            // SecurityAccessDenied: ensure target session is active without SecurityAccess
+                            0x33 => {
+                                if active_session != Some(session_sub) || security_unlocked {
+                                    expanded.push(make_precondition_step(
+                                        &mut next_id,
+                                        step.id,
+                                        step.enabled,
+                                        "[Pre] Relock via DefaultSession (0x10 01)",
+                                        &[0x10, 0x01],
+                                    ));
+                                    expanded.push(make_precondition_step(
+                                        &mut next_id,
+                                        step.id,
+                                        step.enabled,
+                                        format!("[Pre] DiagnosticSessionControl (0x10 {session_sub:02X})"),
+                                        &[0x10, session_sub],
+                                    ));
+                                    active_session = Some(session_sub);
+                                    security_unlocked = false;
+                                    download_active = false;
+                                    transfer_sent = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let nrc_pdu = build_nrc_test_pdu(&base_pdu, step.sid, nrc);
+                let mut nrc_step = UdsTestStep::from_pdu(
+                    format!("{} [NRC 0x{nrc:02X} {}]", step.service_name, nrc_description(nrc)),
+                    &nrc_pdu,
+                    false,
+                )
+                .unwrap_or_else(|| {
+                    let mut fallback = step.clone();
+                    fallback.expected_positive = false;
+                    fallback
+                });
+                nrc_step.id = next_id;
+                next_id += 1;
+                nrc_step.enabled = step.enabled;
+                nrc_step.expected_nrc = Some(nrc);
+                nrc_step.parent_step_id = Some(step.id);
+                expanded.push(nrc_step);
+            }
+        }
+    }
+
+    expanded
 }
 
 /// Shared, non-blocking progress state for a running test sequence.
@@ -704,7 +1263,7 @@ where
                     )
                 };
 
-                if step.is_seed_request() {
+                if step.expected_positive && step.is_seed_request() {
                     let Some(provider) = provider_factory() else {
                         return Err(StepFailure::Error(
                             "No SeedKey provider configured for 0x27 (select Vector DLL or Python script)"
@@ -826,7 +1385,18 @@ fn classify_step_result(step: &UdsTestStep, rx_pdu: &[u8]) -> TestStepStatus {
             None => TestStepStatus::Pass,
         }
     } else if rx_pdu.first() == Some(&step.sid.wrapping_add(0x40)) {
-        TestStepStatus::Pass
+        if step.expected_positive {
+            TestStepStatus::Pass
+        } else {
+            let expected = step
+                .expected_nrc
+                .map(|nrc| format!("NRC 0x{nrc:02X} ({})", nrc_description(nrc)))
+                .unwrap_or_else(|| "negative response (NRC)".to_string());
+            TestStepStatus::Error(format!(
+                "Expected {expected}, received positive response 0x{:02X}",
+                rx_pdu[0]
+            ))
+        }
     } else {
         TestStepStatus::Error(format!(
             "Unexpected response SID 0x{:02X} (expected 0x{:02X} or negative NRC)",
@@ -1069,5 +1639,142 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(failure, StepFailure::Nrc(0x35, _)));
+    }
+
+    #[test]
+    fn build_nrc_test_pdu_generates_targeted_negative_requests() {
+        assert_eq!(build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x13), vec![0x22]);
+        assert_eq!(build_nrc_test_pdu(&[0x10], 0x10, 0x13), vec![0x10, 0x00, 0x00, 0x00]);
+        assert_eq!(build_nrc_test_pdu(&[0x10, 0x03], 0x10, 0x12), vec![0x10, 0x7E]);
+        assert_eq!(build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x31), vec![0x22, 0xFF, 0xFE]);
+        assert_eq!(build_nrc_test_pdu(&[0x31, 0x01, 0x12, 0x34], 0x31, 0x31), vec![0x31, 0x01, 0xFF, 0xFE]);
+        assert_eq!(build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x24), vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x35), vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn expand_steps_for_mode_covers_pr_and_possible_nrcs() {
+        let mut step = UdsTestStep::new("Read VIN", 0x22, None, Some(0xF190), "22 F1 90", true);
+        step.id = 42;
+
+        let pr_and_nrc = expand_steps_for_mode(&[step.clone()], TestSuiteRunMode::PrAndPossibleNrcs);
+        let expected_nrcs = possible_nrcs_for_sid(0x22);
+        assert_eq!(pr_and_nrc.len(), 1 + expected_nrcs.len());
+        assert!(pr_and_nrc[0].expected_positive);
+        assert_eq!(pr_and_nrc[0].expected_nrc, None);
+        assert_eq!(pr_and_nrc[0].parent_step_id, Some(42));
+
+        for (idx, &nrc) in expected_nrcs.iter().enumerate() {
+            let nrc_step = &pr_and_nrc[1 + idx];
+            assert!(!nrc_step.expected_positive);
+            assert_eq!(nrc_step.expected_nrc, Some(nrc));
+            assert_eq!(nrc_step.parent_step_id, Some(42));
+        }
+
+        let nrc_only = expand_steps_for_mode(&[step.clone()], TestSuiteRunMode::PossibleNrcsOnly);
+        assert_eq!(nrc_only.len(), expected_nrcs.len());
+        assert!(nrc_only.iter().all(|s| !s.expected_positive));
+
+        let pr_only = expand_steps_for_mode(&[step.clone()], TestSuiteRunMode::PrOnly);
+        assert_eq!(pr_only.len(), 1);
+        assert!(pr_only[0].expected_positive);
+
+        let queue_only = expand_steps_for_mode(&[step], TestSuiteRunMode::QueueOnly);
+        assert_eq!(queue_only.len(), 1);
+        assert_eq!(queue_only[0].id, 42);
+    }
+
+    #[test]
+    fn negative_step_fails_when_positive_response_received() {
+        let mut step = UdsTestStep::new("Read VIN", 0x22, None, Some(0xF190), "22", false);
+        step.expected_nrc = Some(0x13);
+        assert!(matches!(
+            classify_step_result(&step, &[0x62, 0xF1, 0x90]),
+            TestStepStatus::Error(_)
+        ));
+    }
+
+    #[test]
+    fn preconditions_prepend_session_and_security_for_routine_and_transfer_chain() {
+        let pre = SequencePreconditions {
+            enabled: true,
+            extended_session_sub: 0x03,
+            programming_session_sub: 0x02,
+            security_level: 0x05,
+            request_download_pdu: Some(vec![0x34, 0x00, 0x44, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00]),
+            transfer_data_pdu: Some(vec![0x36, 0x01, 0xAA, 0xBB]),
+        };
+
+        let mut routine_stop = UdsTestStep::new(
+            "Stop Routine",
+            0x31,
+            Some(0x02),
+            Some(0xFF00),
+            "31 02 FF 00",
+            true,
+        );
+        routine_stop.id = 10;
+
+        let seq = expand_steps_with_preconditions(&[routine_stop], TestSuiteRunMode::PrOnly, &pre);
+        let pdus: Vec<Vec<u8>> = seq.iter().map(|s| s.request_pdu()).collect();
+        assert_eq!(
+            pdus,
+            vec![
+                vec![0x10, 0x03],
+                vec![0x27, 0x05],
+                vec![0x31, 0x01, 0xFF, 0x00],
+                vec![0x31, 0x02, 0xFF, 0x00],
+            ]
+        );
+        assert!(seq.iter().all(|s| s.parent_step_id == Some(10)));
+
+        // Consecutive 0x34 -> 0x36 -> 0x37 shares session + security + download state
+        let mut s34 = UdsTestStep::new("ReqDownload", 0x34, None, None, "34 00 44 10 00 00 00 00 00 01 00", true);
+        s34.id = 1;
+        let mut s36 = UdsTestStep::new("TransferData", 0x36, Some(0x01), None, "36 01 AA BB", true);
+        s36.id = 2;
+        let mut s37 = UdsTestStep::new("TransferExit", 0x37, None, None, "37", true);
+        s37.id = 3;
+
+        let chain = expand_steps_with_preconditions(&[s34, s36, s37], TestSuiteRunMode::PrOnly, &pre);
+        let chain_sids: Vec<u8> = chain.iter().map(|s| s.sid).collect();
+        assert_eq!(chain_sids, vec![0x10, 0x27, 0x34, 0x36, 0x37]);
+        assert_eq!(chain[0].request_pdu(), vec![0x10, 0x02]);
+        assert_eq!(chain[1].request_pdu(), vec![0x27, 0x05]);
+
+        // Standalone 0x37 automatically prepends 0x10 02 -> 0x27 05 -> 0x34 -> 0x36 -> 0x37
+        let mut exit_only = UdsTestStep::new("TransferExit", 0x37, None, None, "37", true);
+        exit_only.id = 99;
+        let exit_seq = expand_steps_with_preconditions(&[exit_only], TestSuiteRunMode::PrOnly, &pre);
+        let exit_sids: Vec<u8> = exit_seq.iter().map(|s| s.sid).collect();
+        assert_eq!(exit_sids, vec![0x10, 0x27, 0x34, 0x36, 0x37]);
+    }
+
+    #[test]
+    fn custom_sequence_overrides_auto_preconditions_per_step() {
+        let pre = SequencePreconditions::default();
+        let mut step = UdsTestStep::new("Custom Routine", 0x31, Some(0x01), Some(0xAB01), "31 01 AB 01", true);
+        step.id = 77;
+        step.custom_sequence = vec![
+            "10 03".to_string(),
+            "27 03".to_string(),
+            "2E F1 90 AA BB".to_string(),
+        ];
+
+        let expanded = expand_steps_with_preconditions(&[step.clone()], TestSuiteRunMode::PrOnly, &pre);
+        let pdus: Vec<Vec<u8>> = expanded.iter().map(|s| s.request_pdu()).collect();
+        assert_eq!(
+            pdus,
+            vec![
+                vec![0x10, 0x03],
+                vec![0x27, 0x03],
+                vec![0x2E, 0xF1, 0x90, 0xAA, 0xBB],
+                vec![0x31, 0x01, 0xAB, 0x01],
+            ]
+        );
+        assert!(expanded.iter().all(|s| s.parent_step_id == Some(77)));
+
+        let defaults = default_precondition_pdus_for_step(&step, &pre);
+        assert_eq!(defaults, vec!["10 03".to_string(), "27 01".to_string()]);
     }
 }

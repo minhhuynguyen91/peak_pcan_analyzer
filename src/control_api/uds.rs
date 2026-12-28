@@ -96,6 +96,8 @@ fn build_steps(request: &UdsRunRequest) -> Vec<UdsTestStep> {
                 payload_hex: step.payload_hex.clone(),
                 expected_positive: step.expected_positive,
                 expected_nrc: step.expected_nrc,
+                parent_step_id: None,
+                custom_sequence: Vec::new(),
             }
         })
         .collect()
