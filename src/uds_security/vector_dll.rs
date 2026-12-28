@@ -33,10 +33,11 @@ impl VectorDllProvider {
     pub fn new(path: PathBuf) -> Result<Self, SecurityError> {
         #[cfg(target_os = "windows")]
         {
-            let lib = libloading::Library::new(&path).map_err(|e| {
+            let lib = unsafe { libloading::Library::new(&path) }.map_err(|e| {
                 let is_bad_exe_format = std::error::Error::source(&e)
                     .and_then(|source| source.source())
-                    .and_then(|io_error| io_error.raw_os_error())
+                    .and_then(|io_error| io_error.downcast_ref::<std::io::Error>())
+                    .and_then(|io| io.raw_os_error())
                     == Some(193);
                 if is_bad_exe_format {
                     SecurityError::UnsupportedPlatform(
