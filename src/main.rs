@@ -40,6 +40,7 @@ mod uds_dtc;
 mod control_api;
 mod lin_generator;
 mod script_engine;
+mod uds_security;
 mod tx_generator;
 
 // ============================================================================

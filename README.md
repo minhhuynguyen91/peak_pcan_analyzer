@@ -14,9 +14,22 @@ Built with `eframe`/`egui`, `tokio`, and RustPython.
 - Separate native trace popup windows for each channel.
 - Trace pause/resume and chronological or message-grouped display modes.
 - Live pass/stop analysis filter trees with ID, keyword, and payload search.
+- Trace toolbar controls for Inspector/Filter sidebar switching, independent filter enable/disable, search, export, clear, and live Δt.
+- Ctrl-click a trace row (Cmd-click on macOS) to inspect a stable frame snapshot; selecting two frames measures the time between them, and later selections advance the comparison.
+- Result Inspector shows message metadata, payload bytes in grouped hex/ASCII rows, decoded physical and raw signal values, and CAN error details.
+- Filter settings remain configured when filtering is disabled; disabled filters pass all channel frames through, and filter controls are visibly disabled in the Filter sidebar.
 - Expandable CAN error rows with `TxErr`/`RxErr` details.
 - Console window for Python output and CAN transmit/receive errors.
 - Live counters, bus status, elapsed time, and hardware error reporting.
+
+### Trace window workflow
+
+- The sidebar opens to the Result Inspector by default and can be collapsed or switched to the Filter configuration panel.
+- Use Ctrl-click on Windows/Linux or Cmd-click on macOS anywhere in a message row to inspect that frame. The Inspector keeps a cloned snapshot while live traffic continues.
+- The first selected frame sets Δt1; the second sets Δt2. Further selections advance the two-frame comparison. The toolbar badge scales the elapsed time to µs, ms, or s, shows exact timestamps on hover, and clears both cursors when clicked.
+- Selected and Δt-anchored rows are highlighted in the trace table.
+- The Inspector includes CAN/LIN message name, ID, protocol/channel, direction, DLC, and timestamp. Payloads are grouped into rows of eight bytes with an ASCII preview. Decoded signals show full names, values, units where available, and raw values; CAN error frames show their available error-detail fields.
+- The Filter sidebar provides the same enable/disable toggle as the toolbar. Turning filtering off bypasses configured ID and search filters without deleting their settings.
 
 ### Offline trace replay
 
@@ -274,8 +287,8 @@ python -m unittest tests.test_smoke_control
 - [ ] **Disk-Streaming Trace Buffer:** Offload long-duration, high-load CAN FD captures to disk to maintain low memory usage.
 
 ### Phase 2: UDS Diagnostics & E2E Simulation
-- [ ] **Security Access (`0x27`) Seed & Key:** Support Python callbacks and external Windows SeedKey `.dll` execution directly in the CDD console.
-- [ ] **DTC Fault Memory Viewer:** Dedicated UI for `0x19` (ReadDTCInformation) decoding status masks and CDD snapshot records.
+- [x] **Security Access (`0x27`) Seed & Key:** Support Python callbacks and external Windows SeedKey `.dll` execution directly in the CDD console.
+- [x] **DTC Fault Memory Viewer:** Dedicated UI for `0x19` (ReadDTCInformation) decoding status masks and CDD snapshot records.
 - [ ] **Automated CRC & Alive Counters:** Built-in rolling counter and CRC-8/16 calculation options per signal in the CAN Interactive Generator.
 
 ### Phase 3: Bus Statistics & Protocol Extensions
@@ -286,6 +299,12 @@ python -m unittest tests.test_smoke_control
 ### Phase 4: Hardware & CI/CD Expansion
 - [ ] **Physical Hardware Mode for Control API:** Optional CLI flag to bridge the loopback HTTP API to physical PCAN/PLIN channels for HIL CI/CD pipelines.
 - [ ] **Multi-Adapter & SocketCAN Backend:** Support multiple simultaneous PCAN devices and native Linux SocketCAN interfaces.
+
+### Phase 5: Trace Inspector Improvements
+- [x] **Frame-to-Frame Signal Comparison:** Show per-signal value changes between the two Δt-anchored frames.
+- [ ] **Trace Selection Actions:** Copy or export the inspected frame, payload, and decoded signals without exporting the full trace.
+- [ ] **Keyboard Navigation:** Navigate trace rows and set or clear Δt cursors without requiring a mouse modifier.
+- [ ] **Trace UI Regression Tests:** Add automated interaction coverage for row inspection, sidebar switching, and filter enable/disable behavior.
 
 ## License
 

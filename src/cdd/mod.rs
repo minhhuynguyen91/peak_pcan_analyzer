@@ -70,6 +70,7 @@ pub struct CddDatabase {
     pub transport: CddTransportConfig,
     pub services: Vec<DiagServiceItem>,
     pub dtcs: HashMap<u32, CddDtcEntry>,
+    pub ecu_variant: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +85,29 @@ impl CddDatabase {
     pub fn dtc_entry(&self, raw: u32) -> Option<&CddDtcEntry> {
         self.dtcs.get(&raw)
     }
+
+    /// Security access levels advertised by the ECU: odd subfunction values of
+    /// service 0x27 (Security Access) declared in the CDD.
+    pub fn security_levels(&self) -> Vec<u32> {
+        let mut levels: Vec<u32> = self
+            .services
+            .iter()
+            .filter(|service| service.sid == 0x27)
+            .filter_map(|service| service.subfunction_or_did.first().copied())
+            .filter(|&level| level != 0 && level % 2 == 1)
+            .map(|level| level as u32)
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        levels
+    }
+
+    /// ECU variant name carried by the CDD (e.g. "CommonDiagnostics"), used to
+    /// pre-populate the SeedKey variant input.
+    pub fn ecu_variant_name(&self) -> Option<String> {
+        self.ecu_variant.clone()
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let xml = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read CDD file: {e}"))?;
@@ -95,7 +119,8 @@ impl CddDatabase {
             .map_err(|e| format!("Invalid CANdela XML (.cdd): {e}"))?;
         let mut transport = CddTransportConfig::default();
 
-        // 1. Extract ECU qualifier
+        // 1. Extract ECU qualifier and variant name
+        let mut ecu_variant: Option<String> = None;
         if let Some(ecu_node) = doc.descendants().find(|n| n.has_tag_name("ECU")) {
             if let Some(qual) = ecu_node.attribute("qual").or_else(|| {
                 ecu_node
@@ -105,6 +130,15 @@ impl CddDatabase {
             }) {
                 transport.ecu_qualifier = qual.trim().to_string();
             }
+            ecu_variant = ecu_node
+                .attribute("variant")
+                .or_else(|| {
+                    ecu_node
+                        .descendants()
+                        .find(|c| c.has_tag_name("VARIANT"))
+                        .and_then(|v| v.text())
+                })
+                .map(|v| v.trim().to_string());
         }
 
         // 2. Parse <COMMONSTRING> key=value transport table (CAN & CAN_FD IDs, STmin, BS, Padding)
@@ -305,6 +339,7 @@ impl CddDatabase {
             transport,
             services,
             dtcs,
+            ecu_variant,
         })
     }
 }
