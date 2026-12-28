@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxMessageEntry {
     pub id_input: String,
     pub id: u32,
@@ -155,7 +155,7 @@ fn parse_data_input_with_limit(input: &str, max_bytes: usize) -> Option<Vec<u8>>
         .collect()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelTxList {
     pub can1_entries: Vec<TxMessageEntry>,
     pub can2_entries: Vec<TxMessageEntry>,

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::LinChecksumType;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinMessageEntry {
     pub frame_id_input: String,
     pub frame_id: u8,
@@ -139,7 +139,7 @@ fn parse_data_input_with_limit(input: &str, max_bytes: usize) -> Option<Vec<u8>>
         .collect()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChannelLinList {
     pub lin1_entries: Vec<LinMessageEntry>,
     pub lin2_entries: Vec<LinMessageEntry>,

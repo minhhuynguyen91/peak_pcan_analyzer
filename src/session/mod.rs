@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
+use crate::lin_generator::{ChannelLinList, LinMessageEntry};
 use crate::state::{parse_hex_bytes, ChannelProtocol, LinMode, TesterPresentConfig, UdsAddressing, UdsServiceEntry};
-use crate::tx_generator::ChannelTxList;
+use crate::tx_generator::{ChannelTxList, TxMessageEntry};
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +92,8 @@ pub struct SessionConfig {
     #[serde(default)]
     pub tx_list: ChannelTxList,
     #[serde(default)]
+    pub lin_list: ChannelLinList,
+    #[serde(default)]
     pub script_paths: Vec<PathBuf>,
     #[serde(default)]
     pub active_script_path: Option<PathBuf>,
@@ -108,6 +111,7 @@ impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
         let tx_list = app.stats.tx_list.lock().unwrap().clone();
+        let lin_list = app.stats.lin_list.lock().unwrap().clone();
         let diagnostics = app.stats.diagnostics.lock().unwrap();
         let script = app.script.lock().unwrap();
         let script_paths: Vec<PathBuf> = script
@@ -173,6 +177,7 @@ impl SessionConfig {
             show_can1_window: ui_guard.show_can1_window,
             show_can2_window: ui_guard.show_can2_window,
             tx_list,
+            lin_list,
             script_paths,
             active_script_path,
             show_script_window,
@@ -229,6 +234,10 @@ impl SessionConfig {
 
         if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
             *tx_guard = self.tx_list;
+        }
+
+        if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
+            *lin_guard = self.lin_list;
         }
 
         let mut ui_guard = app.trace_ui.lock().unwrap();
@@ -517,7 +526,42 @@ mod tests {
             filter_can2: AnalysisFilter::default(),
             show_can1_window: true,
             show_can2_window: false,
-            tx_list: ChannelTxList::default(),
+            tx_list: ChannelTxList {
+                can1_entries: vec![TxMessageEntry {
+                    id_input: "0x123".to_string(),
+                    id: 0x123,
+                    is_extended: false,
+                    is_fd: true,
+                    data_input: "AA BB CC DD".to_string(),
+                    data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+                    cycle_ms: 200,
+                    cyclic_active: true,
+                    dlc: 8,
+                    comment: "Engine RPM".to_string(),
+                    last_sent: None,
+                }],
+                can2_entries: vec![TxMessageEntry {
+                    id_input: "0x456".to_string(),
+                    id: 0x456,
+                    is_extended: true,
+                    is_fd: false,
+                    data_input: "01 02 03".to_string(),
+                    data: vec![0x01, 0x02, 0x03],
+                    cycle_ms: 500,
+                    cyclic_active: false,
+                    dlc: 4,
+                    comment: String::new(),
+                    last_sent: None,
+                }],
+                show_tx_window: true,
+                selected_msg: None,
+            },
+            lin_list: ChannelLinList {
+                lin1_entries: vec![LinMessageEntry::new(1, 1)],
+                lin2_entries: vec![LinMessageEntry::new(2, 1)],
+                show_lin_window: true,
+                selected_msg: None,
+            },
             script_paths: vec![
                 PathBuf::from("/tmp/scripts/one.py"),
                 PathBuf::from("/tmp/scripts/two.py"),
@@ -539,6 +583,8 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.script_paths, cfg.script_paths);
+        assert_eq!(loaded.lin_list, cfg.lin_list);
+        assert_eq!(loaded.tx_list, cfg.tx_list);
         assert_eq!(loaded.active_script_path, cfg.active_script_path);
         assert_eq!(loaded.dbc_can1_paths, cfg.dbc_can1_paths);
         assert_eq!(loaded.dbc_can2_paths, cfg.dbc_can2_paths);
