@@ -8,7 +8,7 @@ use super::table::collect_channel_frames;
 use crate::dbc::DbcDatabase;
 use crate::arxml::ArxmlDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
-use crate::filter::{AnalysisFilter, TraceFrame};
+use crate::filter::{AnalysisFilter, TraceDisplayMode, TraceFrame};
 use crate::state::ChannelProtocol;
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
@@ -146,7 +146,34 @@ pub(super) fn render_popup_toolbar(
             filter.search_query.clear();
         }
 
-        // 5. Right-aligned Actions (Δt, Export, Clear)
+        // 5. Display Mode
+        let previous_mode = filter.display_mode;
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Display:");
+            egui::ComboBox::from_id_salt(("trace_display_mode", channel))
+                .selected_text(match filter.display_mode {
+                    TraceDisplayMode::Chronological => "Time order",
+                    TraceDisplayMode::GroupByMessage => "Group by message",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut filter.display_mode,
+                        TraceDisplayMode::Chronological,
+                        "Time order",
+                    );
+                    ui.selectable_value(
+                        &mut filter.display_mode,
+                        TraceDisplayMode::GroupByMessage,
+                        "Group by message",
+                    );
+                });
+        });
+        if filter.display_mode != previous_mode {
+            expanded_rows.retain(|(ch, _)| *ch != channel);
+        }
+
+        // 6. Right-aligned Actions (Δt, Export, Clear)
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("🗑").on_hover_text("Clear trace").clicked() {
                 if let Ok(mut trace) = stats.trace_frames.lock() {
