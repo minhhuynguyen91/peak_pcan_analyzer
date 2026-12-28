@@ -250,6 +250,43 @@ python -m unittest tests.test_smoke_control
         └── theme.rs             # Light/dark UI theme
 ```
 
+## Comparison with Vector CANalyzer Pro
+
+| Feature | PCAN-USB Pro FD Analysis Tool | Vector CANalyzer Pro |
+| :--- | :--- | :--- |
+| **Licensing & Cost** | **Free / Open-Source** (Rust native) | Commercial (High per-seat & option license cost) |
+| **Hardware Support** | PEAK PCAN-USB Pro FD (Dual-channel) | Vector VN-series interfaces (up to 32+ channels) |
+| **Supported Protocols** | Classic CAN, CAN FD, LIN, ISO-TP, UDS | CAN, CAN FD, LIN, FlexRay, Automotive Ethernet, J1939 |
+| **Database Formats** | **DBC, ARXML, LDF, CDD** | DBC, ARXML, LDF, CDD, ODX/PDX, FIBEX, A2L |
+| **Trace & Filtering** | Chronological/Grouped views, Pass/Stop filter trees, ID/Payload search, Error details | Visual Measurement Setup, complex stateful triggers, hardware-level filters |
+| **Signal Graphing** | Multi-window plots, DBC enum labels, shared zoom, dual time markers | XY plots, state trackers, histograms, GPS/video sync |
+| **Interactive Generators** | CAN/FD & LIN TX lists, cyclic timers, physical DBC/LDF signal editing | CAN/LIN IG, visual sequence builders, protocol fault injection |
+| **UDS Diagnostics** | CDD parser, ISO-TP, Physical/Functional addressing, Tester Present (`3E`), Custom PDUs | Full UDS/OBD/KWP2000, Seed & Key (`0x27`) DLLs, DTC fault memory UI, Flash loaders |
+| **Scripting & Automation** | **Embedded RustPython** (`can_utils` crypto/CRC) + **HTTP/JSON Control API** | CAPL (C-like compiled language) + Windows COM automation |
+| **Trace File Formats** | `.asc` (Vector ASCII), `.csv` | `.blf` (Binary), `.mf4` (MDF4), `.asc`, `.csv`, `.mat` |
+| **Platform & Footprint** | Lightweight standalone binary (`eframe`/`egui`), virtual headless mode | Heavy Windows-only desktop suite |
+
+## Roadmap
+
+### Phase 1: Industry File Formats & High-Load Performance
+- [ ] **Vector `.blf` Support:** Read and write Binary Logging Format traces for compact storage and seamless exchange with Vector tools.
+- [ ] **ASAM `.mf4` Export:** Export decoded signals to MDF4 for post-processing in MATLAB, `asammdf`, or Vector vSignalyzer.
+- [ ] **Disk-Streaming Trace Buffer:** Offload long-duration, high-load CAN FD captures to disk to maintain low memory usage.
+
+### Phase 2: UDS Diagnostics & E2E Simulation
+- [ ] **Security Access (`0x27`) Seed & Key:** Support Python callbacks and external Windows SeedKey `.dll` execution directly in the CDD console.
+- [ ] **DTC Fault Memory Viewer:** Dedicated UI for `0x19` (ReadDTCInformation) decoding status masks and CDD snapshot records.
+- [ ] **Automated CRC & Alive Counters:** Built-in rolling counter and CRC-8/16 calculation options per signal in the CAN Interactive Generator.
+
+### Phase 3: Bus Statistics & Protocol Extensions
+- [ ] **Bus Load & Jitter Metrics:** Real-time bus load percentage, peak load, frame rate, and min/max/average cycle-time jitter per message ID.
+- [ ] **J1939 Transport Protocol:** Multi-packet `TP.CM` / `TP.DT` reassembly and PGN decoding.
+- [ ] **Custom Virtual Panels:** Configurable UI widgets (buttons, sliders, indicators) bound to DBC/LDF signals.
+
+### Phase 4: Hardware & CI/CD Expansion
+- [ ] **Physical Hardware Mode for Control API:** Optional CLI flag to bridge the loopback HTTP API to physical PCAN/PLIN channels for HIL CI/CD pipelines.
+- [ ] **Multi-Adapter & SocketCAN Backend:** Support multiple simultaneous PCAN devices and native Linux SocketCAN interfaces.
+
 ## License
 
 See [LICENSE](LICENSE).
