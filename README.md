@@ -1,133 +1,255 @@
 # PCAN-USB Pro FD Analysis Tool
 
-An in-house, CANoe-style dual-channel CAN / CAN FD / LIN analysis and test automation desktop application built in Rust (`eframe` / `egui` + `tokio`) for **PEAK-System PCAN-USB Pro FD** hardware.
+A Rust desktop application for dual-channel CAN, CAN FD, and LIN analysis using the PEAK-System PCAN-USB Pro FD. It combines live hardware capture, offline trace replay, DBC/ARXML/LDF decoding, CDD/UDS diagnostics, transmit tools, embedded Python automation, and a loopback virtual-bus HTTP API.
 
----
+Built with `eframe`/`egui`, `tokio`, and RustPython.
 
-## Key Features
+## Features
 
-- **Independent Channel Trace Windows:**
-  - Configure each connector (Ch A / Ch B) independently for CAN / CAN FD or LIN.
-  - LIN capture uses monitor-only mode, with an independently selectable baud rate (default `19,200 bit/s`).
-  - Separate native OS popup windows show the selected protocol, including LIN frame IDs and payloads; DBC decoding applies to CAN only.
-  - Load independent Vector `.dbc` or `.arxml` databases per CAN channel to resolve symbolic message names.
-  - Add multiple signal graph popup windows, select DBC signals from either CAN channel, and rename each graph window; enumerated DBC values appear as labels, with decoded numeric values used when no label exists. Pan and zoom the shared time axis, then place two time markers to measure Δt.
-  - Real-time **Analysis Filter Tree** per channel (`Pass` / `Stop` filter groups, live keyword/ID/data search, chronological and grouped-by-message display modes).
-  - **Expandable `CAN Error` Rows (`TxErr` / `RxErr`):** Inline error frames with expandable sub-rows (`ECC`, `Code`, `Bit Position`, `ID`, `DLC`, and `Data 00-07`).
-- **CDD / UDS Diagnostics:**
-  - Load one `.cdd` per CAN channel, choose physical or functional addressing with separate request IDs, and enter hex bytes with optional `0x` prefixes (normalized when leaving the field or sending).
-  - Add reusable **Custom Datasets** alongside `.cdd`-defined services (always listed at the end of the tree and preserved across `.cdd` reload/unload and sessions) with automatic Single/Multi-frame ISO-TP support.
-  - Visual UDS feedback in the service tree and console: positive responses (`SID + 0x40`) highlight **green**, `NRC 0x78` stays **pending/amber**, and other negative responses (`0x7F`) highlight **red**.
-  - Optionally enable periodic Tester Present (`3E 00` or `3E 80`) while measuring, with a configurable interval in milliseconds (default `2,000 ms`). These settings are saved with the session.
-- **Interactive Generator (`📡 TX Generator (IG)`):**
-  - Configure independent transmit lists for **CAN 1** and **CAN 2**.
-  - Supports **Classic CAN** and **CAN FD** frames, custom hex payloads (up to 64 bytes), **one-shot event triggers (`⚡ Send`)**, and **cyclic timers** (`1 ms` – `60,000 ms`).
-- **Embedded Python Test Sequencer (`🐍 Python Script`):**
-  - Zero-install embedded Python VM (`rustpython-vm`) with stdlib (`json`, `struct`, `time`, `math`, etc.), `can_utils` (CRC-8/16/32 and u16/u32 packing), and multi-script tab/list management (`New`, multi-file `Load .py`, `Save .py`).
-  - Automate sweeps, rolling counters, CRC checks, ISO-TP transfers, and multi-channel sequences using built-in functions:
-    - `send_can1(id, [b0, b1, ...])` / `send_can2(id, [b0, b1, ...])` — Classic CAN TX
-    - `send_fd1(id, [b0, b1, ...])` / `send_fd2(id, [b0, b1, ...])` — CAN FD TX
-    - `send_isotp1` / `send_isotp2` / `send_isotp_fd1` / `send_isotp_fd2` — ISO-TP TX (up to 4095 B)
-    - `request_isotp1` / `request_isotp2` / `request_isotp_fd1` / `request_isotp_fd2` — ISO-TP TX + reassembled RX
-    - `sleep_ms(ms)` — Interruptible delay in milliseconds
-    - `@bus.on_message(id, channel=None)` / `@bus.on_message("*")` — Async RX handler
-    - `@bus.wait_for_message(messageID, time, channel=None)` — Synchronous wait returning `1` when received or `-1` on timeout/error.
-  - Scripts with `@bus.on_message` handlers remain active until stopped (transmit functions are disabled inside `on_message` callbacks).
-- **Loopback HTTP Control API (`--control-port` / `--headless`):**
-  - Automate virtual CAN/ISO-TP TX/RX, message waiting (`/can/wait`), and Python script execution over HTTP+JSON with Bearer token authentication. See [CONTROL_API.md](CONTROL_API.md) for the full endpoint reference.
-- **Session Save/Load & Trace Export:**
-  - Save and restore channel protocols, bitrates, `.dbc` and per-channel `.cdd` paths, custom CDD datasets, external `.py` script paths, graph window titles and selected signals, filter trees, and TX Generator lists via `.json` session files.
-  - Export per-channel or combined gateway traces to **Vector `.asc`** or **`.csv`**; LIN traces export to CSV.
+### Live capture and analysis
 
----
+- Independently configure Channel A and Channel B for CAN/CAN FD or LIN.
+- CAN bit-rate presets for Classic CAN and CAN FD.
+- LIN bit-rate presets from 1,000 to 20,000 bit/s.
+- Separate native trace popup windows for each channel.
+- Trace pause/resume and chronological or message-grouped display modes.
+- Live pass/stop analysis filter trees with ID, keyword, and payload search.
+- Expandable CAN error rows with `TxErr`/`RxErr` details.
+- Console window for Python output and CAN transmit/receive errors.
+- Live counters, bus status, elapsed time, and hardware error reporting.
 
-## Quick Start (Windows 11)
+### Offline trace replay
 
-1. **Install PEAK Driver:** Ensure the official **PEAK-System Device Driver** (`PCAN_USB.sys`) is installed on your Windows 11 PC.
-2. **Unzip & Run:** Extract the release `.zip` (ensuring `PCANBasic.dll` is either in the same folder as `pcan_pro_fd_analysis.exe` or in `C:\Windows\System32`) and double-click **`pcan_pro_fd_analysis.exe`**.
-   - LIN also requires the PEAK LIN driver and `PLinApi.dll`; the packaging script includes it when `lib/x64/PLinApi.dll` is present.
-3. **Connect & Measure:**
-   - Enable Ch A and/or Ch B, choose CAN / CAN FD or LIN, and click **`⚡ Start`**.
-   - LIN channels capture only; TX Generator and UDS transmission remain CAN-only.
-   - Use **`Popup Windows`** to open channel traces, add signal graph windows, or open the **TX Generator (IG)** and **Python Script**.
+- Open `.asc` or `.csv` traces from the toolbar.
+- Classic CAN and CAN FD replay for ASC/CSV input.
+- CSV replay and export include protocol, channel, direction, ID, message name, DLC, and payload.
+- Hardware transmit controls are disabled while offline inspection is active.
 
-*(Troubleshooting tip: If a red LED flickers on your PCAN-USB Pro FD and `CAN Error` rows appear in the trace, verify 120 Ω bus termination, `CAN_H`/`CAN_L` wiring, and whether your target ECU expects Classic CAN (`FD` unchecked) or CAN FD.)*
+### Database decoding
 
----
+- Load multiple DBC files and ARXML databases independently per CAN channel.
+- Resolve CAN message names and decode DBC signals.
+- Load one or more LDF files per LIN channel.
+- Inspect LIN frames and decoded LDF signals.
+- LDF signal encoding and raw byte editing are available in the LIN tools.
+
+### Signal graphs
+
+- Open multiple native signal graph windows.
+- Add signals from either CAN channel's loaded DBC databases.
+- Rename graph windows and add/remove plotted signals.
+- DBC enumerated values are displayed as labels.
+- Shared time-axis pan/zoom and keyboard navigation.
+- Place two time markers to measure the elapsed interval.
+
+### CAN Interactive Generator
+
+- Independent transmit lists for Channel A and Channel B.
+- Classic CAN and CAN FD support.
+- One-shot transmission and cyclic timers from 1 ms to 60,000 ms.
+- Raw hex payload editing for up to 64 bytes.
+- DBC signal lookup and editable physical values when a DBC message is loaded.
+
+### LIN support
+
+- LIN monitor capture for one or both channels.
+- LIN transmit lists with protected ID, DLC, payload, comment, checksum type, one-shot TX, and cyclic TX.
+- Classic or enhanced LIN checksum selection.
+- LDF schedule-table loading and master-scheduler execution.
+- Raw-byte and LDF-signal inspection in the LIN Generator window.
+- Master TX overrides and one-shot scheduler frames.
+
+### CDD / UDS diagnostics
+
+- Load a CDD independently for Channel A or Channel B.
+- Physical or functional addressing with separate request and response behavior.
+- Custom UDS datasets that remain available across CDD reload/unload and session changes.
+- Custom hex PDU entry with ISO-TP support.
+- Single-frame and multi-frame ISO-TP transmission/reassembly.
+- Periodic UDS Tester Present on `3E 00` or `3E 80`.
+- Positive, negative, and pending-response status feedback in the service tree and console.
+- Configurable ISO-TP and Tester Present behavior per channel.
+
+### Embedded Python automation
+
+- Embedded RustPython VM; no separate Python installation is required by the application.
+- Multiple script tabs with load, save, new, run, stop, and status handling.
+- Standard-library modules such as `json`, `struct`, `time`, and `math`.
+- Local helper import support beside a script or in `./scripts/libs`.
+
+Built-in CAN and ISO-TP functions include:
+
+- `send_can1(id, data)` / `send_can2(id, data)`
+- `send_fd1(id, data)` / `send_fd2(id, data)`
+- `send_isotp1(tx_id, rx_id, data)` / `send_isotp2(tx_id, rx_id, data)`
+- `send_isotp_fd1(tx_id, rx_id, data)` / `send_isotp_fd2(tx_id, rx_id, data)`
+- `request_isotp1(tx_id, rx_id, data, timeout_ms=1000)` and matching channel/FD variants
+- `sleep_ms(ms)`
+- `@bus.on_message(id, channel=None)` and `@bus.on_message("*")`
+- `@bus.wait_for_message(id, timeout_ms, channel=None)`
+
+The `can_utils` native module provides byte packing, CRC, AES-128/256 CBC and ECB, AES-CMAC, SHA-256, and HMAC-SHA256 helpers.
+
+### Control API
+
+An optional loopback HTTP+JSON API is available for virtual-bus automation.
+
+- Headless virtual CAN mode or GUI mode plus a background API server.
+- Bearer-token authentication.
+- Virtual Classic CAN and CAN FD transmission/capture.
+- ISO-TP send, receive, request, and `wait` operations.
+- Python script run/stop operations.
+- Simulation start/stop and status endpoints.
+
+The API is isolated to `127.0.0.1` and does not route commands to physical hardware in the virtual backend. See [CONTROL_API.md](docs/CONTROL_API.md) for endpoints and examples.
+
+### Sessions and export
+
+- Save and restore JSON workspace configurations.
+- Sessions can preserve channel enablement and protocol, bit rates, DBC/ARXML/LDF/CDD paths, filters, graph windows, TX and LIN lists, custom UDS datasets, script paths, and Tester Present settings.
+- Export selected channel traces or combined traces to `.csv`.
+- Export CAN-only traces to Vector `.asc`.
+- LIN frames are included in CSV exports; ASC export rejects traces containing LIN frames.
+
+## Quick Start
+
+### Windows release
+
+1. Install the PEAK-System device and LIN drivers for your hardware.
+2. Ensure `PCANBasic.dll` is beside the executable or in `C:\Windows\System32`.
+3. For LIN, bundle or install `PLinApi.dll` and the PEAK LIN driver.
+4. Run `pcan_pro_fd_analysis.exe`.
+5. Enable Channel A and/or Channel B, select CAN/CAN FD or LIN, then click **Start**.
+6. Open a channel trace or tool from the **Trace channels** and **Tools** popup launcher.
+
+The Windows release packaging script adds `PCANBasic.dll` and `PLinApi.dll` from `lib/x64/` when present.
+
+### Control API
+
+Headless virtual mode:
+
+```bash
+pcan_pro_fd_analysis.exe --headless --control-port 8080 --control-token my-secret-token
+```
+
+GUI mode with the virtual API server:
+
+```bash
+pcan_pro_fd_analysis.exe --control-port 8080
+```
+
+If `--control-token` is omitted, a random token is printed at startup.
 
 ## Building from Source
 
-### Prerequisites
-- Rust toolchain (`rustup` / `cargo`)
-- **For Windows cross-compilation from macOS/Linux:**
-  - `cargo-xwin` (`cargo install cargo-xwin`)
-  - Windows target (`rustup target add x86_64-pc-windows-msvc`)
-  - PEAK's 64-bit `PCANBasic.lib` placed in `lib/x64/PCANBasic.lib` (and `lib/x64/PCANBasic.dll` for release packaging)
-  - `lib/x64/PLinApi.dll` for LIN support in Windows release packages
+### Windows cross-build from macOS or Linux
 
-### Run Locally (macOS / Linux)
+Prerequisites:
+
+- Rust toolchain and Cargo
+- `cargo-xwin`
+- The `x86_64-pc-windows-msvc` Rust target
+- PEAK 64-bit `lib/x64/PCANBasic.lib`
+- Optional `lib/x64/PCANBasic.dll`
+- Optional `lib/x64/PLinApi.dll` for LIN packages
+
+Install the Windows target and cross-build tool:
+
 ```bash
-cargo run
+rustup target add x86_64-pc-windows-msvc
+cargo install cargo-xwin
 ```
 
-### Build & Package Windows Release (`.zip`)
+Build and package:
+
 ```bash
 chmod +x package_windows.sh
 ./package_windows.sh v0.1.0
 ```
-The packaged release archive is written to `dist/pcan_pro_fd_analysis-v0.1.0-windows-x64.zip`.
 
----
+The package script creates:
+
+- `dist/pcan_pro_fd_analysis-v0.1.0-windows-x64/`
+- `dist/pcan_pro_fd_analysis-v0.1.0-windows-x64.zip`
+
+### Native development
+
+Physical Windows PEAK APIs are compiled behind Windows-specific modules. Run a native build only where the required PEAK drivers and backend support are available:
+
+```bash
+cargo run
+```
+
+## Tests
+
+Run the Rust test suite:
+
+```bash
+cargo test
+```
+
+Run the control API smoke test with a headless application:
+
+```bash
+python -m unittest tests.test_smoke_control
+```
+
+To test a packaged binary:
+
+```bash
+CAN_APP_BINARY=/absolute/path/to/pcan_pro_fd_analysis \
+CAN_APP_CONTROL_PORT=9876 \
+CAN_APP_CONTROL_TOKEN=smoke-test-local-token \
+python -m unittest tests.test_smoke_control
+```
 
 ## Project Structure
 
 ```text
-├── build.rs                 # Cross-platform linker setup for PCANBasic.lib on Windows
-├── package_windows.sh       # Cross-compile & zip packaging script for Windows x64
-├── lib/x64/                 # PEAK PCANBasic.lib (build) & PCANBasic.dll (release bundle)
+.
+├── build.rs                     # Windows PEAK linker setup
+├── Cargo.toml                   # Rust dependencies and package metadata
+├── package_windows.sh           # Windows x64 cross-build and zip packaging
+├── lib/x64/                     # PEAK .lib/.dll inputs
+├── docs/
+│   └── CONTROL_API.md           # HTTP control API reference
+├── tests/
+│   ├── can_app_client.py        # Python Control API client
+│   └── test_smoke_control.py    # Headless API smoke test
 └── src/
-    ├── main.rs              # Entry point, CLI flags & Tokio worker bootstrap
-    ├── pcan_basic.rs        # PEAK PCAN-Basic FFI bindings (Windows)
-    ├── state.rs             # Thread-safe shared counters, trace buffer & diagnostics state
-    ├── worker.rs            # Background CAN/CAN-FD RX/TX and LIN monitor worker
-    ├── plin.rs              # Windows PLIN-API dynamic bindings for LIN capture
-    ├── cdd.rs               # Vector .cdd (CANdelaStudio) XML parser
-    ├── dbc.rs               # Vector .dbc parser & ID/name lookup
-    ├── filter.rs            # Trace frame model, inline CAN Error details & filter engine
-    ├── replay.rs            # Offline .asc / .csv trace loader
-    ├── tx_generator.rs      # Interactive Generator (IG) cyclic & event TX model
-    ├── isotp/               # ISO 15765-2 Single/Multi-frame reassembly & TX framing
-    ├── control_api/         # Loopback HTTP+JSON Control API (system, scripts, can, isotp, backend)
-    ├── script_engine/       # Embedded RustPython multi-script sequencer & bus/ISO-TP bindings
-    ├── session/             # JSON workspace session save/load
-    ├── export/              # Vector .asc & .csv trace exporter
+    ├── main.rs                  # CLI, GUI startup, and headless server startup
+    ├── worker.rs                # Live CAN/CAN-FD/LIN worker and TX commands
+    ├── state.rs                 # Shared statistics and diagnostic state
+    ├── replay.rs                # ASC/CSV offline trace parsing
+    ├── pcan_basic/              # PEAK PCAN-Basic FFI bindings
+    ├── plin/                    # PEAK PLIN-API dynamic bindings
+    ├── filter/                  # Trace frame model and analysis filters
+    ├── dbc/                     # DBC parser and symbol lookup
+    ├── arxml/                   # ARXML database support
+    ├── ldf/                     # LDF parser and signal encoding
+    ├── lin/                     # LIN scheduler state and execution
+    ├── lin_generator/           # LIN transmit-list model
+    ├── cdd/                     # CDD/UDS XML parser
+    ├── isotp/                   # ISO-TP segmentation and reassembly
+    ├── tx_generator/            # CAN/CAN-FD transmit-list model
+    ├── export/                  # CSV and ASC trace exporters
+    ├── session/                 # JSON configuration save/load
+    ├── script_engine/           # RustPython VM and CAN/ISO-TP bindings
+    ├── control_api/             # Loopback HTTP virtual-bus backend
     └── ui/
-        ├── mod.rs           # Main eframe app state & viewport orchestration
-        ├── theme.rs         # Dark/Light theme & color palette
-        ├── toolbar.rs       # Hardware controls, channel toggles & session actions
-        ├── statusbar.rs     # Live RX/TX counters, bus load & hardware status
-        ├── workspace.rs     # Central workspace layout
-        ├── trace/           # Dual popup Trace windows, filter tree, table & signal graphs
-        ├── cdd_panel/       # CDD / UDS Diagnostics console, service tree & custom datasets
-        ├── tx_panel.rs      # Interactive Generator (IG) popup window
-        └── script_panel/    # Multi-script Python editor, sidebar, toolbar & help popup
+        ├── mod.rs               # Main application state and popup orchestration
+        ├── toolbar.rs           # Hardware controls and session/theme actions
+        ├── workspace.rs         # Central workspace and error banner
+        ├── statusbar/mod.rs     # Live counters and hardware status
+        ├── trace/               # Channel traces, filters, tables, export, and graphs
+        ├── tx_panel/            # CAN Interactive Generator
+        ├── lin_panel/           # LIN Generator and LDF inspector
+        ├── cdd_panel/           # CDD/UDS diagnostics console
+        ├── script_panel/        # Python editor and script controls
+        ├── console_panel.rs     # Python and bus console
+        └── theme.rs             # Light/dark UI theme
 ```
 
----
+## License
 
-## Feature Comparison & Roadmap
-
-A feature-by-feature comparison between **PCAN-USB Pro FD Analysis Tool** and **Vector CANalyzer Pro**, highlighting current capabilities and planned improvements.
-
-| Feature Area | PCAN-USB Pro FD Tool (Current) | Vector CANalyzer Pro | Planned Improvements (Roadmap) |
-| :--- | :--- | :--- | :--- |
-| **Hardware & Channels** | Dual-channel (Ch A / Ch B) via PEAK PCAN-USB Pro FD (`PCANBasic` & `PLinApi`). | Multi-vendor & multi-channel (Vector VN series, XL API; 32+ channels). | Multi-device support (simultaneous connection of multiple PCAN-USB Pro FD adapters). |
-| **Bus Protocols** | Classic CAN, CAN FD, **ISO-TP (multi-frame)**, and LIN (Monitor-only). | CAN, CAN FD, CAN XL, LIN (Master/Slave), FlexRay, Automotive Ethernet, J1939. | **LIN Master Scheduler** (frame header TX & schedule tables via `PLinApi`). |
-| **Database Support** | `.dbc`/`.arxml` (CAN message names) and `.cdd` (UDS configuration). | `.dbc`, `.ldf`, `.arxml`, `.cdd`, `.odx`/`.pdx`, `.fibex`. | **`.ldf` parser** for LIN signal decoding/encoding. |
-| **Workspace & Session** | Full JSON workspace save/restore (channels, bitrates, `.dbc`/`.cdd` paths, graph windows, filters, TX lists, and UDS settings). | Binary/XML configuration files (`.cfg`) saving full measurement setup, window layouts, and panels. | Keep session schema synchronized with new features (e.g., LIN schedules, QoL settings). |
-| **Trace Window** | Native popups, Pass/Stop filter trees, live search, chronological/grouped modes, and inline CAN Error rows. | Trace with customizable columns, per-ID cycle time (Δt) stats, color rules, and error triggers. | Per-ID cycle time tracking (`Δt` min/max/avg) and custom conditional row color highlighting. |
-| **Graphics & Data Analysis** | Multi-window signal plotter, DBC enum labels, shared time axis pan/zoom, and 2-marker `Δt` measurement. | Graphics, State Tracker, XY-plots, math/FFT channels, Statistics window, and Data numeric window. | General UX and quality-of-life (QoL) improvements for smoother graphing workflows. |
-| **Interactive Generator (IG)** | Independent CAN 1 & 2 TX lists, Classic/FD (up to 64B), cyclic (`1–60,000 ms`) & one-shot triggers, and **editable decoded DBC signals**. | CAN & LIN IG with Signal Generators (sine, ramp, toggle) and auto CRC / Alive Counter calculation. | **LIN Interactive Generator** (Master frame/signal TX alongside CAN IG). |
-| **Diagnostics (CDD / UDS)** | Per-channel `.cdd`, physical/functional IDs, **multi-frame ISO-TP**, periodic Tester Present (`3E 00`/`3E 80`), **CDD tree UI**, and **auto-decoded responses**. | Full Diagnostic Console (service/DID browser, auto-decoded responses, DTC viewer, multi-frame ISO-TP). | **Security Access (`0x27`) DLL importer** for automated seed-and-key calculation. |
-| **Scripting & Automation** | Zero-install embedded Python (`rustpython-vm`), `send_can/fd`, `sleep_ms`, `@bus.on_message` RX callbacks, and a **Host-Client architecture** for external Python control (replacing `win32com`). | CAPL (event-driven C-like scripting with timers, signals, diagnostics, file I/O) & .NET/COM API. | Sample test automation templates and example workspaces. |
-| **Logging & Replay** | Export to Vector `.asc` and `.csv` (LIN to `.csv`). Offline mode and replay on trace and graph | Live background logging (`.blf`, `.asc`, `.mf4`), Offline Mode, and Replay Block. | Support more log file's formats. |
+See [LICENSE](LICENSE).
