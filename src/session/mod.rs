@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cdd::uds_test::{TestStepStatus, UdsTestResult, UdsTestStep};
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
@@ -92,6 +93,14 @@ pub struct SessionConfig {
     pub security_provider_type_can1: SecurityProviderType,
     #[serde(default)]
     pub security_provider_type_can2: SecurityProviderType,
+    #[serde(default)]
+    pub uds_test_queue_can1: Vec<UdsTestStep>,
+    #[serde(default)]
+    pub uds_test_results_can1: Vec<UdsTestResult>,
+    #[serde(default)]
+    pub uds_test_queue_can2: Vec<UdsTestStep>,
+    #[serde(default)]
+    pub uds_test_results_can2: Vec<UdsTestResult>,
     #[serde(default)]
     pub custom_cdd_services_can1: Vec<CustomCddServiceConfig>,
     #[serde(default)]
@@ -227,6 +236,22 @@ impl SessionConfig {
                 .channel_state(2)
                 .map(|state| state.security_provider_type)
                 .unwrap_or_default(),
+            uds_test_queue_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.test_queue.clone())
+                .unwrap_or_default(),
+            uds_test_results_can1: diagnostics
+                .channel_state(1)
+                .map(|state| state.test_results.clone())
+                .unwrap_or_default(),
+            uds_test_queue_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.test_queue.clone())
+                .unwrap_or_default(),
+            uds_test_results_can2: diagnostics
+                .channel_state(2)
+                .map(|state| state.test_results.clone())
+                .unwrap_or_default(),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             ldf_can1_path: ui_guard.ldf_can1.loaded_file_paths.first().cloned(),
@@ -286,6 +311,10 @@ impl SessionConfig {
         let security_level_can2 = self.security_level_can2;
         let security_provider_type_can1 = self.security_provider_type_can1;
         let security_provider_type_can2 = self.security_provider_type_can2;
+        let uds_test_queue_can1 = self.uds_test_queue_can1.clone();
+        let uds_test_results_can1 = self.uds_test_results_can1.clone();
+        let uds_test_queue_can2 = self.uds_test_queue_can2.clone();
+        let uds_test_results_can2 = self.uds_test_results_can2.clone();
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -426,6 +455,8 @@ impl SessionConfig {
             state.dll_options = dll_options_can1;
             state.security_level = security_level_can1;
             state.security_provider_type = security_provider_type_can1;
+            state.test_queue = uds_test_queue_can1.clone();
+            state.test_results = uds_test_results_can1.clone();
         }
         if let Some(state) = diagnostics.channel_state_mut(2) {
             state.uds_addressing = uds_addressing_can2;
@@ -435,6 +466,8 @@ impl SessionConfig {
             state.dll_options = dll_options_can2;
             state.security_level = security_level_can2;
             state.security_provider_type = security_provider_type_can2;
+            state.test_queue = uds_test_queue_can2.clone();
+            state.test_results = uds_test_results_can2.clone();
         }
         drop(diagnostics);
 
@@ -556,9 +589,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    #[test]
-    fn round_trips_external_script_paths_in_session_json() {
-        let cfg = SessionConfig {
+    fn sample_session_config() -> SessionConfig {
+        SessionConfig {
             version: 1,
             can1_enabled: true,
             can2_enabled: false,
@@ -606,6 +638,32 @@ mod tests {
             security_level_can2: 0x03,
             security_provider_type_can1: SecurityProviderType::VectorDll,
             security_provider_type_can2: SecurityProviderType::PythonScript,
+            uds_test_queue_can1: vec![UdsTestStep::new(
+                "Read VIN",
+                0x22,
+                None,
+                Some(0xF190),
+                "22 F1 90".to_string(),
+                true,
+            )],
+            uds_test_results_can1: vec![UdsTestResult {
+                step: UdsTestStep::new(
+                    "Read VIN",
+                    0x22,
+                    None,
+                    Some(0xF190),
+                    "22 F1 90".to_string(),
+                    true,
+                ),
+                timestamp: "2026-12-29 12:00:00.000".to_string(),
+                duration_ms: 12.5,
+                tx_pdu: vec![0x22, 0xF1, 0x90],
+                rx_pdu: Some(vec![0x62, 0xF1, 0x90, 0x01]),
+                status: TestStepStatus::Pass,
+                decoded_signals: vec![("DID".to_string(), "0xF190".to_string())],
+            }],
+            uds_test_queue_can2: Vec::new(),
+            uds_test_results_can2: Vec::new(),
             dbc_can1_paths: vec![
                 PathBuf::from("/tmp/can1/first.dbc"),
                 PathBuf::from("/tmp/can1/second.dbc"),
@@ -669,8 +727,12 @@ mod tests {
                     signal_name: "Speed".to_string(),
                 }],
             }],
-        };
+        }
+    }
 
+    #[test]
+    fn round_trips_external_script_paths_in_session_json() {
+        let cfg = sample_session_config();
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.script_paths, cfg.script_paths);
@@ -753,6 +815,53 @@ mod tests {
         assert!(legacy.custom_pdu_can1.is_empty());
         assert!(legacy.custom_pdu_can2.is_empty());
         assert!(legacy.graph_windows.is_empty());
+    }
+
+    #[test]
+    fn round_trips_uds_test_queue_with_security_settings() {
+        let mut cfg = sample_session_config();
+        let step = UdsTestStep::new(
+            "Routine Control",
+            0x31,
+            Some(0x01),
+            Some(0xFF00),
+            "31 01 FF 00 AA BB".to_string(),
+            true,
+        );
+        let expected_queue1 = vec![step.clone()];
+        let expected_queue2 = vec![step.clone()];
+        let result = UdsTestResult {
+            step: step.clone(),
+            timestamp: "2026-12-29 12:05:00.000".to_string(),
+            duration_ms: 33.25,
+            tx_pdu: vec![0x31, 0x01, 0xFF, 0x00, 0xAA, 0xBB],
+            rx_pdu: Some(vec![0x71, 0x01, 0xFF, 0x00, 0x00]),
+            status: TestStepStatus::Pass,
+            decoded_signals: vec![
+                ("RoutineID".to_string(), "0xFF00".to_string()),
+                ("Outcome".to_string(), "Pass".to_string()),
+            ],
+        };
+        let expected_result = result.clone();
+        cfg.uds_test_queue_can1 = expected_queue1.clone();
+        cfg.uds_test_results_can1 = vec![expected_result.clone()];
+        cfg.uds_test_queue_can2 = expected_queue2.clone();
+        cfg.seed_key_dll_path_can1 = Some(PathBuf::from("/tmp/SeedKey.dll"));
+        cfg.tester_present_can1 = TesterPresentConfig {
+            enabled: true,
+            interval_ms: 2_000,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(loaded.uds_test_queue_can1, expected_queue1);
+        assert_eq!(loaded.uds_test_results_can1, vec![expected_result]);
+        assert_eq!(loaded.uds_test_queue_can2, expected_queue2);
+        assert_eq!(loaded.seed_key_dll_path_can1, Some(PathBuf::from("/tmp/SeedKey.dll")));
+        assert!(loaded.tester_present_can1.enabled);
+        assert_eq!(loaded.tester_present_can1.interval_ms, 2_000);
     }
 
     #[test]

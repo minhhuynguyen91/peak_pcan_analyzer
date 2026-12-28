@@ -150,6 +150,7 @@ impl SimulationBackend for VirtualCanBackend {
                 id,
                 is_extended: id > 0x7FF,
                 is_fd,
+                brs: is_fd,
                 data,
             })
             .map_err(|_| "Virtual simulation worker is unavailable".to_string())

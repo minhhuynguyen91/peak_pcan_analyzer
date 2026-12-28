@@ -197,6 +197,7 @@ fn send_uds_request(
         req_id,
         is_extended,
         is_fd: diag.is_fd,
+        brs: diag.transport.brs,
         pdu,
         transport: diag.transport.clone(),
     });

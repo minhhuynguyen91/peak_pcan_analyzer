@@ -242,6 +242,7 @@ fn register_can_globals(
                 id,
                 is_extended: id > 0x7FF,
                 is_fd,
+                brs: is_fd,
                 data: payload,
             });
             Ok(())

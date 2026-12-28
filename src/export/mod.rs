@@ -1,3 +1,5 @@
+pub mod uds_report;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;

@@ -268,6 +268,7 @@ pub(super) fn render_channel_tx_table(
                                     id: entry.id,
                                     is_extended: entry.is_extended,
                                     is_fd: entry.is_fd,
+                                    brs: true,
                                     data: entry.payload_for_tx(),
                                 });
                             }
