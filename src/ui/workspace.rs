@@ -1,6 +1,11 @@
 use eframe::egui::{self, Color32, RichText};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 
-use super::PcanProFdApp;
+use super::{theme, PcanProFdApp};
 
 pub fn render_workspace(app: &mut PcanProFdApp, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
@@ -8,6 +13,83 @@ pub fn render_workspace(app: &mut PcanProFdApp, ctx: &egui::Context) {
         super::trace::render_trace_with_filter(app, ui);
     });
 }
+
+pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
+    if !app.show_test_suite_window {
+        return;
+    }
+
+    let stats = Arc::clone(&app.stats);
+    let cmd_tx = app.cmd_tx.clone();
+    let script = app.script.clone();
+    let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let dark_mode = app.dark_mode;
+    let is_open = Arc::new(AtomicBool::new(true));
+    let viewport_is_open = Arc::clone(&is_open);
+
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("popup_uds_test_suite"),
+        egui::ViewportBuilder::default()
+            .with_title("UDS Test Suite")
+            .with_inner_size([1180.0, 680.0])
+            .with_min_inner_size([860.0, 500.0]),
+        move |popup_ctx, class| {
+            theme::apply_theme(popup_ctx, dark_mode);
+
+            if popup_ctx.input(|i| i.viewport().close_requested()) {
+                viewport_is_open.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            let channel_id = egui::Id::new("uds_test_suite_channel");
+            let mut channel = popup_ctx
+                .data(|data| data.get_temp::<u8>(channel_id))
+                .unwrap_or(1);
+
+            let render_contents = |ui: &mut egui::Ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Channel:");
+                    ui.selectable_value(&mut channel, 1, "Ch A (CAN)");
+                    ui.selectable_value(&mut channel, 2, "Ch B (CAN)");
+                });
+                ui.separator();
+
+                let Ok(mut diagnostics) = stats.diagnostics.lock() else {
+                    return;
+                };
+                let Some(channel_state) = diagnostics.channel_state_mut(channel) else {
+                    return;
+                };
+                if is_running || channel_state.test_run.is_running() {
+                    popup_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                super::cdd_panel::render_test_suite_panel(
+                    channel_state,
+                    ui,
+                    &stats,
+                    &cmd_tx,
+                    &script,
+                );
+            };
+
+            if class == egui::ViewportClass::Embedded {
+                let mut open = viewport_is_open.load(Ordering::Relaxed);
+                egui::Window::new("UDS Test Suite")
+                    .open(&mut open)
+                    .default_size([1100.0, 640.0])
+                    .show(popup_ctx, render_contents);
+                viewport_is_open.store(open, Ordering::Relaxed);
+            } else {
+                egui::CentralPanel::default().show(popup_ctx, render_contents);
+            }
+
+            popup_ctx.data_mut(|data| data.insert_temp(channel_id, channel));
+        },
+    );
+
+    app.show_test_suite_window = is_open.load(Ordering::Relaxed);
+}
+
 
 fn render_error_banner(app: &PcanProFdApp, ui: &mut egui::Ui) {
     if let Ok(err_guard) = app.stats.last_error.lock() {

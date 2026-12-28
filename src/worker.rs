@@ -456,6 +456,7 @@ mod windows_pcan {
                                 request.can_id,
                                 request.is_extended,
                                 request.is_fd,
+                                request.transport.brs,
                                 &frame,
                                 &stats,
                             );
@@ -479,6 +480,7 @@ mod windows_pcan {
                                 request.can_id,
                                 request.is_extended,
                                 request.is_fd,
+                                request.transport.brs,
                                 &frame,
                                 &stats,
                             );
@@ -507,29 +509,29 @@ mod windows_pcan {
                                     let payload =
                                         [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
                                     send_fd_frame(
-                                        handle, channel, raw_id, false, true, &payload, &stats,
+                                        handle, channel, raw_id, false, true, true, &payload, &stats,
                                     );
                                 } else {
                                     report_channel_not_can(channel, &stats);
                                 }
                             }
-                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
+                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, brs, data } => {
                                 if let Some(handle) = can_handle(channel, ch1_open, ch2_open) {
-                                    send_fd_frame(
-                                        handle, channel, id, is_extended, is_fd, &data, &stats,
+send_fd_frame(
+                                        handle, channel, id, is_extended, is_fd, brs, &data, &stats,
                                     );
                                 } else {
                                     report_channel_not_can(channel, &stats);
                                 }
                             }
-                            WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, pdu, transport } => {
+                            WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, brs, pdu, transport } => {
                                 let Some(handle) = can_handle(channel, ch1_open, ch2_open) else {
                                     report_channel_not_can(channel, &stats);
                                     continue;
                                 };
                                 record_uds_request(&stats, channel, req_id, &pdu);
                                 for seg in build_isotp_tx_frames(&pdu, &transport) {
-                                    send_fd_frame(handle, channel, req_id, is_extended, is_fd, &seg, &stats);
+                                    send_fd_frame(handle, channel, req_id, is_extended, is_fd, brs, &seg, &stats);
                                 }
                             }
                             WorkerCommand::SendLinFrame {
@@ -771,6 +773,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         id: u32,
         is_extended: bool,
         is_fd: bool,
+        brs: bool,
         data: &[u8],
         stats: &SharedStats,
     ) {
@@ -782,7 +785,10 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
             msg_type |= pcan::PCAN_MESSAGE_EXTENDED as u8;
         }
         if is_fd {
-            msg_type |= (pcan::PCAN_MESSAGE_FD | pcan::PCAN_MESSAGE_BRS) as u8;
+            msg_type |= pcan::PCAN_MESSAGE_FD as u8;
+            if brs {
+                msg_type |= pcan::PCAN_MESSAGE_BRS as u8;
+            }
         }
         msg.MSGTYPE = msg_type;
         let copy_len = data.len().min(64);
@@ -906,7 +912,7 @@ mod unix_automotive {
                     .map(|mut g| g.collect_due_cyclic(Instant::now()))
                     .unwrap_or_default();
                 for (ch, id, is_ext, is_fd, data) in due_frames {
-                    send_unix_frame(adapter, ch, id, is_ext, is_fd, &data, &stats).await;
+                    send_unix_frame(adapter, ch, id, is_ext, is_fd, true, &data, &stats).await;
                 }
 
                 let due_lin = stats
@@ -942,6 +948,7 @@ mod unix_automotive {
                             request.can_id,
                             request.is_extended,
                             request.is_fd,
+                            request.transport.brs,
                             &frame,
                             &stats,
                         )
@@ -964,6 +971,7 @@ mod unix_automotive {
                             request.can_id,
                             request.is_extended,
                             request.is_fd,
+                            request.transport.brs,
                             &frame,
                             &stats,
                         )
@@ -984,15 +992,15 @@ mod unix_automotive {
                             WorkerCommand::SendTestFrame { channel } => {
                                 let raw_id = if channel == 1 { 0x101 } else { 0x102 };
                                 let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-                                send_unix_frame(adapter, channel, raw_id, false, true, &payload, &stats).await;
+                                send_unix_frame(adapter, channel, raw_id, false, true, true, &payload, &stats).await;
                             }
-                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, data } => {
-                                send_unix_frame(adapter, channel, id, is_extended, is_fd, &data, &stats).await;
+                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, brs, data } => {
+                                send_unix_frame(adapter, channel, id, is_extended, is_fd, brs, &data, &stats).await;
                             }
-                            WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, pdu, transport } => {
+                            WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, brs, pdu, transport } => {
                                 record_uds_request(&stats, channel, req_id, &pdu);
                                 for seg in build_isotp_tx_frames(&pdu, &transport) {
-                                    send_unix_frame(adapter, channel, req_id, is_extended, is_fd, &seg, &stats).await;
+                                    send_unix_frame(adapter, channel, req_id, is_extended, is_fd, brs, &seg, &stats).await;
                                 }
                             }
                             WorkerCommand::SendLinFrame {
@@ -1051,7 +1059,7 @@ mod unix_automotive {
                                     if let Some((fc_ch, fc_id, fc_ext, fc_fd, fc_data)) =
                                     handle_rx_uds_check(1, id, &payload, &mut isotp, &stats)
                                     {
-                                        send_unix_frame(adapter, fc_ch, fc_id, fc_ext, fc_fd, &fc_data, &stats).await;
+                                        send_unix_frame(adapter, fc_ch, fc_id, fc_ext, fc_fd, true, &fc_data, &stats).await;
                                     }
                                     stats.push_trace(TraceFrame::new_can_frame(
                                     ts,
@@ -1139,6 +1147,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         raw_id: u32,
         is_extended: bool,
         is_fd: bool,
+        brs: bool,
         payload: &[u8],
         stats: &SharedStats,
     ) {
@@ -1148,7 +1157,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
             Identifier::standard(raw_id)
         };
         let Ok(id) = ident else { return };
-        let Ok(frame) = Frame::builder(id).fd(is_fd).data(payload).build() else {
+        let Ok(frame) = Frame::builder(id).fd(is_fd).brs(brs).data(payload).build() else {
             return;
         };
         match adapter.send(&frame).await {

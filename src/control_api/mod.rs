@@ -3,6 +3,7 @@ mod can;
 mod isotp;
 mod scripts;
 mod system;
+mod uds;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -141,6 +142,9 @@ fn router(state: ControlApiState, token: String) -> Router {
         .route("/isotp/send", post(isotp::send_isotp))
         .route("/isotp/receive", post(isotp::receive_isotp))
         .route("/isotp/request", post(isotp::request_isotp))
+        .route("/uds/run_sequence", post(uds::run_sequence))
+        .route("/uds/report", post(uds::uds_report))
+        .route("/trace/export", post(uds::export_trace))
         .with_state(state)
         .layer(middleware::from_fn_with_state(token, require_bearer_token))
 }

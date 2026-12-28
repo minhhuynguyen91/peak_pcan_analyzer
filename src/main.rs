@@ -38,6 +38,7 @@ mod uds_dtc;
 // 3. SIMULATION, AUTOMATION & VIRTUAL API
 // ============================================================================
 mod control_api;
+pub mod ecu_responder;
 mod lin_generator;
 mod script_engine;
 mod uds_security;

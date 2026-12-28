@@ -197,6 +197,38 @@ pub fn send_uds_payload(
     existing_rx: Option<&std_mpsc::Receiver<CanMessage>>,
     payload: &[u8],
 ) -> Result<(), String> {
+    let transport = CddTransportConfig {
+        use_can_fd: is_fd,
+        ..Default::default()
+    };
+    send_uds_payload_with_transport(
+        tx,
+        stats,
+        cancel,
+        channel,
+        tx_id,
+        rx_id,
+        payload,
+        &transport,
+        existing_rx,
+    )
+}
+
+/// Send a complete UDS PDU using a CDD transport configuration, reusing CAN
+/// FD enablement, BRS, DLC/padding, STmin and block size. Multi-frame
+/// transmissions wait for flow control from the ECU.
+#[allow(clippy::too_many_arguments)]
+pub fn send_uds_payload_with_transport(
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    stats: &SharedStats,
+    cancel: &AtomicBool,
+    channel: u8,
+    tx_id: u32,
+    rx_id: u32,
+    payload: &[u8],
+    transport: &CddTransportConfig,
+    existing_rx: Option<&std_mpsc::Receiver<CanMessage>>,
+) -> Result<(), String> {
     if payload.is_empty() {
         return Err("ISO-TP payload cannot be empty".to_string());
     }
@@ -204,17 +236,17 @@ pub fn send_uds_payload(
         return Err("ISO-TP payload exceeds 4095-byte limit".to_string());
     }
 
-    let max_sf_len = if is_fd { 62 } else { 7 };
-    if payload.len() <= max_sf_len {
-        let mut frame = Vec::with_capacity(64);
-        if payload.len() <= 7 {
-            frame.push(payload.len() as u8);
-        } else {
-            frame.push(0x00);
-            frame.push(payload.len() as u8);
-        }
-        frame.extend_from_slice(payload);
-        return send_raw_uds_frame(tx, cancel, channel, is_fd, tx_id, frame);
+    let frames = build_isotp_tx_frames(payload, transport);
+    if frames.len() == 1 {
+        return send_raw_uds_frame(
+            tx,
+            cancel,
+            channel,
+            transport.use_can_fd,
+            tx_id,
+            &frames[0],
+            transport.brs,
+        );
     }
 
     let mut owned_sub: Option<(u64, std_mpsc::Receiver<CanMessage>)> = None;
@@ -228,38 +260,42 @@ pub fn send_uds_payload(
     };
 
     let transfer_result = (|| -> Result<(), String> {
-        let total_len = payload.len();
-        let ff_capacity = if is_fd { 62 } else { 6 };
-
-        let mut ff = Vec::with_capacity(64);
-        ff.push(0x10 | ((total_len >> 8) as u8 & 0x0F));
-        ff.push((total_len & 0xFF) as u8);
-        ff.extend_from_slice(&payload[..ff_capacity]);
-        send_raw_uds_frame(tx, cancel, channel, is_fd, tx_id, ff)?;
-
-        let mut offset = ff_capacity;
-        let mut seq_num: u8 = 1;
-        let cf_capacity = if is_fd { 63 } else { 7 };
+        send_raw_uds_frame(
+            tx,
+            cancel,
+            channel,
+            transport.use_can_fd,
+            tx_id,
+            &frames[0],
+            transport.brs,
+        )?;
 
         let (mut block_size, mut st_min) = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
+        let mut offset = 1usize;
         let mut frames_in_block: u8 = 0;
 
-        while offset < total_len {
+        while offset < frames.len() {
             if !st_min.is_zero() {
                 sleep_interruptible(st_min, cancel)?;
             }
 
-            let end = (offset + cf_capacity).min(total_len);
-            let mut cf = Vec::with_capacity(64);
-            cf.push(0x20 | (seq_num & 0x0F));
-            cf.extend_from_slice(&payload[offset..end]);
-            send_raw_uds_frame(tx, cancel, channel, is_fd, tx_id, cf)?;
+            let mut count: u8 = 0;
+            while offset < frames.len() && (block_size == 0 || count < block_size) {
+                send_raw_uds_frame(
+                    tx,
+                    cancel,
+                    channel,
+                    transport.use_can_fd,
+                    tx_id,
+                    &frames[offset],
+                    transport.brs,
+                )?;
+                offset += 1;
+                count = count.wrapping_add(1);
+                frames_in_block = frames_in_block.wrapping_add(1);
+            }
 
-            offset = end;
-            seq_num = (seq_num + 1) & 0x0F;
-            frames_in_block = frames_in_block.wrapping_add(1);
-
-            if offset < total_len && block_size > 0 && frames_in_block >= block_size {
+            if offset < frames.len() && block_size > 0 {
                 let next_fc = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
                 block_size = next_fc.0;
                 st_min = next_fc.1;
@@ -278,26 +314,91 @@ pub fn send_uds_payload(
 
 /// Wait for a complete UDS response PDU over ISO-TP. NRC 0x78 (Response
 /// Pending) is handled internally by extending the deadline and continuing to
-/// wait, mirroring the existing ISO-TP timeout logic.
+/// wait, mirroring the existing ISO-TP timeout logic. Flow Control frames are
+/// emitted automatically when the ECU starts a multi-frame response.
 #[allow(clippy::too_many_arguments)]
 pub fn receive_uds_payload(
-    _tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
-    _stats: &SharedStats,
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    stats: &SharedStats,
     cancel: &AtomicBool,
     channel: u8,
-    _is_fd: bool,
-    _tx_id: u32,
+    is_fd: bool,
+    tx_id: u32,
     rx_id: u32,
     msg_rx: &std_mpsc::Receiver<CanMessage>,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let mut deadline = Instant::now() + timeout;
+    receive_uds_payload_impl(
+        tx,
+        stats,
+        cancel,
+        channel,
+        is_fd,
+        tx_id,
+        rx_id,
+        msg_rx,
+        timeout,
+        false,
+    )
+}
+
+/// Wait for a response using the ISO 14229 P2* budget: NRC 0x78 extends the
+/// wait until the P2* deadline instead of restarting a full P2 timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn receive_uds_payload_pending(
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    stats: &SharedStats,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    msg_rx: &std_mpsc::Receiver<CanMessage>,
+    p2: Duration,
+    p2_star: Duration,
+) -> Result<Vec<u8>, String> {
+    let budget = if p2_star > p2 { p2_star } else { p2 };
+    receive_uds_payload_impl(
+        tx,
+        stats,
+        cancel,
+        channel,
+        is_fd,
+        tx_id,
+        rx_id,
+        msg_rx,
+        budget,
+        true,
+    )
+}
+
+fn receive_uds_payload_impl(
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    _stats: &SharedStats,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    msg_rx: &std_mpsc::Receiver<CanMessage>,
+    timeout: Duration,
+    pending_mode: bool,
+) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
+    let mut deadline = started + timeout;
     let mut reassembler = IsoTpReassembler::default();
 
     while !cancel.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= deadline {
-            return Err(format!("ISO-TP response timeout waiting for 0x{rx_id:X}"));
+            return Err(if pending_mode {
+                format!(
+                    "ISO-TP P2* response timeout ({} ms) waiting for 0x{rx_id:X}",
+                    timeout.as_millis()
+                )
+            } else {
+                format!("ISO-TP response timeout waiting for 0x{rx_id:X}")
+            });
         }
 
         let slice = deadline
@@ -316,10 +417,19 @@ pub fn receive_uds_payload(
             }
         };
 
+        // The ECU started a multi-frame response: acknowledge it with FC.
+        if msg.data[0] >> 4 == 0x1 {
+            let _ = send_flow_control(tx, cancel, channel, is_fd, tx_id, 0x00, 0x00);
+        }
+
         if let Some(pdu) = reassembler.on_rx_frame(&msg.data) {
             // UDS NRC 0x78 (RequestCorrectlyReceived-ResponsePending) -> keep waiting
             if pdu.len() >= 3 && pdu[0] == 0x7F && pdu[2] == 0x78 {
-                deadline = Instant::now() + timeout;
+                if pending_mode {
+                    deadline = started + timeout;
+                } else {
+                    deadline = Instant::now() + timeout;
+                }
                 continue;
             }
             return Ok(pdu);
@@ -329,23 +439,41 @@ pub fn receive_uds_payload(
     Err("Script stopped by user".to_string())
 }
 
+/// Send a raw ISO-TP Flow Control frame (PCI 0x3) on the tester's request ID.
+pub fn send_flow_control(
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    block_size: u8,
+    st_min: u8,
+) -> Result<(), String> {
+    let mut fc = vec![0x30, block_size, st_min];
+    pad_uds_frame(&mut fc, is_fd);
+    send_raw_uds_frame(tx, cancel, channel, is_fd, tx_id, &fc, true)
+}
+
 fn send_raw_uds_frame(
     tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     cancel: &AtomicBool,
     channel: u8,
     is_fd: bool,
     tx_id: u32,
-    mut data: Vec<u8>,
+    data: &[u8],
+    brs: bool,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Script stopped by user".to_string());
     }
+    let mut data = data.to_vec();
     pad_uds_frame(&mut data, is_fd);
     tx.send(WorkerCommand::SendCustomFrame {
         channel,
         id: tx_id,
         is_extended: tx_id > 0x7FF,
         is_fd,
+        brs,
         data,
     })
     .map_err(|_| "Failed to queue CAN frame".to_string())

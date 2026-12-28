@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use roxmltree::Document;
 
+pub mod uds_test;
+
 #[derive(Clone, Debug)]
 pub struct CddTransportConfig {
     pub ecu_qualifier: String,
@@ -16,6 +18,7 @@ pub struct CddTransportConfig {
     pub block_size: u8,
     pub filler_byte: u8,
     pub pad_frames: bool,
+    pub brs: bool,
 }
 
 impl Default for CddTransportConfig {
@@ -31,6 +34,7 @@ impl Default for CddTransportConfig {
             block_size: 8,
             filler_byte: 0x00,
             pad_frames: true,
+            brs: true,
         }
     }
 }

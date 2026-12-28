@@ -195,5 +195,133 @@ class ControlApiSmokeTest(unittest.TestCase):
         error.exception.close()
 
 
+    def test_uds_run_sequence_report_and_export(self):
+        client = self.client
+        client.timeout = 30.0
+        client.start_sim()
+        try:
+            client.clear_messages()
+            client.run_inline_script(
+                "def generate_key(seed, level, variant=''):\n"
+                "    return bytes([b ^ 0x5A for b in seed])\n",
+                name="uds_e2e_provider.py",
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                status = client.get_status()
+                script = next(
+                    item
+                    for item in status["scripts"]
+                    if item["name"] == "uds_e2e_provider.py"
+                )
+                if script["is_running"]:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("UDS provider script did not start")
+
+            request = {
+                "channel": 1,
+                "req_id": 0x7E0,
+                "resp_id": 0x7E8,
+                "func_req_id": 0x7DF,
+                "is_extended": False,
+                "is_fd": False,
+                "addressing": "physical",
+                "st_min_ms": 0,
+                "block_size": 8,
+                "pad_frames": True,
+                "filler_byte": 0,
+                "brs": False,
+                "security_level": 1,
+                "ecu_variant": "CommonDiagnostics",
+                "ecu": {
+                    "channel": 1,
+                    "request_id": 0x7E0,
+                    "response_id": 0x7E8,
+                    "is_extended": False,
+                    "is_fd": False,
+                    "brs": False,
+                    "st_min_ms": 0,
+                    "block_size": 8,
+                    "security": {"seed_hex": "AA BB", "xor_mask": 0x5A},
+                    "rules": [
+                        {"request_hex": "10 03", "response_hex": "50 03"},
+                        {"request_hex": "3E 00", "response_hex": "7E 00"},
+                        {"request_hex": "3E 80", "response_hex": "7E 80"},
+                        {
+                            "request_hex": "22 F1 90",
+                            "response_hex": "62 F1 90 01 02 03 04 05 06 07 08 09",
+                        },
+                        {"request_hex": "2E F1 90 AA", "response_hex": "6E F1 90"},
+                        {"request_hex": "31 01 01 01", "response_hex": "71 01 01"},
+                        {"request_hex": "22 F1 91", "response_hex": "7F 22 7F"},
+                        {
+                            "request_hex": "31 01 FF 00",
+                            "response_hex": "7F 31 7F",
+                            "pending_response_hex": "7F 31 78",
+                            "delay_ms": 300,
+                        },
+                    ],
+                },
+                "steps": [
+                    {"payload_hex": "10 03"},
+                    {"payload_hex": "3E 00"},
+                    {"payload_hex": "22 F1 90"},
+                    {"payload_hex": "2E F1 90 AA"},
+                    {"payload_hex": "31 01 01 01"},
+                    {
+                        "payload_hex": "22 F1 91",
+                        "expected_positive": False,
+                        "expected_nrc": 0x7F,
+                    },
+                    {"payload_hex": "27 01"},
+                    {
+                        "payload_hex": "31 01 FF 00",
+                        "expected_positive": False,
+                        "expected_nrc": 0x7F,
+                    },
+                ],
+            }
+            result = client._request("POST", "/uds/run_sequence", request)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["passed"], 8)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(
+                [item["status"] for item in result["results"]],
+                ["Pass"] * 8,
+            )
+
+            report = client.post_text("/uds/report", request)
+            self.assertIn("<!DOCTYPE html>", report)
+            self.assertIn("PASS", report)
+            self.assertIn("SecurityAccess", report)
+
+            import tempfile
+            from pathlib import Path
+
+            with tempfile.TemporaryDirectory() as directory:
+                csv_path = Path(directory) / "trace.csv"
+                asc_path = Path(directory) / "trace.asc"
+                csv_result = client._request(
+                    "POST", "/trace/export", {"format": "csv", "path": str(csv_path)}
+                )
+                asc_result = client._request(
+                    "POST", "/trace/export", {"format": "asc", "path": str(asc_path)}
+                )
+                self.assertGreater(csv_result["count"], 0)
+                self.assertGreater(asc_result["count"], 0)
+                self.assertTrue(csv_path.exists())
+                self.assertTrue(asc_path.exists())
+                csv_text = csv_path.read_text()
+                asc_text = asc_path.read_text()
+                self.assertIn("Time_s,Protocol,Channel,Direction", csv_text)
+                self.assertIn("0x7E0", csv_text)
+                self.assertIn("date ", asc_text)
+                self.assertIn("7e0", asc_text.lower())
+        finally:
+            client.stop_sim()
+
+
 if __name__ == "__main__":
     unittest.main()

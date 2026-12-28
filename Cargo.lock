@@ -3284,6 +3284,7 @@ name = "pcan_pro_fd_analysis"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "anyhow",
  "automotive",
  "axum",
  "can-dbc",

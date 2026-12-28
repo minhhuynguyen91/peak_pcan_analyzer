@@ -82,6 +82,7 @@ Built with `eframe`/`egui`, `tokio`, and RustPython.
 - Periodic UDS Tester Present on `3E 00` or `3E 80`.
 - Positive, negative, and pending-response status feedback in the service tree and console.
 - Configurable ISO-TP and Tester Present behavior per channel.
+- UDS Test Suite available in the Diagnostics popup and as a main-window tab (`🧪 UDS Test Suite`) with channel selection, queue editing, runs, and report/CSV/ASC export.
 
 ### Embedded Python automation
 

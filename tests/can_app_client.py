@@ -46,6 +46,20 @@ class CanAppClient:
                 message = raw.decode("utf-8", errors="replace")
             raise CanAppError(error.code, message) from error
 
+    def post_text(self, path, payload):
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return response.read().decode("utf-8")
+
     def wait_until_ready(self, timeout_s=10.0, poll_interval_s=0.1):
         deadline = time.monotonic() + timeout_s
         last_error = None

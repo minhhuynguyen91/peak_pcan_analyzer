@@ -2,7 +2,10 @@ mod console;
 mod dtc_view;
 mod security;
 mod service_tree;
+mod test_suite;
 mod toolbar;
+
+pub(super) use test_suite::render_test_suite_panel;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,11 +15,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::theme;
 use super::PcanProFdApp;
-use crate::ui::theme::AppColors;
+use std::sync::Arc;
+
 use crate::state::{
-    normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagnosticsState, DiagTab,
+    normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagTab, DiagnosticsState,
     WorkerCommand,
 };
+use crate::ui::theme::AppColors;
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let show_diag = app
@@ -82,23 +87,28 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 );
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("View:").strong().small().color(AppColors::TEXT_MUTED),
+                    egui::RichText::new("View:")
+                        .strong()
+                        .small()
+                        .color(AppColors::TEXT_MUTED),
                 );
                 egui::ComboBox::from_id_salt("diag_view_tab")
                     .selected_text(match diag.diag_view_tab {
                         DiagTab::Console => "Console",
                         DiagTab::FaultMemory => "Fault Memory",
+                        DiagTab::TestSuite => "Test Suite",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut diag.diag_view_tab,
-                            DiagTab::Console,
-                            "Console",
-                        );
+                        ui.selectable_value(&mut diag.diag_view_tab, DiagTab::Console, "Console");
                         ui.selectable_value(
                             &mut diag.diag_view_tab,
                             DiagTab::FaultMemory,
                             "Fault Memory",
+                        );
+                        ui.selectable_value(
+                            &mut diag.diag_view_tab,
+                            DiagTab::TestSuite,
+                            "Test Suite",
                         );
                     });
                 ui.separator();
@@ -107,14 +117,21 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                         console::render_console_panel(&mut diag, is_running, &cmd_tx, ui)
                     }
                     DiagTab::FaultMemory => dtc_view::render_dtc_view(
-                        &mut diag,
-                        is_running,
-                        can_send,
-                        &cmd_tx,
-                        popup_ctx,
-                        ui,
-                        &stats,
+                        &mut diag, is_running, can_send, &cmd_tx, popup_ctx, ui, &stats,
                     ),
+                    DiagTab::TestSuite => {
+                        let channel = diag.channel;
+                        let Some(channel_state) = diag.channel_state_mut(channel) else {
+                            return;
+                        };
+                        test_suite::render_test_suite_panel(
+                            channel_state,
+                            ui,
+                            &stats,
+                            &cmd_tx,
+                            &script_ctrl,
+                        );
+                    }
                 }
             });
         },
@@ -151,6 +168,7 @@ pub(super) fn send_current_uds_request(
         req_id,
         is_extended,
         is_fd: diag.is_fd,
+        brs: diag.transport.brs,
         pdu,
         transport: diag.transport.clone(),
     });

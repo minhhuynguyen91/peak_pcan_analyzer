@@ -118,6 +118,7 @@ pub enum DiagTab {
     #[default]
     Console,
     FaultMemory,
+    TestSuite,
 }
 
 pub enum WorkerCommand {
@@ -138,6 +139,7 @@ pub enum WorkerCommand {
         id: u32,
         is_extended: bool,
         is_fd: bool,
+        brs: bool,
         data: Vec<u8>,
     },
     SendUdsRequest {
@@ -145,6 +147,7 @@ pub enum WorkerCommand {
         req_id: u32,
         is_extended: bool,
         is_fd: bool,
+        brs: bool,
         pdu: Vec<u8>,
         transport: crate::cdd::CddTransportConfig,
     },
@@ -348,6 +351,19 @@ pub struct ChannelDiagnosticsState {
     /// Security access levels (service 0x27 subfunctions) advertised by a
     /// loaded .cdd, used to pre-populate the UI level selector.
     pub cdd_security_levels: Vec<u32>,
+    /// CANdelaStudio Lite test queue and last executed results.
+    pub test_queue: Vec<crate::cdd::uds_test::UdsTestStep>,
+    pub test_results: Vec<crate::cdd::uds_test::UdsTestResult>,
+    /// Live runner progress handle shared with the background executor.
+    pub test_run: crate::cdd::uds_test::TestRunHandle,
+    /// Selected row in the test-queue table.
+    pub test_suite_selected_row: Option<usize>,
+    /// Search filter for the CD&D service list in the test-suite tab.
+    pub test_suite_search: String,
+    /// Last error surfaced by a background test-run thread.
+    pub test_run_error: String,
+    /// Status message for asynchronous HTML report exports.
+    pub export_status: Arc<std::sync::Mutex<String>>,
 }
 
 impl ChannelDiagnosticsState {
@@ -388,6 +404,13 @@ impl ChannelDiagnosticsState {
             security_provider_type: SecurityProviderType::default(),
             security_status: String::new(),
             cdd_security_levels: Vec::new(),
+            test_queue: Vec::new(),
+            test_results: Vec::new(),
+            test_run: crate::cdd::uds_test::TestRunHandle::new(),
+            test_suite_selected_row: None,
+            test_suite_search: String::new(),
+            test_run_error: String::new(),
+            export_status: Arc::new(std::sync::Mutex::new(String::new())),
         }
     }
 }
