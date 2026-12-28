@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Id, RichText};
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::dbc::DbcDatabase;
@@ -10,6 +10,8 @@ use crate::filter::{
 use crate::ldf::LdfDatabase;
 use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
+
+pub type MessageKey = (TraceProtocol, u32, bool);
 
 enum DisplayRow<'a> {
     Main {
@@ -30,6 +32,17 @@ struct DisplayFrame<'a> {
     occurrences: usize,
 }
 
+fn channel_order_id(channel: u8) -> Id {
+    Id::new(("popup_trace_message_order_ch", channel))
+}
+
+/// Optional helper: call this from your "Clear Trace" button handler to reset row order.
+pub(super) fn clear_channel_message_order(ui: &mut egui::Ui, channel: u8) {
+    ui.data_mut(|data| {
+        data.remove::<Vec<MessageKey>>(channel_order_id(channel));
+    });
+}
+
 pub(super) fn render_channel_table(
     channel: u8,
     filter: &AnalysisFilter,
@@ -48,8 +61,26 @@ pub(super) fn render_channel_table(
     let channel_frames = paused_frames
         .or_else(|| live_frames.as_deref())
         .unwrap_or_default();
+
+    let order_id = channel_order_id(channel);
+    let mut seen_order = ui.data_mut(|data| {
+        data.get_temp::<Vec<MessageKey>>(order_id)
+            .unwrap_or_default()
+    });
+
+    // If the underlying trace buffer was cleared, reset the remembered order automatically
+    if channel_frames.is_empty() && !seen_order.is_empty() {
+        seen_order.clear();
+    }
+
     let filtered = filter.apply(&channel_frames, dbc);
-    let display_frames = prepare_display_frames(&filtered, filter.display_mode);
+    let display_frames =
+        prepare_display_frames(&filtered, filter.display_mode, &mut seen_order);
+
+    ui.data_mut(|data| {
+        data.insert_temp(order_id, seen_order);
+    });
+
     let group_by_message = filter.display_mode == TraceDisplayMode::GroupByMessage;
     let rows = build_display_rows(
         channel,
@@ -65,7 +96,7 @@ pub(super) fn render_channel_table(
         .id_salt(format!("popup_trace_table_ch_{channel}"))
         .striped(true)
         .resizable(true)
-        .stick_to_bottom(true)
+        .stick_to_bottom(!group_by_message)
         .column(Column::initial(95.0).at_least(75.0)) // Time + Expander
         .column(Column::initial(50.0).at_least(40.0)) // Chn
         .column(Column::initial(65.0).at_least(50.0)) // ID
@@ -120,6 +151,7 @@ pub(super) fn collect_channel_frames(stats: &SharedStats, channel: u8) -> Vec<Tr
 fn prepare_display_frames<'a>(
     frames: &[&'a TraceFrame],
     display_mode: TraceDisplayMode,
+    seen_order: &mut Vec<MessageKey>,
 ) -> Vec<DisplayFrame<'a>> {
     if display_mode == TraceDisplayMode::Chronological {
         return frames
@@ -131,11 +163,12 @@ fn prepare_display_frames<'a>(
             .collect();
     }
 
-    let mut display_frames = Vec::new();
-    let mut message_indexes: HashMap<(TraceProtocol, u32, bool), usize> = HashMap::new();
+    let mut grouped: HashMap<MessageKey, DisplayFrame<'a>> = HashMap::new();
+    let mut error_frames = Vec::new();
+
     for frame in frames {
         if frame.kind == TraceEventKind::CanError {
-            display_frames.push(DisplayFrame {
+            error_frames.push(DisplayFrame {
                 frame,
                 occurrences: 1,
             });
@@ -143,17 +176,30 @@ fn prepare_display_frames<'a>(
         }
 
         let key = (frame.protocol, frame.id, frame.is_extended);
-        if let Some(&index) = message_indexes.get(&key) {
-            display_frames[index].frame = frame;
-            display_frames[index].occurrences += 1;
-        } else {
-            message_indexes.insert(key, display_frames.len());
-            display_frames.push(DisplayFrame {
+        if !seen_order.contains(&key) {
+            seen_order.push(key);
+        }
+
+        grouped
+            .entry(key)
+            .and_modify(|entry| {
+                entry.frame = frame;
+                entry.occurrences += 1;
+            })
+            .or_insert(DisplayFrame {
                 frame,
                 occurrences: 1,
             });
+    }
+
+    let mut display_frames = Vec::with_capacity(seen_order.len() + error_frames.len());
+    for key in seen_order.iter() {
+        if let Some(entry) = grouped.remove(key) {
+            display_frames.push(entry);
         }
     }
+    display_frames.extend(error_frames);
+
     display_frames
 }
 
@@ -519,8 +565,13 @@ mod tests {
             TraceFrame::new_frame(3.0, 1, 0x123, true, true, vec![3]),
         ];
         let frame_refs: Vec<_> = frames.iter().collect();
+        let mut seen_order = Vec::new();
 
-        let grouped = prepare_display_frames(&frame_refs, TraceDisplayMode::GroupByMessage);
+        let grouped = prepare_display_frames(
+            &frame_refs,
+            TraceDisplayMode::GroupByMessage,
+            &mut seen_order,
+        );
 
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[0].occurrences, 2);
@@ -530,14 +581,48 @@ mod tests {
     }
 
     #[test]
+    fn preserves_existing_row_order_when_earlier_frames_are_evicted() {
+        let mut seen_order = Vec::new();
+
+        // First batch: 0x100 appears before 0x200
+        let batch1 = vec![
+            TraceFrame::new_frame(1.0, 1, 0x100, false, true, vec![1]),
+            TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![2]),
+        ];
+        let refs1: Vec<_> = batch1.iter().collect();
+        let grouped1 =
+            prepare_display_frames(&refs1, TraceDisplayMode::GroupByMessage, &mut seen_order);
+        assert_eq!(grouped1[0].frame.id, 0x100);
+        assert_eq!(grouped1[1].frame.id, 0x200);
+
+        // Second batch: old 0x100 frame evicted from ring buffer, new 0x100 arrives after 0x200, plus new 0x300
+        let batch2 = vec![
+            TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![2]),
+            TraceFrame::new_frame(3.0, 1, 0x100, false, true, vec![9]),
+            TraceFrame::new_frame(4.0, 1, 0x300, false, true, vec![3]),
+        ];
+        let refs2: Vec<_> = batch2.iter().collect();
+        let grouped2 =
+            prepare_display_frames(&refs2, TraceDisplayMode::GroupByMessage, &mut seen_order);
+
+        assert_eq!(grouped2.len(), 3);
+        assert_eq!(grouped2[0].frame.id, 0x100); // Stays in row 0
+        assert_eq!(grouped2[0].frame.data, vec![9]);
+        assert_eq!(grouped2[1].frame.id, 0x200); // Stays in row 1
+        assert_eq!(grouped2[2].frame.id, 0x300); // Appended at the end
+    }
+
+    #[test]
     fn chronological_mode_keeps_every_frame() {
         let frames = vec![
             TraceFrame::new_frame(1.0, 1, 0x123, false, true, vec![1]),
             TraceFrame::new_frame(2.0, 1, 0x123, false, true, vec![2]),
         ];
         let frame_refs: Vec<_> = frames.iter().collect();
+        let mut seen_order = Vec::new();
 
-        let display_frames = prepare_display_frames(&frame_refs, TraceDisplayMode::Chronological);
+        let display_frames =
+            prepare_display_frames(&frame_refs, TraceDisplayMode::Chronological, &mut seen_order);
 
         assert_eq!(display_frames.len(), 2);
         assert!(display_frames.iter().all(|frame| frame.occurrences == 1));
@@ -550,8 +635,13 @@ mod tests {
             TraceFrame::new_lin_frame(2.0, 1, 0x12, vec![2]),
         ];
         let frame_refs: Vec<_> = frames.iter().collect();
+        let mut seen_order = Vec::new();
 
-        let grouped = prepare_display_frames(&frame_refs, TraceDisplayMode::GroupByMessage);
+        let grouped = prepare_display_frames(
+            &frame_refs,
+            TraceDisplayMode::GroupByMessage,
+            &mut seen_order,
+        );
 
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[0].occurrences, 1);
