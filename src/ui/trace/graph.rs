@@ -9,7 +9,7 @@ use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Text, VLine};
 use super::super::theme::{self, AppColors};
 use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
-use crate::filter::{TraceEventKind, TraceProtocol};
+use crate::filter::{TraceEventKind, TraceFrame, TraceProtocol};
 use crate::state::SharedStats;
 
 struct ScaledSeries<'a> {
@@ -53,6 +53,10 @@ pub(super) fn add_graph_window(trace_ui: &mut TraceUiState) {
         signals: Vec::new(),
         paused: false,
         paused_series: None,
+        collected_series: None,
+        collected_frame_count: 0,
+        collected_last_timestamp: 0.0,
+        collected_signals: Vec::new(),
         measure_time_enabled: false,
         time_markers: [None, None],
     });
@@ -263,9 +267,9 @@ fn render_graph_contents(
         graph
             .paused_series
             .clone()
-            .unwrap_or_else(|| collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2))
+            .unwrap_or_else(|| collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2))
     } else {
-        collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2)
+        collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2)
     };
     if graph.paused && graph.paused_series.is_none() {
         graph.paused_series = Some(series.clone());
@@ -386,7 +390,7 @@ fn render_graph_contents(
     if pause_clicked {
         if graph.paused {
             set_graph_paused(graph, false, &[]);
-            series = collect_graph_series(stats, &graph.signals, dbc_can1, dbc_can2);
+            series = collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2);
         } else {
             set_graph_paused(graph, true, &series);
         }
@@ -1356,10 +1360,75 @@ fn render_signal_catalog(
 fn collect_graph_series(
     stats: &SharedStats,
     signals: &[GraphSignalSelection],
+    cached_signals: &mut Vec<GraphSignalSelection>,
+    cache: &mut Option<Vec<GraphSeries>>,
+    frame_count: &mut usize,
+    collected_last_timestamp: &mut f64,
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
 ) -> Vec<GraphSeries> {
-    let mut series = signals
+    let Ok(frames) = stats.trace_frames.lock() else {
+        return Vec::new();
+    };
+    let n = frames.len();
+    let last_ts = frames.last().map(|f| f.timestamp_sec).unwrap_or(0.0);
+
+    let needs_full = cache.is_none()
+        || cached_signals.as_slice() != signals
+        || n < *frame_count
+        || (n == *frame_count && last_ts > *collected_last_timestamp);
+
+    if needs_full {
+        let mut series = build_empty_series(signals);
+        if !series.is_empty() {
+            fill_signal_value_labels(&mut series, signals, dbc_can1, dbc_can2);
+            let indexes = build_signal_indexes(signals);
+            collect_points_into(&frames, true, signals, &indexes, &mut series, dbc_can1, dbc_can2, true);
+            for item in &mut series {
+                item.points.reverse();
+                if item.points.len() > MAX_GRAPH_POINTS {
+                    item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
+                }
+            }
+        }
+        *frame_count = n;
+        *collected_last_timestamp = last_ts;
+        *cached_signals = signals.to_vec();
+        *cache = Some(series.clone());
+        return series;
+    }
+
+    // No new frames since last collection: reuse the cached series.
+    if n == *frame_count {
+        return cache.as_ref().unwrap().clone();
+    }
+
+    // Incremental: decode only the newly appended trace frames.
+    let cache = cache.as_mut().unwrap();
+    let indexes = build_signal_indexes(signals);
+    collect_points_into(
+        &frames[*frame_count..],
+        false,
+        signals,
+        &indexes,
+        cache,
+        dbc_can1,
+        dbc_can2,
+        false,
+    );
+    for item in cache.iter_mut() {
+        if item.points.len() > MAX_GRAPH_POINTS {
+            item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
+        }
+    }
+    *frame_count = n;
+    *collected_last_timestamp = last_ts;
+    cache.clone()
+}
+
+/// Build an empty `GraphSeries` per selected signal.
+fn build_empty_series(signals: &[GraphSignalSelection]) -> Vec<GraphSeries> {
+    signals
         .iter()
         .enumerate()
         .map(|(index, signal)| GraphSeries {
@@ -1369,10 +1438,16 @@ fn collect_graph_series(
             latest_value: None,
             value_labels: Vec::new(),
         })
-        .collect::<Vec<_>>();
-    if series.is_empty() {
-        return series;
-    }
+        .collect()
+}
+
+/// Fill `value_labels` for each series from the DBC catalog.
+fn fill_signal_value_labels(
+    series: &mut [GraphSeries],
+    signals: &[GraphSignalSelection],
+    dbc_can1: &DbcDatabase,
+    dbc_can2: &DbcDatabase,
+) {
     for (index, signal) in signals.iter().enumerate() {
         let dbc = if signal.channel == 1 {
             dbc_can1
@@ -1382,24 +1457,46 @@ fn collect_graph_series(
         series[index].value_labels =
             dbc.signal_value_descriptions(signal.id, signal.is_extended, &signal.signal_name);
     }
+}
 
-    let mut signal_indexes: HashMap<(u8, u32, bool), Vec<usize>> = HashMap::new();
+/// Map `(channel, can_id, is_extended)` to the series indexes that reference it.
+fn build_signal_indexes(
+    signals: &[GraphSignalSelection],
+) -> HashMap<(u8, u32, bool), Vec<usize>> {
+    let mut indexes: HashMap<(u8, u32, bool), Vec<usize>> = HashMap::new();
     for (index, signal) in signals.iter().enumerate() {
-        signal_indexes
+        indexes
             .entry((signal.channel, signal.id, signal.is_extended))
             .or_default()
             .push(index);
     }
+    indexes
+}
 
-    let Ok(frames) = stats.trace_frames.lock() else {
-        return series;
-    };
-    for frame in frames.iter().rev() {
+/// Decode `frames` and append matching signal points into `series`.
+///
+/// When `reverse` is true frames are walked newest-first (full collection) and
+/// `latest_value` is taken from the first hit per signal. When `reverse` is
+/// false frames are walked oldest-first (incremental append) and `latest_value`
+/// is overwritten with the newest hit per signal.
+fn collect_points_into(
+    frames: &[TraceFrame],
+    reverse: bool,
+    signals: &[GraphSignalSelection],
+    indexes: &HashMap<(u8, u32, bool), Vec<usize>>,
+    series: &mut [GraphSeries],
+    dbc_can1: &DbcDatabase,
+    dbc_can2: &DbcDatabase,
+    set_latest_if_none: bool,
+) {
+    let len = frames.len();
+    let mut latest_seen: Vec<Option<String>> = vec![None; signals.len()];
+    for i in 0..len {
+        let frame = if reverse { &frames[len - 1 - i] } else { &frames[i] };
         if frame.kind != TraceEventKind::Frame || frame.protocol != TraceProtocol::Can {
             continue;
         }
-        let Some(indexes) = signal_indexes.get(&(frame.channel, frame.id, frame.is_extended))
-        else {
+        let Some(indexes) = indexes.get(&(frame.channel, frame.id, frame.is_extended)) else {
             continue;
         };
         let dbc = if frame.channel == 1 {
@@ -1425,24 +1522,26 @@ fn collect_graph_series(
             series[index]
                 .points
                 .push([frame.timestamp_sec, value.numeric_value]);
-            if series[index].latest_value.is_none() {
-                series[index].latest_value = Some(
-                    value
-                        .value_description
-                        .clone()
-                        .unwrap_or_else(|| value.value.clone()),
-                );
+            let label = value
+                .value_description
+                .clone()
+                .unwrap_or_else(|| value.value.clone());
+            if set_latest_if_none {
+                if series[index].latest_value.is_none() {
+                    series[index].latest_value = Some(label);
+                }
+            } else {
+                latest_seen[index] = Some(label);
             }
         }
     }
-
-    for item in &mut series {
-        item.points.reverse();
-        if item.points.len() > MAX_GRAPH_POINTS {
-            item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
+    if !set_latest_if_none {
+        for (index, label) in latest_seen.into_iter().enumerate() {
+            if let Some(label) = label {
+                series[index].latest_value = Some(label);
+            }
         }
     }
-    series
 }
 
 fn min_max_decimate(points: &[[f64; 2]], max_points: usize) -> Vec<[f64; 2]> {

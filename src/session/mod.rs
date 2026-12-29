@@ -358,6 +358,10 @@ impl SessionConfig {
                     signals: config.signals,
                     paused: false,
                     paused_series: None,
+                    collected_series: None,
+                    collected_frame_count: 0,
+                    collected_last_timestamp: 0.0,
+                    collected_signals: Vec::new(),
                     measure_time_enabled: false,
                     time_markers: [None, None],
                 }
@@ -900,6 +904,10 @@ mod tests {
                 }],
                 paused: false,
                 paused_series: None,
+                collected_series: None,
+                collected_frame_count: 0,
+                collected_last_timestamp: 0.0,
+                collected_signals: Vec::new(),
                 measure_time_enabled: false,
                 time_markers: [None, None],
             });

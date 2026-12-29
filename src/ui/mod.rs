@@ -42,6 +42,11 @@ pub(crate) struct GraphWindowState {
     pub paused_series: Option<Vec<GraphSeries>>,
     pub measure_time_enabled: bool,
     pub time_markers: [Option<f64>; 2],
+    /// Cached collected series so the trace is not re-decoded on every repaint.
+    pub collected_series: Option<Vec<GraphSeries>>,
+    pub collected_frame_count: usize,
+    pub collected_last_timestamp: f64,
+    pub collected_signals: Vec<GraphSignalSelection>,
 }
 
 #[derive(Clone, Debug)]
