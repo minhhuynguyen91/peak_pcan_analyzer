@@ -1379,16 +1379,15 @@ fn collect_graph_series(
         || (n == *frame_count && last_ts > *collected_last_timestamp);
 
     if needs_full {
-        let mut series = build_empty_series(signals);
+        let mut series = build_series(signals, dbc_can1, dbc_can2);
         if !series.is_empty() {
-            fill_signal_value_labels(&mut series, signals, dbc_can1, dbc_can2);
             let indexes = build_signal_indexes(signals);
-            collect_points_into(&frames, true, signals, &indexes, &mut series, dbc_can1, dbc_can2, true);
+            for frame in frames.iter().rev() {
+                collect_frame_points(frame, signals, &indexes, dbc_can1, dbc_can2, &mut series, true);
+            }
             for item in &mut series {
                 item.points.reverse();
-                if item.points.len() > MAX_GRAPH_POINTS {
-                    item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
-                }
+                decimate(item);
             }
         }
         *frame_count = n;
@@ -1398,65 +1397,44 @@ fn collect_graph_series(
         return series;
     }
 
-    // No new frames since last collection: reuse the cached series.
     if n == *frame_count {
         return cache.as_ref().unwrap().clone();
     }
 
-    // Incremental: decode only the newly appended trace frames.
     let cache = cache.as_mut().unwrap();
     let indexes = build_signal_indexes(signals);
-    collect_points_into(
-        &frames[*frame_count..],
-        false,
-        signals,
-        &indexes,
-        cache,
-        dbc_can1,
-        dbc_can2,
-        false,
-    );
+    for frame in &frames[*frame_count..] {
+        collect_frame_points(frame, signals, &indexes, dbc_can1, dbc_can2, cache, false);
+    }
     for item in cache.iter_mut() {
-        if item.points.len() > MAX_GRAPH_POINTS {
-            item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
-        }
+        decimate(item);
     }
     *frame_count = n;
     *collected_last_timestamp = last_ts;
     cache.clone()
 }
 
-/// Build an empty `GraphSeries` per selected signal.
-fn build_empty_series(signals: &[GraphSignalSelection]) -> Vec<GraphSeries> {
-    signals
-        .iter()
-        .enumerate()
-        .map(|(index, signal)| GraphSeries {
-            label: graph_signal_label(signal),
-            color: signal_color(index),
-            points: Vec::new(),
-            latest_value: None,
-            value_labels: Vec::new(),
-        })
-        .collect()
-}
-
-/// Fill `value_labels` for each series from the DBC catalog.
-fn fill_signal_value_labels(
-    series: &mut [GraphSeries],
+/// Build one `GraphSeries` per selected signal, with DBC value labels filled in.
+fn build_series(
     signals: &[GraphSignalSelection],
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
-) {
-    for (index, signal) in signals.iter().enumerate() {
-        let dbc = if signal.channel == 1 {
-            dbc_can1
-        } else {
-            dbc_can2
-        };
-        series[index].value_labels =
-            dbc.signal_value_descriptions(signal.id, signal.is_extended, &signal.signal_name);
-    }
+) -> Vec<GraphSeries> {
+    signals
+        .iter()
+        .enumerate()
+        .map(|(index, signal)| {
+            let dbc = if signal.channel == 1 { dbc_can1 } else { dbc_can2 };
+            GraphSeries {
+                label: graph_signal_label(signal),
+                color: signal_color(index),
+                points: Vec::new(),
+                latest_value: None,
+                value_labels: dbc
+                    .signal_value_descriptions(signal.id, signal.is_extended, &signal.signal_name),
+            }
+        })
+        .collect()
 }
 
 /// Map `(channel, can_id, is_extended)` to the series indexes that reference it.
@@ -1473,74 +1451,58 @@ fn build_signal_indexes(
     indexes
 }
 
-/// Decode `frames` and append matching signal points into `series`.
+/// Decode one trace frame and append matching signal points into `series`.
 ///
-/// When `reverse` is true frames are walked newest-first (full collection) and
-/// `latest_value` is taken from the first hit per signal. When `reverse` is
-/// false frames are walked oldest-first (incremental append) and `latest_value`
-/// is overwritten with the newest hit per signal.
-fn collect_points_into(
-    frames: &[TraceFrame],
-    reverse: bool,
+/// `newest_first` is used for a full collection (walking newest→oldest) so the
+/// first hit per signal becomes `latest_value`; incremental appends walk
+/// oldest→newest so the last hit wins.
+fn collect_frame_points(
+    frame: &TraceFrame,
     signals: &[GraphSignalSelection],
     indexes: &HashMap<(u8, u32, bool), Vec<usize>>,
-    series: &mut [GraphSeries],
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
-    set_latest_if_none: bool,
+    series: &mut [GraphSeries],
+    newest_first: bool,
 ) {
-    let len = frames.len();
-    let mut latest_seen: Vec<Option<String>> = vec![None; signals.len()];
-    for i in 0..len {
-        let frame = if reverse { &frames[len - 1 - i] } else { &frames[i] };
-        if frame.kind != TraceEventKind::Frame || frame.protocol != TraceProtocol::Can {
-            continue;
-        }
-        let Some(indexes) = indexes.get(&(frame.channel, frame.id, frame.is_extended)) else {
-            continue;
-        };
-        let dbc = if frame.channel == 1 {
-            dbc_can1
-        } else {
-            dbc_can2
-        };
-        let Some(decoded) = dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data)
-        else {
-            continue;
-        };
-
-        for &index in indexes {
-            let Some(value) = decoded
-                .iter()
-                .find(|value| value.name == signals[index].signal_name)
-            else {
-                continue;
-            };
-            if !value.numeric_value.is_finite() {
-                continue;
-            }
-            series[index]
-                .points
-                .push([frame.timestamp_sec, value.numeric_value]);
-            let label = value
-                .value_description
-                .clone()
-                .unwrap_or_else(|| value.value.clone());
-            if set_latest_if_none {
-                if series[index].latest_value.is_none() {
-                    series[index].latest_value = Some(label);
-                }
-            } else {
-                latest_seen[index] = Some(label);
-            }
-        }
+    if frame.kind != TraceEventKind::Frame || frame.protocol != TraceProtocol::Can {
+        return;
     }
-    if !set_latest_if_none {
-        for (index, label) in latest_seen.into_iter().enumerate() {
-            if let Some(label) = label {
+    let Some(indexes) = indexes.get(&(frame.channel, frame.id, frame.is_extended)) else {
+        return;
+    };
+    let dbc = if frame.channel == 1 { dbc_can1 } else { dbc_can2 };
+    let Some(decoded) = dbc.decode_signal_values(frame.id, frame.is_extended, &frame.data) else {
+        return;
+    };
+    for &index in indexes {
+        let Some(value) = decoded.iter().find(|v| v.name == signals[index].signal_name) else {
+            continue;
+        };
+        if !value.numeric_value.is_finite() {
+            continue;
+        }
+        series[index]
+            .points
+            .push([frame.timestamp_sec, value.numeric_value]);
+        let label = value
+            .value_description
+            .clone()
+            .unwrap_or_else(|| value.value.clone());
+        if newest_first {
+            if series[index].latest_value.is_none() {
                 series[index].latest_value = Some(label);
             }
+        } else {
+            series[index].latest_value = Some(label);
         }
+    }
+}
+
+/// Decimate a series in place when it exceeds the point cap.
+fn decimate(item: &mut GraphSeries) {
+    if item.points.len() > MAX_GRAPH_POINTS {
+        item.points = min_max_decimate(&item.points, MAX_GRAPH_POINTS);
     }
 }
 
