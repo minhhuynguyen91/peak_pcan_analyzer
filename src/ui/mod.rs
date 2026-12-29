@@ -1,3 +1,4 @@
+pub mod bus_stats;
 mod cdd_panel;
 mod console_panel;
 mod lin_panel;
@@ -9,7 +10,7 @@ mod trace;
 mod tx_panel;
 mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,6 +193,7 @@ pub struct PcanProFdApp {
     pub(crate) stats: Arc<SharedStats>,
     pub(crate) start_time: Option<Instant>,
     pub(crate) show_test_suite_window: bool,
+    pub bus_stats_window: bus_stats::BusStatsWindowState,
     pub(crate) can1_enabled: bool,
     pub(crate) can2_enabled: bool,
     pub(crate) can1_protocol: ChannelProtocol,
@@ -226,6 +228,7 @@ impl PcanProFdApp {
             stats,
             start_time: None,
             show_test_suite_window: false,
+            bus_stats_window: bus_stats::BusStatsWindowState::default(),
             can1_enabled: true,
             can2_enabled: true,
             can1_protocol: ChannelProtocol::Can,
@@ -270,5 +273,29 @@ impl eframe::App for PcanProFdApp {
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
         console_panel::render_console_window(self, ctx);
+
+        if self.bus_stats_window.open {
+            let selected_channel = self.bus_stats_window.selected_channel;
+            let (dbc_names, arxml_names) = {
+                let guard = self.trace_ui.lock().unwrap();
+                if selected_channel == 0 {
+                    (
+                        guard.dbc_can1.message_names.clone(),
+                        guard.arxml_can1.message_names.clone(),
+                    )
+                } else {
+                    (
+                        guard.dbc_can2.message_names.clone(),
+                        guard.arxml_can2.message_names.clone(),
+                    )
+                }
+            };
+            let mut msg_names = dbc_names;
+            for (key, value) in arxml_names {
+                msg_names.entry(key).or_insert(value);
+            }
+            let mut bus_stats = self.stats.bus_stats.lock().unwrap();
+            self.bus_stats_window.show(ctx, &mut bus_stats, &msg_names, self.dark_mode);
+        }
     }
 }

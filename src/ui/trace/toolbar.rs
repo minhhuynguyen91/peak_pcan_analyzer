@@ -101,7 +101,7 @@ pub(super) fn render_popup_toolbar(
 
             let resp = ui.button(db_btn_label);
             if resp.clicked() {
-                load_can_db_with_dialog(channel, dbc, arxml_db, dbc_error, arxml_error);
+                load_can_db_with_dialog(channel, dbc, arxml_db, dbc_error, arxml_error, stats);
             }
             if total_dbs > 0 {
                 let mut paths: Vec<String> = dbc
@@ -311,6 +311,7 @@ fn load_can_db_with_dialog(
     arxml_db: &mut ArxmlDatabase,
     dbc_error: &mut Option<String>,
     arxml_error: &mut Option<String>,
+    stats: &SharedStats,
 ) {
     let Some(paths) = rfd::FileDialog::new()
         .add_filter("Database Files", &["dbc", "arxml"])
@@ -346,6 +347,13 @@ fn load_can_db_with_dialog(
     } else {
         Some(format!("CAN {channel} ARXML load errors:\n{}", arxml_errors.join("\n")))
     };
+
+    let merged_cycle_times = dbc.cycle_times_ms.clone();
+    if let Ok(mut bus_stats) = stats.bus_stats.lock() {
+        if let Some(ch) = bus_stats.channel_mut((channel as usize).saturating_sub(1)) {
+            ch.set_nominal_cycles(merged_cycle_times);
+        }
+    }
 }
 
 fn pick_export_path(default_file_name: &str) -> Option<(PathBuf, ExportFormat)> {

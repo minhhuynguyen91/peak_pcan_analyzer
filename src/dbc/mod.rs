@@ -54,6 +54,7 @@ pub struct DbcDatabase {
     pub message_names: HashMap<(u32, bool), String>,
     message_signals: HashMap<(u32, bool), Vec<DbcSignal>>,
     message_order: Vec<(u32, bool)>,
+    pub cycle_times_ms: HashMap<u32, f64>,
 }
 
 impl DbcDatabase {
@@ -67,7 +68,7 @@ impl DbcDatabase {
 
         let dbc =
             Dbc::try_from(content.as_ref()).map_err(|e| format!("DBC syntax error: {e:?}"))?;
-        self.load_dbc(dbc);
+        self.load_dbc(dbc, &content);
 
         self.loaded_file_paths.push(path.to_path_buf());
         self.loaded_file_path
@@ -88,7 +89,8 @@ impl DbcDatabase {
         Ok(true)
     }
 
-    fn load_dbc(&mut self, dbc: Dbc) {
+    fn load_dbc(&mut self, dbc: Dbc, content: &str) {
+        self.cycle_times_ms.extend(extract_dbc_cycle_times(content));
         let mut messages = Vec::new();
         for msg in dbc.messages() {
             let (raw_id, is_ext) = match *msg.id() {
@@ -123,8 +125,64 @@ impl DbcDatabase {
     pub(crate) fn from_text(content: &str) -> Result<Self, String> {
         let dbc = Dbc::try_from(content).map_err(|e| format!("DBC syntax error: {e:?}"))?;
         let mut database = Self::default();
-        database.load_dbc(dbc);
+        database.load_dbc(dbc, content);
         Ok(database)
+    }
+
+    fn extract_dbc_cycle_times(content: &str) -> HashMap<u32, f64> {
+        let mut cycle_times = HashMap::new();
+        for line in content.lines() {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() != Some("BA_") {
+                continue;
+            }
+            let Some(name) = tokens.next() else {
+                continue;
+            };
+            if name.trim_matches('"') != "GenMsgCycleTime" {
+                continue;
+            }
+            if tokens.next() != Some("BO_") {
+                continue;
+            }
+            let Some(id_token) = tokens.next() else {
+                continue;
+            };
+            let Some(value_token) = tokens.next() else {
+                continue;
+            };
+            let value_token = value_token.trim_end_matches(';');
+            let Some(id) = Self::parse_dbc_id(id_token) else {
+                continue;
+            };
+            let Some(value) = Self::parse_dbc_number(value_token) else {
+                continue;
+            };
+            cycle_times.insert(id, value);
+        }
+        cycle_times
+    }
+
+    fn parse_dbc_id(token: &str) -> Option<u32> {
+        if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            token.parse::<u32>().ok()
+        }
+    }
+
+    fn parse_dbc_number(token: &str) -> Option<f64> {
+        if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16).ok().map(|value| value as f64)
+        } else {
+            token.parse::<f64>().ok()
+        }
     }
 
     fn insert_message(&mut self, key: (u32, bool), name: String, signals: Vec<DbcSignal>) {
@@ -284,6 +342,11 @@ impl DbcDatabase {
             .unwrap_or(trimmed);
         u32::from_str_radix(hex_str, 16).ok()
     }
+}
+
+/// Extracts `GenMsgCycleTime` values from raw DBC text.
+pub fn extract_dbc_cycle_times(content: &str) -> HashMap<u32, f64> {
+    DbcDatabase::extract_dbc_cycle_times(content)
 }
 
 /// Extracts raw unsigned bits from `data` using exact DBC Little-Endian / Motorola Big-Endian rules.
@@ -607,5 +670,39 @@ BO_ 291 TestMessage: 1 Node
         assert_eq!(catalog[0].message_name, "TestMessage");
         assert_eq!(catalog[0].signal_name, "Speed");
         assert_eq!(catalog[0].unit, "km/h");
+    }
+
+    #[test]
+    fn test_extract_dbc_cycle_times() {
+        let raw = r#"
+BA_ "GenMsgCycleTime" BO_ 291 100;
+BA_ "GenMsgCycleTime" BO_ 0x124 250.5;
+BA_ "GenMsgCycleTime" BO_ 999 not_a_number;
+BA_ "VehicleAcceleration" BO_ 291 999;
+"#;
+
+        let cycle_times = extract_dbc_cycle_times(raw);
+        assert_eq!(cycle_times.len(), 2);
+        assert_eq!(cycle_times.get(&291), Some(&100.0));
+        assert_eq!(cycle_times.get(&0x124), Some(&250.5));
+
+        let content = r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 1 Node
+ SG_ Speed : 0|8@1+ (0.5,0) [0|127.5] "km/h" Node
+BO_ 292 SecondMessage: 1 Node
+ SG_ Other : 0|8@1+ (1,0) [0|255] "" Node
+BA_ "GenMsgCycleTime" BO_ 291 100;
+BA_ "GenMsgCycleTime" BO_ 292 250.5;
+BA_ "VehicleAcceleration" BO_ 291 999;
+"#;
+
+        let database = DbcDatabase::from_text(content).unwrap();
+        assert_eq!(database.cycle_times_ms.get(&291), Some(&100.0));
+        assert_eq!(database.cycle_times_ms.get(&292), Some(&250.5));
+        assert_eq!(database.cycle_times_ms.len(), 2);
     }
 }
