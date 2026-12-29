@@ -51,10 +51,11 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 active_running,
                 &mut trigger_start,
                 &mut trigger_stop,
+                dark_mode,
                 popup_ctx,
             );
             toolbar::render_help_window(&mut script, popup_ctx);
-            sidebar::render_script_list(&mut script, popup_ctx);
+            sidebar::render_script_list(&mut script, dark_mode, popup_ctx);
 
             if let Some(active) = script.active_script_mut() {
                 editor::render_code_editor(&mut active.code, popup_ctx);

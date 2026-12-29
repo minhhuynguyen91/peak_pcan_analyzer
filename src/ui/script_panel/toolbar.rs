@@ -11,6 +11,7 @@ pub(super) fn render_toolbar(
     active_running: bool,
     trigger_start: &mut bool,
     trigger_stop: &mut bool,
+    dark_mode: bool,
     ctx: &egui::Context,
 ) {
     egui::TopBottomPanel::top("script_toolbar").show(ctx, |ui| {
@@ -23,9 +24,11 @@ pub(super) fn render_toolbar(
                     .color(if can_run { Color32::WHITE } else { Color32::GRAY }),
             )
             .fill(if can_run {
-                AppColors::START_GREEN
-            } else {
+                AppColors::start_green(dark_mode)
+            } else if dark_mode {
                 Color32::from_rgb(45, 55, 48)
+            } else {
+                Color32::from_rgb(208, 211, 217)
             });
 
             if ui
@@ -66,7 +69,7 @@ pub(super) fn render_toolbar(
             if let Ok(status) = active.last_status.lock() {
                 ui.label(
                     RichText::new(format!("[{}] Status: {status}", active.name))
-                        .color(AppColors::DBC_NAME),
+                        .color(AppColors::dbc_name(dark_mode)),
                 );
             }
         }

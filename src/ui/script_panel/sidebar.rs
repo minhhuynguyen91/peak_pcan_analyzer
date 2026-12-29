@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText};
 use crate::script_engine::ScriptController;
 use crate::ui::theme::AppColors;
 
-pub(super) fn render_script_list(script: &mut ScriptController, ctx: &egui::Context) {
+pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool, ctx: &egui::Context) {
     egui::SidePanel::left("script_list_panel")
         .resizable(true)
         .default_width(190.0)
@@ -17,7 +17,7 @@ pub(super) fn render_script_list(script: &mut ScriptController, ctx: &egui::Cont
                 ui.label(
                     RichText::new(format!("({})", script.scripts.len()))
                         .small()
-                        .color(AppColors::TEXT_MUTED),
+                        .color(AppColors::text_muted(dark_mode)),
                 );
             });
             ui.separator();
@@ -34,7 +34,7 @@ pub(super) fn render_script_list(script: &mut ScriptController, ctx: &egui::Cont
 
                         ui.horizontal(|ui| {
                             if is_running {
-                                ui.label(RichText::new("▶").color(AppColors::PASS_GREEN));
+                                ui.label(RichText::new("▶").color(AppColors::pass_green(dark_mode)));
                             }
                             let resp = ui.selectable_label(is_selected, &entry.name);
                             if resp.clicked() {

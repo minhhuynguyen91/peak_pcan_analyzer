@@ -50,7 +50,7 @@ pub fn render_console_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             if popup_ctx.input(|i| i.viewport().close_requested()) {
                 trace_ui.lock().unwrap().show_console_window = false;
             }
-            render_console_contents(&stats, &trace_ui, popup_ctx);
+            render_console_contents(&stats, &trace_ui, popup_ctx, dark_mode);
         },
     );
 }
@@ -59,6 +59,7 @@ fn render_console_contents(
     stats: &SharedStats,
     _trace_ui: &Mutex<TraceUiState>,
     ctx: &egui::Context,
+    dark_mode: bool,
 ) {
     let filter_id = egui::Id::new("console_log_filter_state");
     let mut filter = ctx
@@ -122,14 +123,14 @@ fn render_console_contents(
                 ui.add_space(36.0);
                 ui.label(
                     RichText::new("No console log entries yet.")
-                        .color(AppColors::TEXT_MUTED)
+                        .color(AppColors::text_muted(dark_mode))
                         .strong(),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("Python print(...) output and CAN TxErr/RxErr notifications will appear here.")
                         .small()
-                        .color(AppColors::TEXT_MUTED),
+                        .color(AppColors::text_muted(dark_mode)),
                 );
             });
             return;
@@ -141,24 +142,24 @@ fn render_console_contents(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for entry in filtered {
-                    render_log_row(entry, ui);
+                    render_log_row(entry, dark_mode, ui);
                 }
             });
     });
 }
 
-fn render_log_row(entry: &ConsoleLogEntry, ui: &mut egui::Ui) {
+fn render_log_row(entry: &ConsoleLogEntry, dark_mode: bool, ui: &mut egui::Ui) {
     let (badge, color) = match entry.kind {
-        ConsoleLogKind::ScriptPrint => ("[PRINT]", AppColors::DBC_NAME),
-        ConsoleLogKind::CanRxErr => ("[RxErr]", AppColors::STOP_CORAL),
-        ConsoleLogKind::CanTxErr => ("[TxErr]", AppColors::STOP_CORAL),
+        ConsoleLogKind::ScriptPrint => ("[PRINT]", AppColors::dbc_name(dark_mode)),
+        ConsoleLogKind::CanRxErr => ("[RxErr]", AppColors::stop_coral(dark_mode)),
+        ConsoleLogKind::CanTxErr => ("[TxErr]", AppColors::stop_coral(dark_mode)),
     };
 
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("[{:>8.4}s]", entry.timestamp_sec))
                 .monospace()
-                .color(AppColors::TIMESTAMP),
+                .color(AppColors::timestamp(dark_mode)),
         );
         ui.label(RichText::new(badge).monospace().strong().color(color));
         ui.label(
@@ -166,7 +167,7 @@ fn render_log_row(entry: &ConsoleLogEntry, ui: &mut egui::Ui) {
                 .monospace()
                 .strong()
                 .color(if entry.kind == ConsoleLogKind::ScriptPrint {
-                    AppColors::TEXT_MUTED
+                    AppColors::text_muted(dark_mode)
                 } else {
                     color
                 }),
@@ -175,9 +176,9 @@ fn render_log_row(entry: &ConsoleLogEntry, ui: &mut egui::Ui) {
             RichText::new(&entry.message)
                 .monospace()
                 .color(if entry.kind == ConsoleLogKind::ScriptPrint {
-                    AppColors::TEXT_PRIMARY
+                    AppColors::text_primary(dark_mode)
                 } else {
-                    Color32::from_rgb(255, 190, 190)
+                    AppColors::stop_coral(dark_mode)
                 }),
         );
     });
