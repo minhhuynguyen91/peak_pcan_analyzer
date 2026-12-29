@@ -43,7 +43,7 @@ impl IdTimingStats {
             }
 
             if let Some(nom) = self.nominal_cycle_ms {
-                if nom > 0.0 && dt_ms > nom * 1.8 {
+                if nom > 0.0 && dt_ms > (nom * 1.8).max(nom + 3.0) {
                     self.timeout_count += 1;
                 }
             }

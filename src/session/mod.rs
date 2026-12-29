@@ -219,7 +219,7 @@ fn default_bus_stats_warn_pct() -> f64 {
 }
 
 fn default_bus_stats_err_pct() -> f64 {
-    25.0
+    50.0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -990,7 +990,7 @@ mod tests {
             show_script_window: true,
             bus_stats_open: true,
             bus_stats_warn_pct: 12.0,
-            bus_stats_err_pct: 30.0,
+            bus_stats_err_pct: 50.0,
             script_state: Some(ScriptControllerSnapshot {
                 scripts: vec![
                     ScriptSnapshot {

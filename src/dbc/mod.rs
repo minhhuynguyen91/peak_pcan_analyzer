@@ -130,6 +130,37 @@ impl DbcDatabase {
     }
 
     fn extract_dbc_cycle_times(content: &str) -> HashMap<u32, f64> {
+        let mut send_types: HashMap<u32, u32> = HashMap::new();
+        for line in content.lines() {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() != Some("BA_") {
+                continue;
+            }
+            let Some(name) = tokens.next() else {
+                continue;
+            };
+            if name.trim_matches('"') != "GenMsgSendType" {
+                continue;
+            }
+            if tokens.next() != Some("BO_") {
+                continue;
+            }
+            let Some(id_token) = tokens.next() else {
+                continue;
+            };
+            let Some(value_token) = tokens.next() else {
+                continue;
+            };
+            let value_token = value_token.trim_end_matches(';');
+            let Some(id) = Self::parse_dbc_id(id_token) else {
+                continue;
+            };
+            let Some(send_type) = Self::parse_dbc_id(value_token) else {
+                continue;
+            };
+            send_types.insert(id, send_type);
+        }
+
         let mut cycle_times = HashMap::new();
         for line in content.lines() {
             let mut tokens = line.split_whitespace();
@@ -155,6 +186,12 @@ impl DbcDatabase {
             let Some(id) = Self::parse_dbc_id(id_token) else {
                 continue;
             };
+            // Only cyclic messages (send type 0, or unspecified) get a nominal cycle time.
+            if let Some(send_type) = send_types.get(&id) {
+                if *send_type != 0 {
+                    continue;
+                }
+            }
             let Some(value) = Self::parse_dbc_number(value_token) else {
                 continue;
             };
