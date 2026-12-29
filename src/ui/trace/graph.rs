@@ -4,10 +4,10 @@ use std::time::Duration;
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Text, VLine};
+use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Points, Text, VLine};
 
 use super::super::theme::{self, AppColors};
-use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, TraceUiState};
+use super::super::{GraphSeries, GraphSignalSelection, GraphWindowState, PlotStyle, TraceUiState};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceFrame, TraceProtocol};
 use crate::state::SharedStats;
@@ -21,6 +21,7 @@ struct ScaledSeries<'a> {
     min: f64,
     max: f64,
     is_discrete: bool,
+    style: PlotStyle,
 }
 
 const MAX_GRAPH_POINTS: usize = 100_000;
@@ -176,7 +177,7 @@ fn build_scaled_series<'a>(
             }
 
             let usable = 1.0 - 2.0 * Y_PAD_FRAC;
-            let raw_scaled: Vec<[f64; 2]> = if !min.is_finite() || !max.is_finite() {
+            let points = if !min.is_finite() || !max.is_finite() {
                 Vec::new()
             } else if (max - min).abs() <= f64::EPSILON {
                 item.points.iter().map(|&[x, _]| [x - t0, 0.5]).collect()
@@ -188,22 +189,7 @@ fn build_scaled_series<'a>(
                     .collect()
             };
 
-            // Convert discrete/enum signals (like Gear) into crisp square steps
-            let points = if is_discrete && raw_scaled.len() > 1 {
-                let mut stepped = Vec::with_capacity(raw_scaled.len() * 2);
-                stepped.push(raw_scaled[0]);
-                for pair in raw_scaled.windows(2) {
-                    let [_, y0] = pair[0];
-                    let [t1, y1] = pair[1];
-                    if (y1 - y0).abs() > f64::EPSILON {
-                        stepped.push([t1, y0]);
-                    }
-                    stepped.push([t1, y1]);
-                }
-                stepped
-            } else {
-                raw_scaled
-            };
+            let style = signals.get(idx).map(|s| s.style).unwrap_or_default();
 
             ScaledSeries {
                 series: item,
@@ -214,6 +200,7 @@ fn build_scaled_series<'a>(
                 min,
                 max,
                 is_discrete,
+                style,
             }
         })
         .collect()
@@ -335,6 +322,18 @@ fn render_graph_contents(
             }
 
             ui.separator();
+            ui.label("Style:");
+            for style in PlotStyle::ALL {
+                let all_match = !graph.signals.is_empty()
+                    && graph.signals.iter().all(|s| s.style == style);
+                if ui.selectable_label(all_match, style.label()).clicked() {
+                    for signal in &mut graph.signals {
+                        signal.style = style;
+                    }
+                }
+            }
+
+            ui.separator();
             ui.checkbox(&mut graph.measure_time_enabled, "📏 Measure Δt [M]")
                 .on_hover_text(
                     "Click the graph twice to place T1/T2 markers, then drag either line or tab.",
@@ -420,7 +419,7 @@ fn render_graph_contents(
             }
 
             let mut remove_index = None;
-            for (index, signal) in graph.signals.iter().enumerate() {
+            for (index, signal) in graph.signals.iter_mut().enumerate() {
                 let label = graph_signal_label(signal);
                 let item = series.get(index);
                 let value = item
@@ -438,6 +437,14 @@ fn render_graph_contents(
                         if let Some(s) = item {
                             ui.colored_label(s.color, "●");
                         }
+                        egui::ComboBox::from_id_salt(("signal_style", id, index))
+                            .selected_text(signal.style.label())
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                for style in PlotStyle::ALL {
+                                    ui.selectable_value(&mut signal.style, style, style.label());
+                                }
+                            });
                         ui.label(RichText::new(label.clone()).color(AppColors::dbc_name(dark_mode)))
                             .on_hover_text(label);
                         ui.label(value);
@@ -510,8 +517,8 @@ fn render_graph_contents(
             let query = graph.signal_search.trim().to_ascii_lowercase();
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    render_signal_catalog(ui, graph, 1, &catalog_can1, &query, dark_mode);
-                    render_signal_catalog(ui, graph, 2, &catalog_can2, &query, dark_mode);
+                    render_signal_catalog(ui, graph, 1, dbc_can1, &catalog_can1, &query, dark_mode);
+                    render_signal_catalog(ui, graph, 2, dbc_can2, &catalog_can2, &query, dark_mode);
                 });
         });
 
@@ -717,14 +724,78 @@ fn render_graph_contents(
                 plot_ui.set_auto_bounds(egui::Vec2b::TRUE);
             }
 
+            let bounds = plot_ui.plot_bounds();
+            let x_min = bounds.min()[0];
+            let x_max = bounds.max()[0];
+            let slice_to_viewport = !fit_view_clicked
+                && !plot_ui.auto_bounds().x
+                && x_min.is_finite()
+                && x_max.is_finite()
+                && x_min < x_max;
+
             for item in &scaled {
-                if !item.points.is_empty() {
-                    plot_ui.line(
-                        Line::new(PlotPoints::from(item.points.clone()))
-                            .name(&item.series.label)
-                            .color(item.series.color)
-                            .width(1.6_f32),
-                    );
+                if item.points.is_empty() {
+                    continue;
+                }
+                let visible: &[[f64; 2]] = if slice_to_viewport {
+                    let start = item
+                        .points
+                        .partition_point(|p| p[0] < x_min)
+                        .saturating_sub(1);
+                    let end = (item.points.partition_point(|p| p[0] <= x_max) + 1)
+                        .min(item.points.len());
+                    if start < end {
+                        &item.points[start..end]
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &item.points
+                };
+
+                if visible.is_empty() {
+                    continue;
+                }
+
+                match item.style {
+                    PlotStyle::Linear => {
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(visible.to_vec()))
+                                .name(&item.series.label)
+                                .color(item.series.color)
+                                .width(1.6_f32),
+                        );
+                    }
+                    PlotStyle::Step => {
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(build_step_points(visible)))
+                                .name(&item.series.label)
+                                .color(item.series.color)
+                                .width(1.6_f32),
+                        );
+                    }
+                    PlotStyle::Points => {
+                        plot_ui.points(
+                            Points::new(PlotPoints::from(visible.to_vec()))
+                                .name(&item.series.label)
+                                .color(item.series.color)
+                                .radius(2.5_f32),
+                        );
+                    }
+                    PlotStyle::StepPoints => {
+                        plot_ui.line(
+                            Line::new(PlotPoints::from(build_step_points(visible)))
+                                .name(&item.series.label)
+                                .color(item.series.color)
+                                .width(1.6_f32),
+                        );
+                        plot_ui.points(
+                            Points::new(PlotPoints::from(visible.to_vec()))
+                                .name("")
+                                .color(item.series.color)
+                                .radius(2.5_f32),
+                        );
+                    }
                 }
             }
 
@@ -1253,10 +1324,37 @@ fn set_graph_paused(graph: &mut GraphWindowState, paused: bool, series: &[GraphS
     graph.paused_series = paused.then(|| series.to_vec());
 }
 
+fn build_step_points(samples: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    out.push(samples[0]);
+    for w in samples.windows(2) {
+        let [_, y0] = w[0];
+        let [x1, y1] = w[1];
+        out.push([x1, y0]); // Hold previous Y until x1
+        out.push([x1, y1]); // Vertical step at x1
+    }
+    out
+}
+
+fn same_signal_identities(a: &[GraphSignalSelection], b: &[GraphSignalSelection]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.channel == y.channel
+                && x.id == y.id
+                && x.is_extended == y.is_extended
+                && x.message_name == y.message_name
+                && x.signal_name == y.signal_name
+        })
+}
+
 fn render_signal_catalog(
     ui: &mut egui::Ui,
     graph: &mut GraphWindowState,
     channel: u8,
+    dbc: &DbcDatabase,
     catalog: &[DbcSignalInfo],
     query: &str,
     dark_mode: bool,
@@ -1329,14 +1427,12 @@ fn render_signal_catalog(
                                 format!("{} ({})", info.signal_name, info.unit)
                             };
 
-                            let selection = GraphSignalSelection {
-                                channel,
-                                id: info.id,
-                                is_extended: info.is_extended,
-                                message_name: info.message_name.clone(),
-                                signal_name: info.signal_name.clone(),
-                            };
-                            let selected = graph.signals.contains(&selection);
+                            let selected = graph.signals.iter().any(|s| {
+                                s.channel == channel
+                                    && s.id == info.id
+                                    && s.is_extended == info.is_extended
+                                    && s.signal_name == info.signal_name
+                            });
 
                             ui.horizontal(|ui| {
                                 if ui
@@ -1346,7 +1442,26 @@ fn render_signal_catalog(
                                     )
                                     .clicked()
                                 {
-                                    graph.signals.push(selection);
+                                    let has_val_table = !dbc
+                                        .signal_value_descriptions(
+                                            info.id,
+                                            info.is_extended,
+                                            &info.signal_name,
+                                        )
+                                        .is_empty();
+                                    let style = if has_val_table {
+                                        PlotStyle::Step
+                                    } else {
+                                        PlotStyle::Linear
+                                    };
+                                    graph.signals.push(GraphSignalSelection {
+                                        channel,
+                                        id: info.id,
+                                        is_extended: info.is_extended,
+                                        message_name: info.message_name.clone(),
+                                        signal_name: info.signal_name.clone(),
+                                        style,
+                                    });
                                 }
                                 ui.label(&sig_display).on_hover_text(&sig_display);
                             });
@@ -1374,7 +1489,7 @@ fn collect_graph_series(
     let last_ts = frames.last().map(|f| f.timestamp_sec).unwrap_or(0.0);
 
     let needs_full = cache.is_none()
-        || cached_signals.as_slice() != signals
+        || !same_signal_identities(cached_signals.as_slice(), signals)
         || n < *frame_count
         || (n == *frame_count && last_ts > *collected_last_timestamp);
 
@@ -1592,6 +1707,7 @@ mod tests {
             is_extended: false,
             message_name: "EngineStatus".to_string(),
             signal_name: "Speed".to_string(),
+            style: PlotStyle::Linear,
         };
 
         assert_eq!(graph_signal_label(&signal), "Ch B — EngineStatus.Speed");
@@ -1679,6 +1795,7 @@ mod tests {
                 is_extended: false,
                 message_name: "MsgA".to_string(),
                 signal_name: "SigA".to_string(),
+                style: PlotStyle::Linear,
             },
             GraphSignalSelection {
                 channel: 1,
@@ -1686,6 +1803,7 @@ mod tests {
                 is_extended: false,
                 message_name: "MsgB".to_string(),
                 signal_name: "SigB".to_string(),
+                style: PlotStyle::Linear,
             },
         ];
         let series = vec![
@@ -1716,5 +1834,50 @@ mod tests {
         assert_eq!(scaled[1].t0, 100.0);
         assert_eq!(scaled[1].t1, 103.0);
         assert_eq!(scaled[1].points, vec![[0.0, 0.5], [3.0, 0.5]]);
+    }
+
+    #[test]
+    fn build_step_points_handles_empty_single_and_multi_sample() {
+        assert!(build_step_points(&[]).is_empty());
+
+        assert_eq!(build_step_points(&[[1.0, 5.0]]), vec![[1.0, 5.0]]);
+
+        assert_eq!(
+            build_step_points(&[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]]),
+            vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [2.0, 1.0],
+                [2.0, 0.0],
+            ]
+        );
+    }
+
+    #[test]
+    fn plot_style_serde_round_trip_and_legacy_default() {
+        for style in PlotStyle::ALL {
+            let signal = GraphSignalSelection {
+                channel: 1,
+                id: 0x123,
+                is_extended: false,
+                message_name: "Msg".to_string(),
+                signal_name: "Sig".to_string(),
+                style,
+            };
+            let json = serde_json::to_string(&signal).unwrap();
+            let decoded: GraphSignalSelection = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.style, style);
+        }
+
+        let legacy_json = r#"{
+            "channel": 1,
+            "id": 291,
+            "is_extended": false,
+            "message_name": "Msg",
+            "signal_name": "Sig"
+        }"#;
+        let decoded: GraphSignalSelection = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.style, PlotStyle::Linear);
     }
 }

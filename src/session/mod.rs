@@ -12,7 +12,7 @@ use crate::state::{
     UdsAddressing, UdsServiceEntry,
 };
 use crate::tx_generator::{ChannelTxList, TxMessageEntry};
-use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp};
+use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp, PlotStyle};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GraphWindowConfig {
@@ -729,6 +729,7 @@ mod tests {
                     is_extended: false,
                     message_name: "EngineStatus".to_string(),
                     signal_name: "Speed".to_string(),
+                    style: PlotStyle::Linear,
                 }],
             }],
         }
@@ -901,6 +902,7 @@ mod tests {
                     is_extended: false,
                     message_name: "EngineStatus".to_string(),
                     signal_name: "Speed".to_string(),
+                    style: PlotStyle::Linear,
                 }],
                 paused: false,
                 paused_series: None,

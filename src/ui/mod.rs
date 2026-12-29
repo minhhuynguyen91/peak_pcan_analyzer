@@ -23,6 +23,33 @@ use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum PlotStyle {
+    #[default]
+    Linear,
+    Step,
+    Points,
+    StepPoints,
+}
+
+impl PlotStyle {
+    pub const ALL: [PlotStyle; 4] = [
+        PlotStyle::Linear,
+        PlotStyle::Step,
+        PlotStyle::Points,
+        PlotStyle::StepPoints,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlotStyle::Linear => "Linear",
+            PlotStyle::Step => "Step",
+            PlotStyle::Points => "Points",
+            PlotStyle::StepPoints => "Step + Points",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GraphSignalSelection {
     pub channel: u8,
@@ -30,6 +57,8 @@ pub(crate) struct GraphSignalSelection {
     pub is_extended: bool,
     pub message_name: String,
     pub signal_name: String,
+    #[serde(default)]
+    pub style: PlotStyle,
 }
 
 #[derive(Debug)]
