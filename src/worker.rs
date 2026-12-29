@@ -791,7 +791,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
             let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
             if let Ok(mut bs) = stats.bus_stats.lock() {
                 if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
-                    ch.record_frame(msg.ID, is_extended, is_fd, false, payload.len(), ts_us, false);
+                    ch.record_frame(msg.ID, is_extended, is_fd, false, len, ts_us, false);
                 }
             }
         }
