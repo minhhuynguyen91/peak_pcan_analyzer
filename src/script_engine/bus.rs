@@ -9,8 +9,20 @@ use std::time::{Duration, Instant};
 use rustpython_vm as vm;
 use vm::{function::OptionalArg, PyObjectRef, VirtualMachine};
 
-use super::format_python_error;
-use crate::state::{CanMessage, SharedStats};
+use super::{extract_byte_list, format_python_error};
+use crate::state::{CanMessage, SharedStats, WorkerCommand};
+
+const DEFAULT_CYCLIC_INTERVAL_MS: f64 = 100.0;
+
+pub(super) struct CyclicTxTask {
+    pub(super) channel: u8,
+    pub(super) id: u32,
+    pub(super) is_fd: bool,
+    pub(super) data: Vec<u8>,
+    pub(super) interval: Duration,
+    pub(super) next_due: Instant,
+    pub(super) callback: PyObjectRef,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum MessagePattern {
@@ -42,6 +54,7 @@ pub(super) fn register_bus_module(
     vm: &VirtualMachine,
     scope: &vm::scope::Scope,
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
     stats: &Arc<SharedStats>,
     stop_flag: &Arc<AtomicBool>,
 ) -> vm::PyResult<PyObjectRef> {
@@ -125,6 +138,41 @@ pub(super) fn register_bus_module(
     );
     bus_module.set_attr("wait_for_message", wait_for_message, vm)?;
 
+    for (name, is_fd) in [("send_can_cyclic", false), ("send_can_fd_cyclic", true)] {
+        let cyclic_registry = Rc::clone(cyclic_tasks);
+        let decorator_factory = vm.new_function(
+            name,
+            move |args: vm::function::FuncArgs, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                let (channel, id, data, interval) = parse_cyclic_args(&args, is_fd, vm)?;
+                let cyclic_registry = Rc::clone(&cyclic_registry);
+                let decorator = vm.new_function(
+                    "register_cyclic_tx",
+                    move |callback: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                        if !callback.is_callable() {
+                            return Err(vm.new_type_error(format!(
+                                "{name} decorator requires a callable"
+                            )));
+                        }
+                        cyclic_registry.borrow_mut().push(CyclicTxTask {
+                            channel,
+                            id,
+                            is_fd,
+                            data: data.clone(),
+                            interval,
+                            next_due: Instant::now(),
+                            callback: callback.clone(),
+                        });
+                        Ok(callback)
+                    },
+                );
+                Ok(decorator.into())
+            },
+        );
+        let fn_obj: PyObjectRef = decorator_factory.into();
+        bus_module.set_attr(name, fn_obj.clone(), vm)?;
+        scope.globals.set_item(name, fn_obj, vm)?;
+    }
+
     let bus_object: PyObjectRef = bus_module.into();
     let sys_modules = vm.sys_module.get_attr("modules", vm)?;
     sys_modules.set_item("bus", bus_object.clone(), vm)?;
@@ -153,8 +201,10 @@ class _CANMessage:
 pub(super) fn run_message_listener_loop(
     vm: &VirtualMachine,
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
     message_class: &PyObjectRef,
     main_loop: Option<&PyObjectRef>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     stop_flag: &AtomicBool,
     callback_active: &AtomicBool,
@@ -162,69 +212,100 @@ pub(super) fn run_message_listener_loop(
     import_path_hint: &str,
 ) -> String {
     let handler_count = callbacks.borrow().len();
-    if handler_count == 0 {
+    let cyclic_count = cyclic_tasks.borrow().len();
+    if handler_count == 0 && cyclic_count == 0 {
         return "Finished successfully".to_string();
     }
 
-    let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
-    let (subscription_id, dropped_frames) = match stats.subscribe_script_messages(message_tx) {
-        Ok(subscription) => subscription,
-        Err(error) => return format!("Message subscription failed: {error}"),
+    let subscription = if handler_count > 0 {
+        let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
+        match stats.subscribe_script_messages(message_tx) {
+            Ok((subscription_id, dropped_frames)) => {
+                Some((message_rx, subscription_id, dropped_frames))
+            }
+            Err(error) => return format!("Message subscription failed: {error}"),
+        }
+    } else {
+        None
     };
+
     if let Ok(mut current_status) = status.lock() {
-        *current_status = format!("Listening for CAN messages ({handler_count} handler(s))");
+        *current_status = match (handler_count, cyclic_count) {
+            (0, c) => format!("Running cyclic TX ({c} task(s))"),
+            (h, 0) => format!("Listening for CAN messages ({h} handler(s))"),
+            (h, c) => format!("Listening ({h} handler(s)) & cyclic TX ({c} task(s))"),
+        };
     }
 
     let mut listener_status = "Stopped by user".to_string();
     while !stop_flag.load(Ordering::Relaxed) {
-        match message_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(message) => {
-                let dropped = dropped_frames.swap(0, Ordering::Relaxed);
-                if dropped > 0 {
-                    if let Ok(mut current_status) = status.lock() {
-                        *current_status = format!(
-                            "Listening for CAN messages ({dropped} queued frame(s) dropped)"
-                        );
-                    }
-                }
+        let tick_timeout = next_cyclic_wait(&cyclic_tasks.borrow());
 
-                let handlers: Vec<PyObjectRef> = callbacks
-                    .borrow()
-                    .iter()
-                    .filter(|(filter, _)| filter.matches(&message))
-                    .map(|(_, callback)| callback.clone())
-                    .collect();
-                if handlers.is_empty() {
-                    continue;
-                }
-
-                let message_object = match make_python_message(vm, message_class, &message) {
-                    Ok(message_object) => message_object,
-                    Err(exc) => {
+        if let Some((message_rx, _, dropped_frames)) = &subscription {
+            match message_rx.recv_timeout(tick_timeout) {
+                Ok(message) => {
+                    let dropped = dropped_frames.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
                         if let Ok(mut current_status) = status.lock() {
-                            *current_status = format_python_error(vm, &exc, import_path_hint);
-                        }
-                        continue;
-                    }
-                };
-
-                for callback in handlers {
-                    callback_active.store(true, Ordering::Relaxed);
-                    let result = callback.call((message_object.clone(),), vm);
-                    callback_active.store(false, Ordering::Relaxed);
-                    if let Err(exc) = result {
-                        if let Ok(mut current_status) = status.lock() {
-                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                            *current_status = format!(
+                                "Listening for CAN messages ({dropped} queued frame(s) dropped)"
+                            );
                         }
                     }
+
+                    let handlers: Vec<PyObjectRef> = callbacks
+                        .borrow()
+                        .iter()
+                        .filter(|(filter, _)| filter.matches(&message))
+                        .map(|(_, callback)| callback.clone())
+                        .collect();
+
+                    if !handlers.is_empty() {
+                        match make_python_message(vm, message_class, &message) {
+                            Ok(message_object) => {
+                                for callback in handlers {
+                                    callback_active.store(true, Ordering::Relaxed);
+                                    let result = callback.call((message_object.clone(),), vm);
+                                    callback_active.store(false, Ordering::Relaxed);
+                                    if let Err(exc) = result {
+                                        if let Ok(mut current_status) = status.lock() {
+                                            *current_status =
+                                                format_python_error(vm, &exc, import_path_hint);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(exc) => {
+                                if let Ok(mut current_status) = status.lock() {
+                                    *current_status =
+                                        format_python_error(vm, &exc, import_path_hint);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    listener_status = "CAN message subscription closed".to_string();
+                    break;
                 }
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                listener_status = "CAN message subscription closed".to_string();
-                break;
-            }
+        } else {
+            std::thread::sleep(tick_timeout);
         }
+
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        run_due_cyclic_tasks(
+            vm,
+            &mut cyclic_tasks.borrow_mut(),
+            cmd_tx,
+            status,
+            import_path_hint,
+        );
+
         if let Some(main_loop) = main_loop {
             if let Err(exc) = main_loop.call((), vm) {
                 if let Ok(mut current_status) = status.lock() {
@@ -234,8 +315,10 @@ pub(super) fn run_message_listener_loop(
         }
     }
 
-    if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
-        return format!("Message subscription cleanup failed: {error}");
+    if let Some((_, subscription_id, _)) = subscription {
+        if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
+            return format!("Message subscription cleanup failed: {error}");
+        }
     }
     listener_status
 }
@@ -399,4 +482,191 @@ fn make_python_message(
         vm.ctx.new_int(message.channel as u32).into(),
     ];
     message_class.call(args, vm)
+}
+
+fn parse_cyclic_args(
+    args: &vm::function::FuncArgs,
+    is_fd: bool,
+    vm: &VirtualMachine,
+) -> vm::PyResult<(u8, u32, Vec<u8>, Duration)> {
+    if args.args.len() > 4 {
+        return Err(vm.new_type_error("too many positional arguments".to_string()));
+    }
+    for key in args.kwargs.keys() {
+        if !matches!(
+            key.as_str(),
+            "channel" | "message_id" | "id" | "data" | "interval_ms" | "cycle_ms"
+        ) {
+            return Err(vm.new_type_error(format!("unexpected keyword argument '{key}'")));
+        }
+    }
+
+    let channel_obj = match (args.args.first(), args.kwargs.get("channel")) {
+        (Some(_), Some(_)) => {
+            return Err(vm.new_type_error("channel specified more than once".to_string()))
+        }
+        (Some(v), None) | (None, Some(v)) => v.clone(),
+        (None, None) => return Err(vm.new_type_error("missing required argument 'channel'".to_string())),
+    };
+    let channel: u8 = channel_obj.try_into_value(vm)?;
+    if channel != 1 && channel != 2 {
+        return Err(vm.new_value_error("channel must be 1 or 2".to_string()));
+    }
+
+    let kw_id = args.kwargs.get("message_id").or_else(|| args.kwargs.get("id"));
+    if args.kwargs.contains_key("message_id") && args.kwargs.contains_key("id") {
+        return Err(vm.new_type_error("message_id specified more than once".to_string()));
+    }
+    let id_obj = match (args.args.get(1), kw_id) {
+        (Some(_), Some(_)) => {
+            return Err(vm.new_type_error("message_id specified more than once".to_string()))
+        }
+        (Some(v), None) | (None, Some(v)) => v.clone(),
+        (None, None) => {
+            return Err(vm.new_type_error("missing required argument 'message_id'".to_string()))
+        }
+    };
+    let id: u32 = id_obj.try_into_value(vm)?;
+    if id > 0x1FFF_FFFF {
+        return Err(vm.new_value_error("CAN message ID must fit in 29 bits".to_string()));
+    }
+
+    let data_obj = match (args.args.get(2), args.kwargs.get("data")) {
+        (Some(_), Some(_)) => {
+            return Err(vm.new_type_error("data specified more than once".to_string()))
+        }
+        (Some(v), None) | (None, Some(v)) => v.clone(),
+        (None, None) => return Err(vm.new_type_error("missing required argument 'data'".to_string())),
+    };
+    let data_list: vm::builtins::PyListRef = data_obj.try_into_value(vm)?;
+    let data = extract_byte_list(&data_list, vm)?;
+    let max_len = if is_fd { 64 } else { 8 };
+    if data.len() > max_len {
+        return Err(vm.new_value_error(format!(
+            "payload length {} exceeds maximum {} bytes",
+            data.len(),
+            max_len
+        )));
+    }
+
+    let kw_interval = args
+        .kwargs
+        .get("interval_ms")
+        .or_else(|| args.kwargs.get("cycle_ms"));
+    if args.kwargs.contains_key("interval_ms") && args.kwargs.contains_key("cycle_ms") {
+        return Err(vm.new_type_error("interval_ms specified more than once".to_string()));
+    }
+    let interval_ms = match (args.args.get(3), kw_interval) {
+        (Some(_), Some(_)) => {
+            return Err(vm.new_type_error("interval_ms specified more than once".to_string()))
+        }
+        (Some(v), None) | (None, Some(v)) => {
+            if let Ok(ms) = v.clone().try_into_value::<f64>(vm) {
+                ms
+            } else {
+                v.clone().try_into_value::<i64>(vm)? as f64
+            }
+        }
+        (None, None) => DEFAULT_CYCLIC_INTERVAL_MS,
+    };
+    if !interval_ms.is_finite() || interval_ms <= 0.0 {
+        return Err(vm.new_value_error("interval_ms must be greater than 0".to_string()));
+    }
+
+    Ok((channel, id, data, Duration::from_secs_f64(interval_ms / 1000.0)))
+}
+
+fn next_cyclic_wait(tasks: &[CyclicTxTask]) -> Duration {
+    if tasks.is_empty() {
+        return Duration::from_millis(50);
+    }
+    let now = Instant::now();
+    let earliest = tasks
+        .iter()
+        .map(|task| task.next_due.saturating_duration_since(now))
+        .min()
+        .unwrap_or(Duration::from_millis(50));
+    earliest.clamp(Duration::from_millis(1), Duration::from_millis(50))
+}
+
+fn run_due_cyclic_tasks(
+    vm: &VirtualMachine,
+    tasks: &mut [CyclicTxTask],
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    status: &Mutex<String>,
+    import_path_hint: &str,
+) {
+    let now = Instant::now();
+    for task in tasks.iter_mut() {
+        if now < task.next_due {
+            continue;
+        }
+        while task.next_due <= now {
+            task.next_due += task.interval;
+        }
+
+        let arg_count = task
+            .callback
+            .get_attr("__code__", vm)
+            .and_then(|code| code.get_attr("co_argcount", vm))
+            .and_then(|count| count.try_into_value::<usize>(vm))
+            .ok();
+
+        let call_result = match arg_count {
+            Some(0) => task.callback.call((), vm),
+            _ => {
+                let py_data = vm.ctx.new_list(
+                    task.data
+                        .iter()
+                        .map(|byte| vm.ctx.new_int(*byte as u32).into())
+                        .collect(),
+                );
+                task.callback.call((PyObjectRef::from(py_data),), vm)
+            }
+        };
+
+        match call_result {
+            Ok(ret) if !vm.is_none(&ret) => {
+                let max_len = if task.is_fd { 64 } else { 8 };
+                match ret
+                    .try_into_value::<vm::builtins::PyListRef>(vm)
+                    .and_then(|list| extract_byte_list(&list, vm))
+                {
+                    Ok(new_data) if new_data.len() <= max_len => {
+                        task.data = new_data;
+                    }
+                    Ok(new_data) => {
+                        let exc = vm.new_value_error(format!(
+                            "payload length {} exceeds maximum {} bytes",
+                            new_data.len(),
+                            max_len
+                        ));
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                        }
+                    }
+                    Err(exc) => {
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(exc) => {
+                if let Ok(mut current_status) = status.lock() {
+                    *current_status = format_python_error(vm, &exc, import_path_hint);
+                }
+            }
+        }
+
+        let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
+            channel: task.channel,
+            id: task.id,
+            is_extended: task.id > 0x7FF,
+            is_fd: task.is_fd,
+            brs: task.is_fd,
+            data: task.data.clone(),
+        });
+    }
 }

@@ -140,6 +140,14 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                                 ui.label("Send CAN FD on Ch 2 (up to 64 bytes).");
                                 ui.end_row();
 
+                                ui.monospace("@send_can_cyclic(ch, id, data, interval_ms=100)");
+                                ui.label("Cyclic Classic CAN TX decorator (up to 8 B).");
+                                ui.end_row();
+
+                                ui.monospace("@send_can_fd_cyclic(ch, id, data, interval_ms=100)");
+                                ui.label("Cyclic CAN FD TX decorator (up to 64 B).");
+                                ui.end_row();
+
                                 ui.monospace("send_isotp1 / send_isotp2");
                                 ui.label("send_isotp1(tx_id, rx_id, data) — Classic ISO-TP TX (up to 4095 B).");
                                 ui.end_row();
@@ -172,6 +180,19 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                                  vin = \"\".join(chr(b) for b in resp[3:])\n\n\
                              # Fire-and-forget multi-frame ISO-TP over CAN FD on Ch 2\n\
                              send_isotp_fd2(0x7E0, 0x7E8, [0x2E, 0xF1, 0x90] + [0x30] * 17)",
+                        );
+
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Cyclic TX Decorators").strong());
+                        ui.label("Runs periodically until stopped. Callback may take 0 args or `(data)` and optionally return an updated byte list:");
+                        render_code_block(
+                            ui,
+                            "@send_can_cyclic(1, 0x100, [0x00, 0x01], interval_ms=50)\n\
+                             def heartbeat(data):\n    \
+                                 return [(data[0] + 1) & 0xFF, data[1]]\n\n\
+                             @send_can_fd_cyclic(2, 0x200, [0xAA] * 12)\n\
+                             def fd_keepalive():\n    \
+                                 pass",
                         );
                     });
 

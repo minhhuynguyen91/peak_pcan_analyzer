@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText};
 use crate::script_engine::ScriptController;
 use crate::ui::theme::AppColors;
 
-pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool, ctx: &egui::Context) {
+pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool, hw_running: bool, ctx: &egui::Context) {
     egui::SidePanel::left("script_list_panel")
         .resizable(true)
         .default_width(190.0)
@@ -28,15 +28,22 @@ pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool,
             egui::ScrollArea::vertical()
                 .id_salt("script_list_scroll")
                 .show(ui, |ui| {
-                    for (idx, entry) in script.scripts.iter().enumerate() {
+                    for idx in 0..script.scripts.len() {
                         let is_selected = script.active_idx == idx;
-                        let is_running = entry.is_running.load(Ordering::Relaxed);
+                        let is_running = script.scripts[idx].is_running.load(Ordering::Relaxed);
+                        let name = script.scripts[idx].name.clone();
+                        let enabled = script.scripts[idx].enabled.load(Ordering::Relaxed);
 
                         ui.horizontal(|ui| {
                             if is_running {
                                 ui.label(RichText::new("▶").color(AppColors::pass_green(dark_mode)));
                             }
-                            let resp = ui.selectable_label(is_selected, &entry.name);
+                            let mut en = enabled;
+                            let cb = ui.add_enabled(!hw_running, egui::Checkbox::new(&mut en, ""));
+                            if cb.changed() {
+                                script.scripts[idx].enabled.store(en, Ordering::Relaxed);
+                            }
+                            let resp = ui.selectable_label(is_selected, &name);
                             if resp.clicked() {
                                 script.active_idx = idx;
                             }

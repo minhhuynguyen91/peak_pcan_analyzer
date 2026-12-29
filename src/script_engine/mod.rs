@@ -79,6 +79,7 @@ pub struct ScriptEntry {
     pub is_running: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
     pub last_status: Arc<Mutex<String>>,
+    pub enabled: Arc<AtomicBool>,
 }
 
 impl ScriptEntry {
@@ -90,6 +91,7 @@ impl ScriptEntry {
             is_running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             last_status: Arc::new(Mutex::new("Idle".to_string())),
+            enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -130,6 +132,8 @@ impl ScriptEntry {
                 let scope = vm.new_scope_with_builtins();
                 let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
                     Rc::new(RefCell::new(Vec::new()));
+                let cyclic_tasks: Rc<RefCell<Vec<bus::CyclicTxTask>>> =
+                    Rc::new(RefCell::new(Vec::new()));
 
                 register_can_globals(
                     vm,
@@ -142,11 +146,17 @@ impl ScriptEntry {
                 );
                 register_print_global(vm, &scope, &script_name, &stats);
 
-                let message_class =
-                    match register_bus_module(vm, &scope, &callbacks, &stats, &stop_flag) {
-                        Ok(cls) => cls,
-                        Err(exc) => return format_python_error(vm, &exc, &import_path_hint),
-                    };
+                let message_class = match register_bus_module(
+                    vm,
+                    &scope,
+                    &callbacks,
+                    &cyclic_tasks,
+                    &stats,
+                    &stop_flag,
+                ) {
+                    Ok(cls) => cls,
+                    Err(exc) => return format_python_error(vm, &exc, &import_path_hint),
+                };
 
                 register_sleep_global(vm, &scope, &stop_flag);
 
@@ -166,8 +176,10 @@ impl ScriptEntry {
                         run_message_listener_loop(
                             vm,
                             &callbacks,
+                            &cyclic_tasks,
                             &message_class,
                             main_loop.as_ref(),
+                            &cmd_tx,
                             &stats,
                             &stop_flag,
                             &callback_active,
@@ -771,7 +783,10 @@ fn ensure_tx_allowed(
     Ok(())
 }
 
-fn extract_byte_list(data_list: &PyListRef, vm: &VirtualMachine) -> vm::PyResult<Vec<u8>> {
+pub(super) fn extract_byte_list(
+    data_list: &PyListRef,
+    vm: &VirtualMachine,
+) -> vm::PyResult<Vec<u8>> {
     let mut payload = Vec::with_capacity(data_list.borrow_vec().len());
     for item in data_list.borrow_vec().iter() {
         let val: u8 = item.clone().try_into_value(vm)?;
@@ -1180,5 +1195,89 @@ print("line two")
         assert_eq!(logs[0].source, "print_test.py");
         assert_eq!(logs[0].message, "hello-123");
         assert_eq!(logs[1].message, "line two");
+    }
+
+    #[test]
+    fn cyclic_can_and_fd_decorators_transmit_and_update_payloads() {
+        let script = ScriptEntry::new(
+            "cyclic_test.py",
+            None,
+            r#"
+@send_can_cyclic(1, 0x123, [0x01, 0x02], interval_ms=15)
+def tx_classic(data):
+    return [(data[0] + 1) & 0xFF, data[1]]
+
+@send_can_fd_cyclic(2, 0x18DAF110, [0xAA] * 12, interval_ms=15)
+def tx_fd():
+    pass
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        wait_for_status(&script, "Running cyclic TX (2 task(s))");
+
+        let mut classic_frames = Vec::new();
+        let mut fd_frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (classic_frames.len() < 2 || fd_frames.is_empty()) && Instant::now() < deadline {
+            match cmd_rx.try_recv() {
+                Ok(WorkerCommand::SendCustomFrame {
+                    channel,
+                    id,
+                    is_extended,
+                    is_fd,
+                    brs,
+                    data,
+                }) => {
+                    if is_fd {
+                        fd_frames.push((channel, id, is_extended, brs, data));
+                    } else {
+                        classic_frames.push((channel, id, is_extended, brs, data));
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        script.stop();
+
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < stop_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(classic_frames.len() >= 2);
+        assert_eq!(classic_frames[0], (1, 0x123, false, false, vec![0x02, 0x02]));
+        assert_eq!(classic_frames[1], (1, 0x123, false, false, vec![0x03, 0x02]));
+
+        assert!(!fd_frames.is_empty());
+        assert_eq!(fd_frames[0], (2, 0x18DAF110, true, true, vec![0xAA; 12]));
+    }
+
+    #[test]
+    fn cyclic_can_decorator_rejects_oversized_classic_payload() {
+        let script = ScriptEntry::new(
+            "cyclic_err.py",
+            None,
+            r#"
+@send_can_cyclic(1, 0x100, [0x00] * 9)
+def bad():
+    pass
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        wait_for_status(&script, "exceeds maximum 8 bytes");
     }
 }
