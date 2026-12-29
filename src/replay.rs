@@ -103,6 +103,35 @@ pub fn load_trace_file(path: &Path) -> Result<ParseReport, String> {
     parse_trace_text(&text, extension)
 }
 
+/// Resets bus statistics and feeds every non-LIN frame of `report` into them,
+/// so offline traces populate per-ID cycle-time and bus-load stats.
+pub fn feed_bus_stats(stats: &crate::state::SharedStats, report: &ParseReport) {
+    if let Ok(mut bus_stats) = stats.bus_stats.lock() {
+        bus_stats.reset_all();
+    }
+    for frame in &report.frames {
+        if frame.protocol == TraceProtocol::Lin {
+            continue;
+        }
+        let channel_idx = (frame.channel as usize).saturating_sub(1);
+        let timestamp_us = (frame.timestamp_s * 1_000_000.0) as u64;
+        let is_error = frame.kind == TraceEventKind::CanError;
+        if let Ok(mut bus_stats) = stats.bus_stats.lock() {
+            if let Some(ch) = bus_stats.channel_mut(channel_idx) {
+                ch.record_frame(
+                    frame.id,
+                    frame.is_extended,
+                    frame.is_fd,
+                    frame.is_fd,
+                    frame.data.len(),
+                    timestamp_us,
+                    is_error,
+                );
+            }
+        }
+    }
+}
+
 pub fn load_blf(path: &Path) -> Result<ParseReport, String> {
     let file = File::open(path)
         .map_err(|error| format!("Failed to open BLF file {}: {error}", path.display()))?;

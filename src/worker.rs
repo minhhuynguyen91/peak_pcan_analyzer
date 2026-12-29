@@ -577,6 +577,10 @@ send_fd_frame(
                     can2_protocol,
                     lin1_bitrate,
                     lin2_bitrate,
+                    can1_arb_bitrate,
+                    can1_data_bitrate,
+                    can2_arb_bitrate,
+                    can2_data_bitrate,
                 } = cmd
                 {
                     if !can1_enabled && !can2_enabled {
@@ -607,6 +611,25 @@ send_fd_frame(
                                 )));
                             }
                         }
+                    }
+                    stats.bus_stats.lock().unwrap().reset_all();
+                    if can1_enabled && can1_protocol == ChannelProtocol::Can {
+                        stats
+                            .bus_stats
+                            .lock()
+                            .unwrap()
+                            .channel_mut(0)
+                            .unwrap()
+                            .set_bitrates(can1_arb_bitrate, can1_data_bitrate);
+                    }
+                    if can2_enabled && can2_protocol == ChannelProtocol::Can {
+                        stats
+                            .bus_stats
+                            .lock()
+                            .unwrap()
+                            .channel_mut(1)
+                            .unwrap()
+                            .set_bitrates(can2_arb_bitrate, can2_data_bitrate);
                     }
 
                     if (can1_enabled && can1_protocol == ChannelProtocol::Lin)
@@ -765,6 +788,12 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 true,
                 payload,
             ));
+            let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
+            if let Ok(mut bs) = stats.bus_stats.lock() {
+                if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
+                    ch.record_frame(msg.ID, is_extended, is_fd, false, payload.len(), ts_us, false);
+                }
+            }
         }
     }
     fn send_fd_frame(
@@ -809,6 +838,20 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                     false,
                     data[..copy_len].to_vec(),
                 ));
+                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
+                if let Ok(mut bs) = stats.bus_stats.lock() {
+                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
+                        ch.record_frame(
+                            id,
+                            is_extended,
+                            is_fd,
+                            brs,
+                            copy_len,
+                            ts_us,
+                            false,
+                        );
+                    }
+                }
             }
             Err(status) => {
                 let (ecc, code, pos) = decode_pcan_error(status);
@@ -825,6 +868,20 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                         related_data: Some(data[..copy_len].to_vec()),
                     },
                 ));
+                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
+                if let Ok(mut bs) = stats.bus_stats.lock() {
+                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
+                        ch.record_frame(
+                            id,
+                            is_extended,
+                            is_fd,
+                            brs,
+                            copy_len,
+                            ts_us,
+                            true,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1047,6 +1104,7 @@ mod unix_automotive {
                                         Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
                                     };
                                     let payload = frame.data().to_vec();
+                                    let payload_len = payload.len();
                                     let is_fd = frame.is_fd();
                                     if let Err(error) = stats.publish_script_message(CanMessage {
                                         id,
@@ -1070,6 +1128,24 @@ mod unix_automotive {
                                     true,
                                     payload,
                                     ));
+                                    let ts_us = (ts * 1_000_000.0) as u64;
+                                    let brs = match frame.content() {
+                                        automotive::can::FrameContent::Fd { brs, .. } => *brs,
+                                        _ => false,
+                                    };
+                                    if let Ok(mut bs) = stats.bus_stats.lock() {
+                                        if let Some(ch) = bs.channel_mut(0) {
+                                            ch.record_frame(
+                                                id,
+                                                is_extended,
+                                                is_fd,
+                                                brs,
+                                                payload_len,
+                                                ts_us,
+                                                false,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1083,6 +1159,10 @@ mod unix_automotive {
                     can2_protocol,
                     lin1_bitrate,
                     lin2_bitrate,
+                    can1_arb_bitrate,
+                    can1_data_bitrate,
+                    can2_arb_bitrate,
+                    can2_data_bitrate,
                 } = cmd
                 {
                     if !can1_enabled && !can2_enabled {
@@ -1122,6 +1202,25 @@ mod unix_automotive {
                             active_channels = [can1_enabled, can2_enabled];
                             tester_present_schedules = [None, None];
                             active_adapter = Some(adapter);
+                            stats.bus_stats.lock().unwrap().reset_all();
+                            if can1_enabled && can1_protocol == ChannelProtocol::Can {
+                                stats
+                                    .bus_stats
+                                    .lock()
+                                    .unwrap()
+                                    .channel_mut(0)
+                                    .unwrap()
+                                    .set_bitrates(can1_arb_bitrate, can1_data_bitrate);
+                            }
+                            if can2_enabled && can2_protocol == ChannelProtocol::Can {
+                                stats
+                                    .bus_stats
+                                    .lock()
+                                    .unwrap()
+                                    .channel_mut(1)
+                                    .unwrap()
+                                    .set_bitrates(can2_arb_bitrate, can2_data_bitrate);
+                            }
                         }
                         Err(err) => {
                             stats.set_error(Some(format!(
@@ -1176,6 +1275,20 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                     false,
                     payload.to_vec(),
                 ));
+                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
+                if let Ok(mut bs) = stats.bus_stats.lock() {
+                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
+                        ch.record_frame(
+                            raw_id,
+                            is_extended,
+                            is_fd,
+                            brs,
+                            payload.len(),
+                            ts_us,
+                            false,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 stats.push_trace(TraceFrame::new_error(
@@ -1191,6 +1304,20 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                         related_data: Some(payload.to_vec()),
                     },
                 ));
+                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
+                if let Ok(mut bs) = stats.bus_stats.lock() {
+                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
+                        ch.record_frame(
+                            raw_id,
+                            is_extended,
+                            is_fd,
+                            brs,
+                            payload.len(),
+                            ts_us,
+                            true,
+                        );
+                    }
+                }
             }
         }
     }

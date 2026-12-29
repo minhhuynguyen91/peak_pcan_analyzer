@@ -6,6 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use chrono::Local;
 use crate::dbc::DbcDatabase;
+use crate::stats::ChannelBusStats;
 use crate::filter::{TraceFrame, TraceProtocol, TraceEventKind};
 pub enum ExportFormat {
     Csv,
@@ -270,4 +271,61 @@ mod tests {
         assert!(report.frames[0].is_fd);
         assert_eq!(report.frames[0].data, vec![0xAA, 0xBB]);
     }
+}
+
+
+pub fn export_bus_stats_csv(
+    path: &Path,
+    channel_label: &str,
+    stats: &ChannelBusStats,
+    msg_names: &std::collections::HashMap<(u32, bool), String>,
+) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("Failed to create export file: {e}"))?;
+    let mut writer = BufWriter::new(file);
+
+    writeln!(
+        writer,
+        "Channel,ID_Hex,Extended,Protocol,Name,Count,Rate_Hz,Nominal_ms,Last_ms,Min_ms,Avg_ms,Max_ms,MaxJitter_ms,StdDev_ms,Timeouts"
+    )
+    .map_err(|e| format!("Failed to write CSV header: {e}"))?;
+
+    let mut keys: Vec<(u32, bool)> = stats.ids.keys().copied().collect();
+    keys.sort_by_key(|(id, _)| *id);
+
+    for (id, is_extended) in keys {
+        let Some(id_stats) = stats.ids.get(&(id, is_extended)) else {
+            continue;
+        };
+        let name = msg_names.get(&(id, is_extended)).cloned().unwrap_or_default();
+        let protocol = if id_stats.is_fd { "CAN FD" } else { "CAN" };
+        let extended = if is_extended { "true" } else { "false" };
+        writeln!(
+            writer,
+            "{},{:#X},{},{},{},{},{:.2},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+            channel_label,
+            id,
+            extended,
+            protocol,
+            name,
+            id_stats.count,
+            id_stats.frequency_hz(),
+            id_stats
+                .nominal_cycle_ms
+                .map(|v| format!("{:.3}", v))
+                .unwrap_or_default(),
+            id_stats.last_dt_ms,
+            id_stats.min_dt_ms,
+            id_stats.mean_dt_ms,
+            id_stats.max_dt_ms,
+            id_stats.max_jitter_ms(),
+            id_stats.std_dev_ms(),
+            id_stats.timeout_count,
+        )
+        .map_err(|e| format!("Failed to write CSV row: {e}"))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush export file: {e}"))?;
+    Ok(())
 }

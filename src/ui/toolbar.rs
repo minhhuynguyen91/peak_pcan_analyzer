@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use super::theme::AppColors;
 use super::PcanProFdApp;
-use crate::replay::{load_trace_file, ReplayFrame};
+use crate::replay::{feed_bus_stats, load_trace_file, ReplayFrame};
 use crate::session::SessionConfig;
 use crate::state::{ChannelProtocol, WorkerCommand};
 
@@ -203,6 +203,10 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                         can2_protocol: app.can2_protocol,
                         lin1_bitrate: app.lin1_bitrate,
                         lin2_bitrate: app.lin2_bitrate,
+                        can1_arb_bitrate: parse_can_arb_bitrate(&app.can1_bitrate),
+                        can1_data_bitrate: parse_can_data_bitrate(&app.can1_bitrate),
+                        can2_arb_bitrate: parse_can_arb_bitrate(&app.can2_bitrate),
+                        can2_data_bitrate: parse_can_data_bitrate(&app.can2_bitrate),
                     });
                     app.start_time = Some(Instant::now());
                 }
@@ -435,6 +439,7 @@ fn open_offline_trace(app: &mut PcanProFdApp) {
 
     match load_trace_file(&path) {
         Ok(report) if !report.frames.is_empty() => {
+            feed_bus_stats(&app.stats, &report);
             let duration_s = report
                 .frames
                 .iter()
@@ -483,5 +488,31 @@ fn protocol_label(protocol: ChannelProtocol) -> &'static str {
     match protocol {
         ChannelProtocol::Can => "CAN / CAN FD",
         ChannelProtocol::Lin => "LIN",
+    }
+}
+
+fn parse_can_arb_bitrate(text: &str) -> u32 {
+    parse_bitrate_segment(text.split('|').next().unwrap_or(text))
+}
+
+fn parse_can_data_bitrate(text: &str) -> u32 {
+    parse_bitrate_segment(text.split('|').nth(1).unwrap_or(text))
+}
+
+fn parse_bitrate_segment(text: &str) -> u32 {
+    let mut number = 500.0f64;
+    for token in text.split_whitespace() {
+        if let Ok(value) = token.parse::<f64>() {
+            number = value;
+            break;
+        }
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("mbit") {
+        (number * 1_000_000.0) as u32
+    } else if lower.contains("kbit") {
+        (number * 1_000.0) as u32
+    } else {
+        number as u32
     }
 }

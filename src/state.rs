@@ -128,6 +128,10 @@ pub enum WorkerCommand {
         can2_protocol: ChannelProtocol,
         lin1_bitrate: u16,
         lin2_bitrate: u16,
+        can1_arb_bitrate: u32,
+        can1_data_bitrate: u32,
+        can2_arb_bitrate: u32,
+        can2_data_bitrate: u32,
     },
     StopMeasurement,
     SendTestFrame {
@@ -834,6 +838,7 @@ pub struct SharedStats {
     pub lin_active_tables: Mutex<[String; 2]>,
     pub lin_signal_overrides: Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
     pub diagnostics: Mutex<DiagnosticsState>,
+    pub bus_stats: Mutex<crate::stats::BusStatsManager>,
 }
 
 impl SharedStats {

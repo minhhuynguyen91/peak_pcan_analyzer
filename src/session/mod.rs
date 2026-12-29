@@ -214,6 +214,14 @@ impl TestSuiteSnapshot {
     }
 }
 
+fn default_bus_stats_warn_pct() -> f64 {
+    10.0
+}
+
+fn default_bus_stats_err_pct() -> f64 {
+    50.0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub version: u32,
@@ -289,6 +297,12 @@ pub struct SessionConfig {
     pub uds_test_suite_can1: Option<TestSuiteSnapshot>,
     #[serde(default)]
     pub uds_test_suite_can2: Option<TestSuiteSnapshot>,
+    #[serde(default)]
+    pub bus_stats_open: bool,
+    #[serde(default = "default_bus_stats_warn_pct")]
+    pub bus_stats_warn_pct: f64,
+    #[serde(default = "default_bus_stats_err_pct")]
+    pub bus_stats_err_pct: f64,
     #[serde(default)]
     pub custom_cdd_services_can1: Vec<CustomCddServiceConfig>,
     #[serde(default)]
@@ -444,6 +458,9 @@ impl SessionConfig {
             script_state: Some(script_state),
             uds_test_suite_can1: Some(test_suite_snapshot(diagnostics.channel_state(1))),
             uds_test_suite_can2: Some(test_suite_snapshot(diagnostics.channel_state(2))),
+            bus_stats_open: app.bus_stats_window.open,
+            bus_stats_warn_pct: app.bus_stats_window.warn_pct,
+            bus_stats_err_pct: app.bus_stats_window.err_pct,
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             ldf_can1_path: ui_guard.ldf_can1.loaded_file_paths.first().cloned(),
@@ -600,6 +617,16 @@ impl SessionConfig {
             }
         }
         ui_guard.dbc_error = (!dbc_errors.is_empty()).then(|| dbc_errors.join("\n"));
+
+        if let Ok(mut bus_stats) = app.stats.bus_stats.lock() {
+            if let Some(ch) = bus_stats.channel_mut(0) {
+                ch.set_nominal_cycles(ui_guard.dbc_can1.cycle_times_ms.clone());
+            }
+            if let Some(ch) = bus_stats.channel_mut(1) {
+                ch.set_nominal_cycles(ui_guard.dbc_can2.cycle_times_ms.clone());
+            }
+        }
+
         let ldf_paths_can1 = if self.ldf_can1_paths.is_empty() {
             self.ldf_can1_path.into_iter().collect()
         } else {
@@ -699,6 +726,18 @@ impl SessionConfig {
                 }
             }
         }
+
+        app.bus_stats_window.open = self.bus_stats_open;
+        app.bus_stats_window.warn_pct = if self.bus_stats_warn_pct == 0.0 {
+            10.0
+        } else {
+            self.bus_stats_warn_pct
+        };
+        app.bus_stats_window.err_pct = if self.bus_stats_err_pct == 0.0 {
+            25.0
+        } else {
+            self.bus_stats_err_pct
+        };
 
         if cdd_errors.is_empty() {
             Ok(())
@@ -949,6 +988,9 @@ mod tests {
             ],
             active_script_path: Some(PathBuf::from("/tmp/scripts/two.py")),
             show_script_window: true,
+            bus_stats_open: true,
+            bus_stats_warn_pct: 12.0,
+            bus_stats_err_pct: 50.0,
             script_state: Some(ScriptControllerSnapshot {
                 scripts: vec![
                     ScriptSnapshot {
@@ -1069,6 +1111,9 @@ mod tests {
             cfg.security_provider_type_can2
         );
         assert_eq!(loaded.graph_windows, cfg.graph_windows);
+        assert_eq!(loaded.bus_stats_open, cfg.bus_stats_open);
+        assert_eq!(loaded.bus_stats_warn_pct, cfg.bus_stats_warn_pct);
+        assert_eq!(loaded.bus_stats_err_pct, cfg.bus_stats_err_pct);
         assert_eq!(loaded.script_state, cfg.script_state);
         assert_eq!(loaded.uds_test_suite_can1, cfg.uds_test_suite_can1);
         assert_eq!(loaded.uds_test_suite_can2, cfg.uds_test_suite_can2);
@@ -1347,6 +1392,9 @@ mod tests {
         legacy_object.remove("script_state");
         legacy_object.remove("uds_test_suite_can1");
         legacy_object.remove("uds_test_suite_can2");
+        legacy_object.remove("bus_stats_open");
+        legacy_object.remove("bus_stats_warn_pct");
+        legacy_object.remove("bus_stats_err_pct");
         let cfg: SessionConfig = serde_json::from_value(legacy_json).unwrap();
 
         cfg.apply_to_app(&mut app).unwrap();
