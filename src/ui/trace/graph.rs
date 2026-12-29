@@ -16,6 +16,8 @@ struct ScaledSeries<'a> {
     series: &'a GraphSeries,
     unit: String,
     points: Vec<[f64; 2]>,
+    t0: f64,
+    t1: f64,
     min: f64,
     max: f64,
     is_discrete: bool,
@@ -123,8 +125,25 @@ fn find_signal_unit(
         .unwrap_or_default()
 }
 
+fn series_time_bounds(points: &[[f64; 2]]) -> Option<(f64, f64)> {
+    let mut t0 = f64::INFINITY;
+    let mut t1 = f64::NEG_INFINITY;
+    for &[x, _] in points {
+        if x.is_finite() {
+            t0 = t0.min(x);
+            t1 = t1.max(x);
+        }
+    }
+    if t0.is_finite() && t1.is_finite() {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
 /// Scales every signal independently into [Y_PAD_FRAC .. 1.0 - Y_PAD_FRAC]
-/// so each signal can have its own dedicated Y-axis scale and enum labels.
+/// and aligns its X-axis to its own individual relative time `t - t0`
+/// so each signal starts at 0.0 and spans `[0 .. t1 - t0]`.
 fn build_scaled_series<'a>(
     series: &'a [GraphSeries],
     signals: &[GraphSignalSelection],
@@ -140,6 +159,7 @@ fn build_scaled_series<'a>(
                 .map(|s| find_signal_unit(s, cat1, cat2))
                 .unwrap_or_default();
             let is_discrete = !item.value_labels.is_empty();
+            let (t0, t1) = series_time_bounds(&item.points).unwrap_or((0.0, 0.0));
 
             let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
             for &[_, y] in &item.points {
@@ -155,12 +175,12 @@ fn build_scaled_series<'a>(
             let raw_scaled: Vec<[f64; 2]> = if !min.is_finite() || !max.is_finite() {
                 Vec::new()
             } else if (max - min).abs() <= f64::EPSILON {
-                item.points.iter().map(|&[x, _]| [x, 0.5]).collect()
+                item.points.iter().map(|&[x, _]| [x - t0, 0.5]).collect()
             } else {
                 let span = max - min;
                 item.points
                     .iter()
-                    .map(|&[x, y]| [x, Y_PAD_FRAC + ((y - min) / span) * usable])
+                    .map(|&[x, y]| [x - t0, Y_PAD_FRAC + ((y - min) / span) * usable])
                     .collect()
             };
 
@@ -185,6 +205,8 @@ fn build_scaled_series<'a>(
                 series: item,
                 unit,
                 points,
+                t0,
+                t1,
                 min,
                 max,
                 is_discrete,
@@ -417,10 +439,13 @@ fn render_graph_contents(
                     });
 
                     if let Some(s) = item {
-                        let y1 = graph.time_markers[0]
-                            .and_then(|t| sample_value_at_time(&s.points, t));
-                        let y2 = graph.time_markers[1]
-                            .and_then(|t| sample_value_at_time(&s.points, t));
+                        let time_bounds = series_time_bounds(&s.points);
+                        let y1 = time_bounds.and_then(|(t0, _)| {
+                            graph.time_markers[0].and_then(|t| sample_value_at_time(&s.points, t + t0))
+                        });
+                        let y2 = time_bounds.and_then(|(t0, _)| {
+                            graph.time_markers[1].and_then(|t| sample_value_at_time(&s.points, t + t0))
+                        });
 
                         match (y1, y2) {
                             (Some(v1), Some(v2)) => {
@@ -611,13 +636,15 @@ fn render_graph_contents(
         // Keep left axes ordered outer-to-inner (first signal outermost on the left)
         left_axes.reverse();
 
-        // Lookup map so hover tooltip unscales normalized Y back to real engineering values/enums
-        let meta_map: HashMap<String, (f64, f64, String, Vec<(f64, String)>)> = scaled
+        // Lookup map so hover tooltip unscales normalized Y and relative X back to real values/timestamps
+        let meta_map: HashMap<String, (f64, f64, f64, f64, String, Vec<(f64, String)>)> = scaled
             .iter()
             .map(|item| {
                 (
                     item.series.label.clone(),
                     (
+                        item.t0,
+                        item.t1,
                         item.min,
                         item.max,
                         item.unit.clone(),
@@ -654,18 +681,25 @@ fn render_graph_contents(
             .allow_zoom(false)
             .allow_scroll(false)
             .allow_drag(!lock_plot_drag)
-            .x_axis_label("Time [s]")
+            .x_axis_label("Time (t - t0) [s]")
             .label_formatter(move |name, value| {
                 if name.is_empty() {
                     return format!("t = {:.6} s", value.x);
                 }
-                if let Some((min, max, unit, labels)) = meta_map.get(name) {
+                if let Some((t0, t1, min, max, unit, labels)) = meta_map.get(name) {
                     let actual = norm_y_to_value(value.y, *min, *max);
                     let formatted = format_signal_sample(actual, labels);
+                    let raw_t = t0 + value.x;
                     if unit.is_empty() {
-                        format!("{name}\nt = {:.6} s\nValue = {formatted}", value.x)
+                        format!(
+                            "{name}\nΔt = {:.6} s (t = {raw_t:.6} s, [{t0:.3}..{t1:.3}])\nValue = {formatted}",
+                            value.x
+                        )
                     } else {
-                        format!("{name}\nt = {:.6} s\nValue = {formatted} [{unit}]", value.x)
+                        format!(
+                            "{name}\nΔt = {:.6} s (t = {raw_t:.6} s, [{t0:.3}..{t1:.3}])\nValue = {formatted} [{unit}]",
+                            value.x
+                        )
                     }
                 } else {
                     format!("{name}\nt = {:.6} s", value.x)
@@ -1571,5 +1605,53 @@ mod tests {
     assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
     assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
     assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
+    }
+
+    #[test]
+    fn build_scaled_series_aligns_each_signal_to_its_own_t0_and_t1() {
+        let signals = vec![
+            GraphSignalSelection {
+                channel: 1,
+                id: 0x100,
+                is_extended: false,
+                message_name: "MsgA".to_string(),
+                signal_name: "SigA".to_string(),
+            },
+            GraphSignalSelection {
+                channel: 1,
+                id: 0x200,
+                is_extended: false,
+                message_name: "MsgB".to_string(),
+                signal_name: "SigB".to_string(),
+            },
+        ];
+        let series = vec![
+            GraphSeries {
+                label: "Ch A — MsgA.SigA".to_string(),
+                color: Color32::RED,
+                points: vec![[10.0, 0.0], [12.5, 50.0], [15.0, 100.0]],
+                latest_value: None,
+                value_labels: Vec::new(),
+            },
+            GraphSeries {
+                label: "Ch A — MsgB.SigB".to_string(),
+                color: Color32::BLUE,
+                points: vec![[100.0, 5.0], [103.0, 5.0]],
+                latest_value: None,
+                value_labels: Vec::new(),
+            },
+        ];
+
+        let scaled = build_scaled_series(&series, &signals, &[], &[]);
+
+        assert_eq!(scaled[0].t0, 10.0);
+        assert_eq!(scaled[0].t1, 15.0);
+        assert_eq!(scaled[0].points[0][0], 0.0);
+        assert_eq!(scaled[0].points[1][0], 2.5);
+        assert_eq!(scaled[0].points[2][0], 5.0);
+
+        assert_eq!(scaled[1].t0, 100.0);
+        assert_eq!(scaled[1].t1, 103.0);
+        assert_eq!(scaled[1].points, vec![[0.0, 0.5], [3.0, 0.5]]);
     }
 }
