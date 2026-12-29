@@ -5,8 +5,8 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::dbc::DbcDatabase;
 use crate::filter::{
-    AnalysisFilter, CanErrorDetail, SidebarView, TraceDisplayMode, TraceEventKind, TraceFrame,
-    TraceProtocol,
+    AnalysisFilter, CanErrorDetail, InspectedFrame, SidebarView, TraceDisplayMode, TraceEventKind,
+    TraceFrame, TraceProtocol,
 };
 use crate::ldf::LdfDatabase;
 use crate::state::SharedStats;
@@ -41,6 +41,17 @@ struct DisplayFrame<'a> {
     occurrences: usize,
 }
 
+pub(super) struct NavState<'a> {
+    pub focused_row: &'a mut Option<usize>,
+    pub auto_follow: &'a mut bool,
+    pub scroll_request: &'a mut Option<usize>,
+}
+
+struct BuiltRows<'a> {
+    rows: Vec<DisplayRow<'a>>,
+    main_to_table: Vec<usize>,
+}
+
 fn channel_order_id(channel: u8) -> Id {
     Id::new(("popup_trace_message_order_ch", channel))
 }
@@ -61,6 +72,7 @@ pub(super) fn render_channel_table(
     paused_frames: Option<&[TraceFrame]>,
     expanded_rows: &mut HashSet<(u8, usize)>,
     dark_mode: bool,
+    nav: &mut NavState<'_>,
     ui: &mut egui::Ui,
 ) {
     if let Some(paused) = paused_frames {
@@ -75,6 +87,7 @@ pub(super) fn render_channel_table(
             ldf_db,
             expanded_rows,
             dark_mode,
+            nav,
             ui,
         );
         return;
@@ -92,6 +105,7 @@ pub(super) fn render_channel_table(
             ldf_db,
             expanded_rows,
             dark_mode,
+            nav,
             ui,
         );
     }
@@ -107,6 +121,7 @@ fn render_filtered_channel_table(
     ldf_db: &LdfDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
     dark_mode: bool,
+    nav: &mut NavState<'_>,
     ui: &mut egui::Ui,
 ) {
     let order_id = channel_order_id(channel);
@@ -128,15 +143,14 @@ fn render_filtered_channel_table(
     };
 
     let filtered = filter.apply(slice_for_filter, dbc);
-    let display_frames =
-        prepare_display_frames(&filtered, filter.display_mode, &mut seen_order);
+    let display_frames = prepare_display_frames(&filtered, filter.display_mode, &mut seen_order);
 
     ui.data_mut(|data| {
         data.insert_temp(order_id, seen_order);
     });
 
     let group_by_message = filter.display_mode == TraceDisplayMode::GroupByMessage;
-    let rows = build_display_rows(
+    let built = build_display_rows(
         channel,
         &display_frames,
         dbc,
@@ -145,6 +159,34 @@ fn render_filtered_channel_table(
         group_by_message,
         expanded_rows,
     );
+    let rows = &built.rows;
+    let main_to_table = &built.main_to_table;
+
+    if display_frames.is_empty() {
+        *nav.focused_row = None;
+        filter.inspected_frame = None;
+    } else if let Some(focused) = *nav.focused_row {
+        if focused >= display_frames.len() {
+            *nav.focused_row = Some(display_frames.len() - 1);
+            filter.inspected_frame = Some(display_frames[display_frames.len() - 1].frame.clone());
+        }
+    }
+
+    handle_keyboard_navigation(
+        ui.ctx(),
+        filter,
+        &display_frames,
+        &mut *nav.focused_row,
+        &mut *nav.auto_follow,
+        &mut *nav.scroll_request,
+        main_to_table,
+        dbc,
+        ldf_db,
+    );
+
+    let scroll_row = (*nav.scroll_request).take();
+    let focused_table_row = (*nav.focused_row).and_then(|idx| main_to_table.get(idx).copied());
+    let auto_follow = *nav.auto_follow;
 
     let mut signal_cache: HashMap<usize, Vec<(String, String)>> = HashMap::new();
     let table_clip_rect = ui.clip_rect();
@@ -152,12 +194,12 @@ fn render_filtered_channel_table(
     egui::ScrollArea::horizontal()
         .id_salt(format!("popup_trace_hscroll_ch_{channel}"))
         .show(ui, |ui| {
-            TableBuilder::new(ui)
+            let mut table_builder = TableBuilder::new(ui)
                 .id_salt(format!("popup_trace_table_ch_{channel}"))
                 .sense(egui::Sense::click())
                 .striped(true)
                 .resizable(true)
-                .stick_to_bottom(!group_by_message)
+                .stick_to_bottom(!group_by_message && auto_follow)
                 .column(Column::initial(95.0).at_least(85.0))   // Time + Expander
                 .column(Column::initial(55.0).at_least(45.0))   // Chn
                 .column(Column::initial(65.0).at_least(55.0))   // ID
@@ -166,53 +208,60 @@ fn render_filtered_channel_table(
                 .column(Column::initial(42.0).at_least(35.0))   // Dir
                 .column(Column::initial(38.0).at_least(30.0))   // DLC
                 .column(Column::remainder().at_least(200.0))    // Data / Error Summary
-                .header(24.0, |mut header| render_table_header(&mut header))
-                .body(|body| {
-            // Account for the 22px header height so overlay detail rows don't paint over the header
-            let mut body_clip_rect = table_clip_rect;
-            body_clip_rect.min.y = (body_clip_rect.min.y + 22.0).min(body_clip_rect.max.y);
+            ;
+            if let Some(row) = scroll_row {
+                table_builder = table_builder.scroll_to_row(row, None);
+            }
+            let table = table_builder.header(24.0, |mut header| render_table_header(&mut header));
+            table.body(|body| {
+                // Account for the 22px header height so overlay detail rows don't paint over the header
+                let mut body_clip_rect = table_clip_rect;
+                body_clip_rect.min.y = (body_clip_rect.min.y + 22.0).min(body_clip_rect.max.y);
 
-            body.rows(20.0, rows.len(), |mut row| match &rows[row.index()] {
-                DisplayRow::Main {
-                    frame_idx,
-                    frame,
-                    expanded,
-                    occurrences,
-                } => {
-                    render_main_row(
-                        &mut row,
-                        channel,
-                        *frame_idx,
+                body.rows(20.0, rows.len(), |mut row| match &rows[row.index()] {
+                    DisplayRow::Main {
+                        frame_idx,
                         frame,
-                        *expanded,
-                        is_paused || group_by_message,
-                        *occurrences,
-                        dbc,
-                        ldf_db,
-                        filter,
-                        expanded_rows,
-                        dark_mode,
-                    );
-                }
-                DisplayRow::ErrorDetail { key, value } => {
-                    render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
-                }
-                DisplayRow::EmptyDetail { key, value } => {
-                    render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
-                }
-                DisplayRow::SignalDetail { frame, signal_idx } => {
-                    let frame_ptr = *frame as *const TraceFrame as usize;
-                    let signals = signal_cache
-                        .entry(frame_ptr)
-                        .or_insert_with(|| decode_frame_signals(frame, dbc, ldf_db));
-
-                    if let Some((name, value)) = signals.get(*signal_idx) {
-                        render_detail_row(&mut row, body_clip_rect, name, value, dark_mode);
+                        expanded,
+                        occurrences,
+                    } => {
+                        let row_is_focused = focused_table_row == Some(row.index());
+                        render_main_row(
+                            &mut row,
+                            channel,
+                            *frame_idx,
+                            frame,
+                            *expanded,
+                            is_paused || group_by_message,
+                            *occurrences,
+                            dbc,
+                            ldf_db,
+                            filter,
+                            expanded_rows,
+                            &mut *nav.focused_row,
+                            row_is_focused,
+                            dark_mode,
+                        );
                     }
-                }
+                    DisplayRow::ErrorDetail { key, value } => {
+                        render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
+                    }
+                    DisplayRow::EmptyDetail { key, value } => {
+                        render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
+                    }
+                    DisplayRow::SignalDetail { frame, signal_idx } => {
+                        let frame_ptr = *frame as *const TraceFrame as usize;
+                        let signals = signal_cache
+                            .entry(frame_ptr)
+                            .or_insert_with(|| decode_frame_signals(frame, dbc, ldf_db));
+
+                        if let Some((name, value)) = signals.get(*signal_idx) {
+                            render_detail_row(&mut row, body_clip_rect, name, value, dark_mode);
+                        }
+                    }
+                });
             });
         });
-    });
 }
 
 fn decode_frame_signals(
@@ -322,10 +371,12 @@ fn build_display_rows<'a>(
     paused: bool,
     group_by_message: bool,
     expanded_rows: &HashSet<(u8, usize)>,
-) -> Vec<DisplayRow<'a>> {
+) -> BuiltRows<'a> {
     let mut rows = Vec::with_capacity(display_frames.len());
+    let mut main_to_table = Vec::with_capacity(display_frames.len());
 
     for (idx, display_frame) in display_frames.iter().enumerate() {
+        main_to_table.push(rows.len());
         let frame = display_frame.frame;
         let is_error = frame.kind == TraceEventKind::CanError;
         let can_expand = is_error
@@ -362,7 +413,10 @@ fn build_display_rows<'a>(
         }
     }
 
-    rows
+    BuiltRows {
+        rows,
+        main_to_table,
+    }
 }
 
 fn push_error_detail_rows(rows: &mut Vec<DisplayRow<'_>>, err: &CanErrorDetail) {
@@ -435,6 +489,8 @@ fn render_main_row(
     ldf_db: &LdfDatabase,
     filter: &mut AnalysisFilter,
     expanded_rows: &mut HashSet<(u8, usize)>,
+    focused_row: &mut Option<usize>,
+    focused: bool,
     dark_mode: bool,
 ) {
     let is_err = frame.kind == TraceEventKind::CanError;
@@ -468,6 +524,17 @@ fn render_main_row(
 
     // Time + Expander
     row.col(|ui| {
+        if focused {
+            let rect = ui.max_rect();
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, rect.min.y),
+                    egui::pos2(rect.min.x + 3.0, rect.max.y),
+                ),
+                0.0,
+                AppColors::rx_badge(dark_mode),
+            );
+        }
         ui.horizontal(|ui| {
             let can_expand = is_err
                 || (frame.protocol == TraceProtocol::Can
@@ -493,7 +560,7 @@ fn render_main_row(
 
             let time_color = if is_err {
                 AppColors::stop_coral(dark_mode)
-            } else if is_inspected {
+            } else if focused || is_inspected {
                 AppColors::text_primary(dark_mode)
             } else {
                 AppColors::timestamp(dark_mode)
@@ -508,11 +575,11 @@ fn render_main_row(
 
     // Chn
     row.col(|ui| {
-            let ch_color = if is_err {
-                AppColors::stop_coral(dark_mode)
-            } else {
-                AppColors::text_muted(dark_mode)
-            };
+        let ch_color = if is_err {
+            AppColors::stop_coral(dark_mode)
+        } else {
+            AppColors::text_muted(dark_mode)
+        };
         ui.label(style_text(
             RichText::new(format!("{} {}", frame.protocol.label(), frame.channel)).color(ch_color),
         ));
@@ -555,14 +622,13 @@ fn render_main_row(
         }
     });
 
-
     // Event Type
     row.col(|ui| {
         if is_err {
             ui.label(
-                    RichText::new("CAN Error")
-                        .strong()
-                        .color(AppColors::stop_coral(dark_mode)),
+                RichText::new("CAN Error")
+                    .strong()
+                    .color(AppColors::stop_coral(dark_mode)),
             );
         } else {
             let (event_type, hover_text) = if occurrences > 1 {
@@ -637,37 +703,158 @@ fn render_main_row(
         }
     });
 
-
     // Toggle inspection on click; ctrl+click groups two messages for Δt
     let row_resp = row.response();
     if row_resp.clicked() {
         let is_ctrl = row_resp.ctx.input(|i| i.modifiers.ctrl);
+        *focused_row = Some(frame_idx);
 
         if is_ctrl {
-            if filter.delta_t1.is_none() && filter.delta_t2.is_none() {
-                filter.delta_t1 = Some(frame.timestamp_sec);
-            } else {
-                if let Some(previous_t2) = filter.delta_t2.take() {
-                    filter.delta_t1 = Some(previous_t2);
-                }
-                filter.delta_t2 = Some(frame.timestamp_sec);
-            }
+            advance_delta_t(filter, frame.timestamp_sec);
         } else if is_inspected {
             filter.inspected_frame = None;
+            *focused_row = None;
         } else {
             filter.inspected_frame = Some(frame.clone());
             filter.sidebar_open = true;
             filter.sidebar_view = SidebarView::Inspector;
         }
     }
+}
 
-    // Esc ungroups Δt and unbolds the message row
-    if row_resp.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        filter.inspected_frame = None;
-        filter.delta_t1 = None;
-        filter.delta_t2 = None;
+fn advance_delta_t(filter: &mut AnalysisFilter, timestamp: f64) {
+    if filter.delta_t1.is_none() && filter.delta_t2.is_none() {
+        filter.delta_t1 = Some(timestamp);
+    } else {
+        if let Some(previous_t2) = filter.delta_t2.take() {
+            filter.delta_t1 = Some(previous_t2);
+        }
+        filter.delta_t2 = Some(timestamp);
+    }
+}
+
+struct KeyInput {
+    up: bool,
+    down: bool,
+    page_up: bool,
+    page_down: bool,
+    home: bool,
+    end: bool,
+    num1: bool,
+    num2: bool,
+    enter: bool,
+    space: bool,
+    escape: bool,
+    copy: bool,
+}
+
+fn handle_keyboard_navigation(
+    ctx: &egui::Context,
+    filter: &mut AnalysisFilter,
+    display_frames: &[DisplayFrame<'_>],
+    focused_row: &mut Option<usize>,
+    auto_follow: &mut bool,
+    scroll_request: &mut Option<usize>,
+    main_to_table: &[usize],
+    dbc: &DbcDatabase,
+    ldf_db: &LdfDatabase,
+) {
+    if ctx.wants_keyboard_input() || display_frames.is_empty() {
+        return;
     }
 
+    let keys = ctx.input(|i| KeyInput {
+        up: i.key_pressed(egui::Key::ArrowUp),
+        down: i.key_pressed(egui::Key::ArrowDown),
+        page_up: i.key_pressed(egui::Key::PageUp),
+        page_down: i.key_pressed(egui::Key::PageDown),
+        home: i.key_pressed(egui::Key::Home),
+        end: i.key_pressed(egui::Key::End),
+        num1: i.key_pressed(egui::Key::Num1),
+        num2: i.key_pressed(egui::Key::Num2),
+        enter: i.key_pressed(egui::Key::Enter),
+        space: i.key_pressed(egui::Key::Space),
+        escape: i.key_pressed(egui::Key::Escape),
+        copy: i.modifiers.command && i.key_pressed(egui::Key::C),
+    });
+
+    let len = display_frames.len();
+    let mut focus_changed = false;
+
+    if keys.up {
+        let target = match *focused_row {
+            Some(focused) => focused.saturating_sub(1),
+            None => len - 1,
+        };
+        *focused_row = Some(target);
+        focus_changed = true;
+    } else if keys.down {
+        let target = match *focused_row {
+            Some(focused) => (focused + 1).min(len - 1),
+            None => 0,
+        };
+        *focused_row = Some(target);
+        focus_changed = true;
+    } else if keys.page_up {
+        let target = match *focused_row {
+            Some(focused) => focused.saturating_sub(20),
+            None => 0,
+        };
+        *focused_row = Some(target);
+        focus_changed = true;
+    } else if keys.page_down {
+        let target = match *focused_row {
+            Some(focused) => (focused + 20).min(len - 1),
+            None => len - 1,
+        };
+        *focused_row = Some(target);
+        focus_changed = true;
+    } else if keys.home {
+        *focused_row = Some(0);
+        focus_changed = true;
+    } else if keys.end {
+        *focused_row = Some(len - 1);
+        focus_changed = true;
+    } else if keys.copy {
+        if let Some(index) = *focused_row {
+            if let Some(frame) = display_frames.get(index).map(|entry| entry.frame) {
+                let snapshot = InspectedFrame::new(frame, dbc, ldf_db);
+                ctx.copy_text(snapshot.to_summary_text());
+            }
+        }
+    } else if keys.num1 || keys.num2 || keys.enter || keys.space {
+        if let Some(index) = *focused_row {
+            if let Some(frame) = display_frames.get(index).map(|entry| entry.frame) {
+                if keys.num1 {
+                    filter.delta_t1 = Some(frame.timestamp_sec);
+                } else if keys.num2 {
+                    filter.delta_t2 = Some(frame.timestamp_sec);
+                } else {
+                    advance_delta_t(filter, frame.timestamp_sec);
+                }
+            }
+        }
+    } else if keys.escape {
+        if filter.delta_t1.is_some() || filter.delta_t2.is_some() {
+            filter.delta_t1 = None;
+            filter.delta_t2 = None;
+        } else if filter.inspected_frame.is_some() || focused_row.is_some() {
+            filter.inspected_frame = None;
+            *focused_row = None;
+        }
+    }
+
+    if focus_changed {
+        *auto_follow = false;
+        if let Some(main) = *focused_row {
+            if let Some(frame) = display_frames.get(main).map(|entry| entry.frame) {
+                filter.inspected_frame = Some(frame.clone());
+            }
+            if let Some(table_row) = main_to_table.get(main) {
+                *scroll_request = Some(*table_row);
+            }
+        }
+    }
 }
 
 fn row_opaque_bg(ui: &egui::Ui, row_idx: usize) -> Color32 {
@@ -715,11 +902,7 @@ fn render_detail_row(
                 ui.layer_id().order,
                 ui.id().with("trace_detail_row_overlay"),
             );
-            let painter = egui::Painter::new(
-                ui.ctx().clone(),
-                overlay_layer,
-                clipped_span,
-            );
+            let painter = egui::Painter::new(ui.ctx().clone(), overlay_layer, clipped_span);
 
             painter.rect_filled(span_rect, 0.0, row_opaque_bg(ui, row_idx));
 
@@ -842,8 +1025,11 @@ mod tests {
         let frame_refs: Vec<_> = frames.iter().collect();
         let mut seen_order = Vec::new();
 
-        let display_frames =
-            prepare_display_frames(&frame_refs, TraceDisplayMode::Chronological, &mut seen_order);
+        let display_frames = prepare_display_frames(
+            &frame_refs,
+            TraceDisplayMode::Chronological,
+            &mut seen_order,
+        );
 
         assert_eq!(display_frames.len(), 2);
         assert!(display_frames.iter().all(|frame| frame.occurrences == 1));
@@ -867,5 +1053,22 @@ mod tests {
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[0].occurrences, 1);
         assert_eq!(grouped[1].occurrences, 1);
+    }
+
+    #[test]
+    fn advance_delta_t_shifts_previous_second_anchor() {
+        let mut filter = AnalysisFilter::default();
+
+        advance_delta_t(&mut filter, 1.0);
+        assert_eq!(filter.delta_t1, Some(1.0));
+        assert_eq!(filter.delta_t2, None);
+
+        advance_delta_t(&mut filter, 2.0);
+        assert_eq!(filter.delta_t1, Some(1.0));
+        assert_eq!(filter.delta_t2, Some(2.0));
+
+        advance_delta_t(&mut filter, 3.0);
+        assert_eq!(filter.delta_t1, Some(2.0));
+        assert_eq!(filter.delta_t2, Some(3.0));
     }
 }

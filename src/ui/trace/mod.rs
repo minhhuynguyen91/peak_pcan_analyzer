@@ -9,7 +9,7 @@ use std::time::Duration;
 use eframe::egui::{self, RichText, Stroke};
 
 use super::theme::{self, AppColors};
-use super::{PcanProFdApp, TraceUiState};
+use super::{PcanProFdApp, Toast, TraceUiState};
 use crate::filter::SidebarView;
 use crate::state::{ChannelProtocol, SharedStats};
 
@@ -515,10 +515,18 @@ fn render_popup_contents(
         paused_can2,
         paused_frames_can1,
         paused_frames_can2,
+        focused_row_can1,
+        focused_row_can2,
+        auto_follow_can1,
+        auto_follow_can2,
+        focus_scroll_can1,
+        focus_scroll_can2,
+        toast_can1,
+        toast_can2,
         ..
     } = &mut *ui_guard;
 
-    let (filter, dbc, arxml_db, ldf_db, paused, paused_frames) = if channel == 1 {
+    let (filter, dbc, arxml_db, ldf_db, paused, paused_frames, focused_row, auto_follow, focus_scroll) = if channel == 1 {
         (
             filter_can1,
             dbc_can1,
@@ -526,6 +534,9 @@ fn render_popup_contents(
             ldf_can1,
             paused_can1,
             paused_frames_can1,
+            focused_row_can1,
+            auto_follow_can1,
+            focus_scroll_can1,
         )
     } else {
         (
@@ -535,7 +546,22 @@ fn render_popup_contents(
             ldf_can2,
             paused_can2,
             paused_frames_can2,
+            focused_row_can2,
+            auto_follow_can2,
+            focus_scroll_can2,
         )
+    };
+
+    let toast: &mut Option<Toast> = if channel == 1 {
+        toast_can1
+    } else {
+        toast_can2
+    };
+
+    let mut nav = table::NavState {
+        focused_row,
+        auto_follow,
+        scroll_request: focus_scroll,
     };
 
     egui::TopBottomPanel::top(format!("popup_toolbar_ch_{channel}")).show(ctx, |ui| {
@@ -565,7 +591,14 @@ fn render_popup_contents(
             .min_width(180.0)
             .show(ctx, |ui| match filter.sidebar_view {
                 SidebarView::Inspector => {
-                    filter_sidebar::render_inspector_sidebar(filter, dbc, ldf_db, dark_mode, ui)
+                    filter_sidebar::render_inspector_sidebar(
+                        filter,
+                        dbc,
+                        ldf_db,
+                        dark_mode,
+                        toast,
+                        ui,
+                    )
                 }
                 SidebarView::Filter => {
                     filter_sidebar::render_filter_sidebar(
@@ -590,6 +623,7 @@ fn render_popup_contents(
             paused_frames.as_deref(),
             expanded_rows,
             dark_mode,
+            &mut nav,
             ui,
         );
     });

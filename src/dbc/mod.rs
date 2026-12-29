@@ -67,7 +67,28 @@ impl DbcDatabase {
 
         let dbc =
             Dbc::try_from(content.as_ref()).map_err(|e| format!("DBC syntax error: {e:?}"))?;
+        self.load_dbc(dbc);
 
+        self.loaded_file_paths.push(path.to_path_buf());
+        self.loaded_file_path
+            .get_or_insert_with(|| path.to_path_buf());
+        self.loaded_file_name = Some(
+            self.loaded_file_paths
+                .iter()
+                .map(|loaded_path| {
+                    loaded_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| loaded_path.to_string_lossy().into_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+
+        Ok(true)
+    }
+
+    fn load_dbc(&mut self, dbc: Dbc) {
         let mut messages = Vec::new();
         for msg in dbc.messages() {
             let (raw_id, is_ext) = match *msg.id() {
@@ -96,23 +117,14 @@ impl DbcDatabase {
         for (key, name, signals) in messages {
             self.insert_message(key, name, signals);
         }
-        self.loaded_file_paths.push(path.to_path_buf());
-        self.loaded_file_path
-            .get_or_insert_with(|| path.to_path_buf());
-        self.loaded_file_name = Some(
-            self.loaded_file_paths
-                .iter()
-                .map(|loaded_path| {
-                    loaded_path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| loaded_path.to_string_lossy().into_owned())
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+    }
 
-        Ok(true)
+    #[cfg(test)]
+    pub(crate) fn from_text(content: &str) -> Result<Self, String> {
+        let dbc = Dbc::try_from(content).map_err(|e| format!("DBC syntax error: {e:?}"))?;
+        let mut database = Self::default();
+        database.load_dbc(dbc);
+        Ok(database)
     }
 
     fn insert_message(&mut self, key: (u32, bool), name: String, signals: Vec<DbcSignal>) {

@@ -198,7 +198,7 @@ pub(super) fn render_popup_toolbar(
             };
             if ui
                 .button(RichText::new(delta_label).monospace())
-                .on_hover_text("Click two frames to measure Δt. Click here to reset.")
+                .on_hover_text("Click two frames or press 1 then 2 / Enter to measure Δt.\nClick or press Esc to clear Δt.")
                 .clicked()
             {
                 filter.delta_t1 = None;

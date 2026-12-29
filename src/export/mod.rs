@@ -42,6 +42,47 @@ pub fn export_trace_frames(
     Ok(frames.len())
 }
 
+pub fn format_frame_csv_row(frame: &TraceFrame, dbc_can: &DbcDatabase) -> String {
+    let name = if frame.protocol == TraceProtocol::Can {
+        dbc_can
+            .lookup_name(frame.id, frame.is_extended)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let dir = if frame.is_rx { "Rx" } else { "Tx" };
+
+    format!(
+        "{:.6},{},{},{},{},{},{},{}",
+        frame.timestamp_sec,
+        if frame.protocol == TraceProtocol::Can && frame.is_fd {
+            "CAN-FD"
+        } else {
+            frame.protocol.label()
+        },
+        frame.channel,
+        dir,
+        frame.id_hex(),
+        name,
+        frame.data.len(),
+        frame.data_hex()
+    )
+}
+
+pub fn export_frame_csv(
+    path: &Path,
+    frame: &TraceFrame,
+    dbc_can: &DbcDatabase,
+) -> Result<usize, String> {
+    export_trace_frames(
+        path,
+        ExportFormat::Csv,
+        std::slice::from_ref(frame),
+        dbc_can,
+        dbc_can,
+    )
+}
+
 fn write_csv<W: Write>(
     w: &mut W,
     frames: &[TraceFrame],
@@ -56,30 +97,7 @@ fn write_csv<W: Write>(
 
     for f in frames {
         let dbc = if f.channel == 1 { dbc_can1 } else { dbc_can2 };
-        let name = if f.protocol == TraceProtocol::Can {
-            dbc.lookup_name(f.id, f.is_extended).unwrap_or("")
-        } else {
-            ""
-        };
-        let dir = if f.is_rx { "Rx" } else { "Tx" };
-
-        writeln!(
-            w,
-            "{:.6},{},{},{},{},{},{},{}",
-            f.timestamp_sec,
-            if f.protocol == TraceProtocol::Can && f.is_fd {
-                "CAN-FD"
-            } else {
-                f.protocol.label()
-            },
-            f.channel,
-            dir,
-            f.id_hex(),
-            name,
-            f.data.len(),
-            f.data_hex()
-        )
-        .map_err(|e| e.to_string())?;
+        writeln!(w, "{}", format_frame_csv_row(f, dbc)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

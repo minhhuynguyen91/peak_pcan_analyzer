@@ -109,7 +109,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     eframe::run_native(
         "PCAN-USB Pro FD Analysis",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))),
+        Box::new(move |cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            if fonts.font_data.contains_key("Hack") {
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push("Hack".to_owned());
+            }
+            fonts.font_data.insert(
+                "noto_emoji_full".to_owned(),
+                egui::FontData::from_static(include_bytes!("../assets/Noto_Emoji/static/NotoEmoji-Regular.ttf")).into(),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("noto_emoji_full".to_owned());
+
+            cc.egui_ctx.set_fonts(fonts);
+
+            Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))
+        }),
     )?;
     Ok(())
 }

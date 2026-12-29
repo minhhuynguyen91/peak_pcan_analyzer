@@ -58,9 +58,34 @@ pub(crate) struct GraphSeries {
     pub value_labels: Vec<(f64, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub message: String,
+    pub expires_at: Instant,
+    pub is_error: bool,
+}
+
+impl Toast {
+    pub fn new(message: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            message: message.into(),
+            expires_at: Instant::now() + Duration::from_millis(1500),
+            is_error,
+        }
+    }
+}
+
 pub struct TraceUiState {
     pub filter_can1: AnalysisFilter,
     pub filter_can2: AnalysisFilter,
+    pub focused_row_can1: Option<usize>,
+    pub focused_row_can2: Option<usize>,
+    pub auto_follow_can1: bool,
+    pub auto_follow_can2: bool,
+    pub focus_scroll_can1: Option<usize>,
+    pub focus_scroll_can2: Option<usize>,
+    pub toast_can1: Option<Toast>,
+    pub toast_can2: Option<Toast>,
     pub show_can1_window: bool,
     pub show_can2_window: bool,
     pub show_console_window: bool,
@@ -106,6 +131,14 @@ impl Default for TraceUiState {
             paused_can2: false,
             paused_frames_can1: None,
             paused_frames_can2: None,
+            focused_row_can1: None,
+            focused_row_can2: None,
+            auto_follow_can1: true,
+            auto_follow_can2: true,
+            focus_scroll_can1: None,
+            focus_scroll_can2: None,
+            toast_can1: None,
+            toast_can2: None,
             graph_windows: Vec::new(),
             next_graph_window_id: 1,
         }
