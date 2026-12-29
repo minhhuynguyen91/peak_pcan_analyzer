@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
 use crate::dbc::DbcDatabase;
+use crate::export::export_frame_csv;
 use crate::filter::{
-    AnalysisFilter, FilterGroup, TraceEventKind, TraceFrame, TraceProtocol,
+    AnalysisFilter, FilterGroup, InspectedFrame, TraceEventKind, TraceFrame, TraceProtocol,
 };
 use crate::ui::theme::AppColors;
+use crate::ui::Toast;
 
 pub(super) fn render_filter_sidebar(
     filter: &mut AnalysisFilter,
@@ -64,21 +67,25 @@ pub(super) fn render_inspector_sidebar(
     dbc: &DbcDatabase,
     ldf_db: &crate::ldf::LdfDatabase,
     dark_mode: bool,
+    toast: &mut Option<Toast>,
     ui: &mut egui::Ui,
 ) {
     egui::ScrollArea::vertical()
         .id_salt("trace_result_inspector")
         .show(ui, |ui| {
             ui.heading("Result Inspector");
+            render_toast(toast, dark_mode, ui);
             let Some(frame) = filter.inspected_frame.as_ref() else {
                 ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Click any message row to inspect its payload and signals.\nCtrl + Click two rows to measure Δt.")
-                            .color(AppColors::text_muted(dark_mode)),
-                    );
+                ui.label(
+                    RichText::new("Click any message row to inspect its payload and signals.\nCtrl + Click two rows to measure Δt.\nKeyboard: ↑/↓ select, 1/2 or Enter set Δt, Esc clears.")
+                        .color(AppColors::text_muted(dark_mode)),
+                );
                 return;
             };
 
+            render_action_bar(frame, dbc, ldf_db, toast, ui);
+            ui.separator();
             render_frame_metadata(frame, dbc, ldf_db, dark_mode, ui);
             ui.separator();
             render_payload(frame, dark_mode, ui);
@@ -89,6 +96,122 @@ pub(super) fn render_inspector_sidebar(
                 render_decoded_signals(frame, dbc, ldf_db, ui);
             }
         });
+}
+
+fn render_toast(toast: &mut Option<Toast>, dark_mode: bool, ui: &mut egui::Ui) {
+    let now = Instant::now();
+    let mut expired = false;
+    let mut active = None;
+
+    if let Some(current) = toast.as_ref() {
+        if now >= current.expires_at {
+            expired = true;
+        } else {
+            active = Some(current.clone());
+        }
+    }
+
+    if expired {
+        *toast = None;
+    }
+
+    let Some(active) = active else {
+        return;
+    };
+
+    let color = if active.is_error {
+        AppColors::stop_coral(dark_mode)
+    } else {
+        AppColors::pass_green(dark_mode)
+    };
+    ui.label(RichText::new(&active.message).color(color).strong());
+    ui.ctx()
+        .request_repaint_after((active.expires_at - now).min(Duration::from_millis(50)));
+}
+
+fn render_action_bar(
+    frame: &TraceFrame,
+    dbc: &DbcDatabase,
+    ldf_db: &crate::ldf::LdfDatabase,
+    toast: &mut Option<Toast>,
+    ui: &mut egui::Ui,
+) {
+    let snapshot = InspectedFrame::new(frame, dbc, ldf_db);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        if ui
+            .small_button("📋 Copy Payload")
+            .on_hover_text("Copy the raw payload as hex")
+            .clicked()
+        {
+            ui.ctx().copy_text(snapshot.to_hex_string());
+            *toast = Some(Toast::new("Copied payload!", false));
+        }
+        if ui
+            .small_button("🧾 Copy Frame")
+            .on_hover_text("Copy the full frame summary (Cmd+C when a row is focused)")
+            .clicked()
+        {
+            ui.ctx().copy_text(snapshot.to_summary_text());
+            *toast = Some(Toast::new("Copied frame!", false));
+        }
+        if ui
+            .small_button("🧾 Copy JSON")
+            .on_hover_text("Copy the frame as JSON")
+            .clicked()
+        {
+            ui.ctx().copy_text(snapshot.to_json_string());
+            *toast = Some(Toast::new("Copied JSON!", false));
+        }
+        if ui
+            .small_button("💾 Export Frame...")
+            .on_hover_text("Export this frame as CSV or JSON")
+            .clicked()
+        {
+            export_frame(frame, dbc, ldf_db, toast, ui);
+        }
+    });
+}
+
+fn export_frame(
+    frame: &TraceFrame,
+    dbc: &DbcDatabase,
+    ldf_db: &crate::ldf::LdfDatabase,
+    toast: &mut Option<Toast>,
+    ui: &mut egui::Ui,
+) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(default_frame_name(frame))
+        .add_filter("CSV Spreadsheet", &["csv"])
+        .add_filter("JSON Data", &["json"])
+        .save_file()
+    else {
+        return;
+    };
+
+    let snapshot = InspectedFrame::new(frame, dbc, ldf_db);
+    let result = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("json") => {
+            std::fs::write(&path, snapshot.to_json_string()).map_err(|error| error.to_string())
+        }
+        _ => export_frame_csv(&path, frame, dbc).map(|_| ()),
+    };
+
+    *toast = Some(match result {
+        Ok(()) => Toast::new("Frame exported!", false),
+        Err(error) => Toast::new(format!("Export failed: {error}"), true),
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(1600));
+}
+
+fn default_frame_name(frame: &TraceFrame) -> String {
+    let id = if frame.kind == TraceEventKind::CanError {
+        "error".to_string()
+    } else {
+        frame.id_hex().trim_start_matches("0x").to_string()
+    };
+    format!("frame_{id}_{}.csv", frame.timestamp_sec)
 }
 
 fn render_frame_metadata(
