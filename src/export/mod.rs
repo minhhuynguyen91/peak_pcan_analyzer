@@ -1,3 +1,4 @@
+pub mod blf;
 pub mod uds_report;
 
 use std::fs::File;
@@ -9,6 +10,7 @@ use crate::filter::{TraceFrame, TraceProtocol, TraceEventKind};
 pub enum ExportFormat {
     Csv,
     Asc,
+    Blf,
 }
 
 pub fn export_trace_frames(
@@ -24,8 +26,13 @@ pub fn export_trace_frames(
             .any(|frame| frame.protocol == TraceProtocol::Lin)
     {
         return Err(
-            "ASC export supports CAN frames only; use CSV to export LIN captures.".to_string(),
+            "ASC export supports CAN frames only; use CSV or BLF to export LIN captures."
+                .to_string(),
         );
+    }
+
+    if matches!(&format, ExportFormat::Blf) {
+        return blf::export_blf(path, frames);
     }
 
     let file = File::create(path).map_err(|e| format!("Failed to create export file: {e}"))?;
@@ -34,6 +41,7 @@ pub fn export_trace_frames(
     match format {
         ExportFormat::Csv => write_csv(&mut writer, frames, dbc_can1, dbc_can2)?,
         ExportFormat::Asc => write_asc(&mut writer, frames, dbc_can1, dbc_can2)?,
+        ExportFormat::Blf => unreachable!(),
     }
 
     writer

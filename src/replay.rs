@@ -1,21 +1,56 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
-use crate::filter::TraceFrame;
+use autors_blf::objects::{
+    BlfObject, CanErrorExtFlags, CanFd64Flags, CanFdFlags, CanFlags, dlc_to_length,
+};
+use autors_blf::BlfReader;
+
+use crate::filter::{CanErrorDetail, TraceEventKind, TraceFrame, TraceProtocol};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayFrame {
     pub timestamp_s: f64,
     pub channel: u8,
+    pub protocol: TraceProtocol,
+    pub kind: TraceEventKind,
     pub id: u32,
     pub is_extended: bool,
     pub is_fd: bool,
     pub is_rx: bool,
     pub dlc: u8,
     pub data: Vec<u8>,
+    pub error_detail: Option<CanErrorDetail>,
 }
 
 impl ReplayFrame {
     pub fn to_trace_frame(&self) -> TraceFrame {
+        if self.kind == TraceEventKind::CanError {
+            return TraceFrame::new_error(
+                self.timestamp_s,
+                self.channel,
+                self.is_rx,
+                self.error_detail.clone().unwrap_or_else(|| CanErrorDetail {
+                    ecc: String::new(),
+                    code: "CAN Error Frame".to_string(),
+                    position: String::new(),
+                    related_id: None,
+                    related_dlc: None,
+                    related_data: None,
+                }),
+            );
+        }
+        if self.protocol == TraceProtocol::Lin {
+            let mut frame = TraceFrame::new_lin_frame(
+                self.timestamp_s,
+                self.channel,
+                self.id,
+                self.data.clone(),
+            );
+            frame.is_rx = self.is_rx;
+            return frame;
+        }
         TraceFrame::new_can_frame(
             self.timestamp_s,
             self.channel,
@@ -56,13 +91,247 @@ impl ParseReport {
 }
 
 pub fn load_trace_file(path: &Path) -> Result<ParseReport, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("Failed to read trace file {}: {error}", path.display()))?;
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("blf") {
+        return load_blf(path);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("Failed to read trace file {}: {error}", path.display()))?;
     parse_trace_text(&text, extension)
+}
+
+pub fn load_blf(path: &Path) -> Result<ParseReport, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("Failed to open BLF file {}: {error}", path.display()))?;
+    let reader = BlfReader::new(BufReader::new(file))
+        .map_err(|error| format!("Failed to read BLF header {}: {error}", path.display()))?;
+
+    let mut report = ParseReport::default();
+    for (idx, item) in reader.enumerate() {
+        report.lines += 1;
+        let obj = match item {
+            Ok(obj) => obj,
+            Err(error) => {
+                report.warn(idx + 1, format!("BLF parse error: {error}"));
+                break;
+            }
+        };
+
+        if let Some(frame) = blf_object_to_replay_frame(obj) {
+            report.frames.push(frame);
+        }
+    }
+    report.normalize_timestamps();
+    Ok(report)
+}
+
+fn blf_object_to_replay_frame(obj: BlfObject) -> Option<ReplayFrame> {
+    const CAN_EXT_ID_FLAG: u32 = 0x8000_0000;
+    const CAN_ID_MASK: u32 = 0x1FFF_FFFF;
+
+    let normalize_channel = |ch: u16| -> u8 { u8::try_from(ch).unwrap_or(1).max(1) };
+    let decode_can_id = |raw_id: u32| -> (u32, bool) {
+        let id = raw_id & CAN_ID_MASK;
+        let is_extended = (raw_id & CAN_EXT_ID_FLAG) != 0 || id > 0x7FF;
+        (id, is_extended)
+    };
+
+    match obj {
+        BlfObject::CanMessage(msg) => {
+            let (id, is_extended) = decode_can_id(msg.id);
+            let is_rx = !msg.flags.contains(CanFlags::TX);
+            let is_rtr = msg.flags.contains(CanFlags::RTR);
+            let len = (msg.dlc as usize).min(msg.data.len());
+            let data = if is_rtr {
+                Vec::new()
+            } else {
+                msg.data[..len].to_vec()
+            };
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(msg.channel),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::Frame,
+                id,
+                is_extended,
+                is_fd: false,
+                is_rx,
+                dlc: msg.dlc,
+                data,
+                error_detail: None,
+            })
+        }
+        BlfObject::CanMessage2(msg) => {
+            let (id, is_extended) = decode_can_id(msg.id);
+            let is_rx = !msg.flags.contains(CanFlags::TX);
+            let is_rtr = msg.flags.contains(CanFlags::RTR);
+            let len = (msg.dlc as usize).min(msg.data.len());
+            let data = if is_rtr {
+                Vec::new()
+            } else {
+                msg.data[..len].to_vec()
+            };
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(msg.channel),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::Frame,
+                id,
+                is_extended,
+                is_fd: false,
+                is_rx,
+                dlc: msg.dlc,
+                data,
+                error_detail: None,
+            })
+        }
+        BlfObject::CanFdMessage(msg) => {
+            let (id, is_extended) = decode_can_id(msg.id);
+            let is_rx = !msg.flags.contains(CanFlags::TX);
+            let len = if msg.valid_data_bytes > 0 {
+                (msg.valid_data_bytes as usize).min(msg.data.len())
+            } else {
+                dlc_to_length(msg.dlc).min(msg.data.len())
+            };
+            let is_fd = msg.fd_flags.contains(CanFdFlags::EDL) || len > 8;
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(msg.channel),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::Frame,
+                id,
+                is_extended,
+                is_fd,
+                is_rx,
+                dlc: msg.dlc,
+                data: msg.data[..len].to_vec(),
+                error_detail: None,
+            })
+        }
+        BlfObject::CanFdMessage64(msg) => {
+            let (id, is_extended) = decode_can_id(msg.id);
+            let is_rx = msg.dir == 0;
+            let is_fd = msg.fd_flags.contains(CanFd64Flags::EDL) || msg.data.len() > 8;
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(u16::from(msg.channel)),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::Frame,
+                id,
+                is_extended,
+                is_fd,
+                is_rx,
+                dlc: msg.dlc,
+                data: msg.data,
+                error_detail: None,
+            })
+        }
+        BlfObject::CanError(err) => Some(ReplayFrame {
+            timestamp_s: err.header.timestamp_seconds(),
+            channel: normalize_channel(err.channel),
+            protocol: TraceProtocol::Can,
+            kind: TraceEventKind::CanError,
+            id: 0,
+            is_extended: false,
+            is_fd: false,
+            is_rx: true,
+            dlc: 0,
+            data: Vec::new(),
+            error_detail: Some(CanErrorDetail {
+                ecc: String::new(),
+                code: "CAN Error Frame".to_string(),
+                position: String::new(),
+                related_id: None,
+                related_dlc: None,
+                related_data: None,
+            }),
+        }),
+        BlfObject::CanErrorExt(err) => {
+            let related_id = (err.id != 0).then_some(err.id & CAN_ID_MASK);
+            let is_rx_err = err.flags.contains(CanErrorExtFlags::RX)
+                || err.flags.contains(CanErrorExtFlags::RX_ERROR)
+                || !err.flags.contains(CanErrorExtFlags::TX_ERROR);
+            Some(ReplayFrame {
+                timestamp_s: err.header.timestamp_seconds(),
+                channel: normalize_channel(err.channel),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::CanError,
+                id: related_id.unwrap_or(0),
+                is_extended: false,
+                is_fd: false,
+                is_rx: is_rx_err,
+                dlc: err.dlc,
+                data: err.data.clone(),
+                error_detail: Some(CanErrorDetail {
+                    ecc: format!("0x{:02X}", err.ecc.0),
+                    code: format!("CAN Error (0x{:04X})", err.flags.0),
+                    position: err.position.to_string(),
+                    related_id,
+                    related_dlc: (err.dlc > 0).then_some(err.dlc as usize),
+                    related_data: (!err.data.is_empty()).then_some(err.data),
+                }),
+            })
+        }
+        BlfObject::CanFdError64(err) => {
+            let related_id = (err.id != 0).then_some(err.id & CAN_ID_MASK);
+            Some(ReplayFrame {
+                timestamp_s: err.header.timestamp_seconds(),
+                channel: normalize_channel(u16::from(err.channel)),
+                protocol: TraceProtocol::Can,
+                kind: TraceEventKind::CanError,
+                id: related_id.unwrap_or(0),
+                is_extended: false,
+                is_fd: true,
+                is_rx: true,
+                dlc: err.dlc,
+                data: err.data.clone(),
+                error_detail: Some(CanErrorDetail {
+                    ecc: format!("0x{:02X}", err.ecc),
+                    code: format!("CAN FD Error (0x{:04X})", err.flags),
+                    position: err.error_position.to_string(),
+                    related_id,
+                    related_dlc: (err.dlc > 0).then_some(err.dlc as usize),
+                    related_data: (!err.data.is_empty()).then_some(err.data),
+                }),
+            })
+        }
+        BlfObject::LinMessage(msg) => {
+            let len = (msg.dlc as usize).min(msg.data.len());
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(msg.channel),
+                protocol: TraceProtocol::Lin,
+                kind: TraceEventKind::Frame,
+                id: u32::from(msg.id & 0x3F),
+                is_extended: false,
+                is_fd: false,
+                is_rx: msg.dir == 0,
+                dlc: msg.dlc,
+                data: msg.data[..len].to_vec(),
+                error_detail: None,
+            })
+        }
+        BlfObject::LinMessage2(msg) => {
+            let len = (msg.dlc as usize).min(msg.data.len());
+            Some(ReplayFrame {
+                timestamp_s: msg.header.timestamp_seconds(),
+                channel: normalize_channel(msg.channel),
+                protocol: TraceProtocol::Lin,
+                kind: TraceEventKind::Frame,
+                id: u32::from(msg.id & 0x3F),
+                is_extended: false,
+                is_fd: false,
+                is_rx: msg.dir == 0,
+                dlc: msg.dlc,
+                data: msg.data[..len].to_vec(),
+                error_detail: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 pub fn parse_trace_text(text: &str, extension: &str) -> Result<ParseReport, String> {
@@ -181,12 +450,15 @@ fn parse_asc_classic(fields: &[&str], timestamp_s: f64, base: u32) -> Result<Rep
     Ok(ReplayFrame {
         timestamp_s,
         channel,
+        protocol: TraceProtocol::Can,
+        kind: TraceEventKind::Frame,
         id,
         is_extended,
         is_fd: false,
         is_rx,
         dlc,
         data,
+        error_detail: None,
     })
 }
 
@@ -244,12 +516,15 @@ fn parse_asc_fd(fields: &[&str], timestamp_s: f64, base: u32) -> Result<ReplayFr
         let frame = ReplayFrame {
             timestamp_s,
             channel,
+            protocol: TraceProtocol::Can,
+            kind: TraceEventKind::Frame,
             id,
             is_extended: is_extended || id > 0x7FF,
             is_fd: true,
             is_rx,
             dlc,
             data,
+            error_detail: None,
         };
 
         // Some exports include an extra flag before BRS/ESI. Prefer the layout
@@ -322,12 +597,15 @@ fn parse_csv_frame(fields: &[&str]) -> Result<ReplayFrame, String> {
     Ok(ReplayFrame {
         timestamp_s,
         channel,
+        protocol: TraceProtocol::Can,
+        kind: TraceEventKind::Frame,
         id,
         is_extended: id_extended || id > 0x7FF,
         is_fd,
         is_rx,
         dlc,
         data: data.into_iter().take(dlc as usize).collect(),
+        error_detail: None,
     })
 }
 

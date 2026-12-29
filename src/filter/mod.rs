@@ -34,7 +34,7 @@ impl TraceProtocol {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanErrorDetail {
     pub ecc: String,
     pub code: String,

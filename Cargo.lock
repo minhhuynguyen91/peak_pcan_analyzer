@@ -525,6 +525,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "autors-blf"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c3d55570d292a8d67bed2f15538ea03b2d37bd81545af290b681ea1884695bb"
+dependencies = [
+ "autors-can",
+ "autors-lin",
+ "flate2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "autors-can"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a55cebea0ff6b47f489e90a0c4cc323e054eed14e7cc4239c8ccf3dca87da952"
+dependencies = [
+ "async-trait",
+ "autors-native",
+ "autors-runtime",
+ "indexmap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "autors-lin"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0cfe97bf86c8f3a5ea48e9d777a71433b96921938d7d33ccb2e494d1c50ebd8"
+dependencies = [
+ "async-trait",
+ "autors-native",
+ "autors-runtime",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "autors-native"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd053e6c857a748cd3d9a964ba149f9d907d6780a30dfeae0c0079b8e7e81ae2"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "autors-runtime"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05a6b528c9a0298473e3abc61d829605860618ccedd38cca496fc006e3a9c73d"
+
+[[package]]
 name = "axum"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3286,6 +3339,7 @@ dependencies = [
  "aes",
  "anyhow",
  "automotive",
+ "autors-blf",
  "axum",
  "can-dbc",
  "cbc",

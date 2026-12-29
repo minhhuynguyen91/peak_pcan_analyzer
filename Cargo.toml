@@ -26,6 +26,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 cmac = "0.7"
 sha2 = "0.10"
 hmac = "0.12"
+autors-blf = "0.1"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 automotive = { version = "0.5", features = ["peak"] }

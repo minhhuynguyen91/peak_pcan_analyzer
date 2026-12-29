@@ -427,7 +427,7 @@ fn render_status_badge(app: &PcanProFdApp, ui: &mut egui::Ui, is_running: bool) 
 
 fn open_offline_trace(app: &mut PcanProFdApp) {
     let Some(path) = rfd::FileDialog::new()
-        .add_filter("CAN Trace", &["asc", "csv"])
+        .add_filter("Trace Files", &["asc", "csv", "blf"])
         .pick_file()
     else {
         return;

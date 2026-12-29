@@ -352,11 +352,13 @@ fn pick_export_path(default_file_name: &str) -> Option<(PathBuf, ExportFormat)> 
     let path = rfd::FileDialog::new()
         .set_file_name(default_file_name)
         .add_filter("Vector ASC Log", &["asc"])
+        .add_filter("Vector BLF Log", &["blf"])
         .add_filter("CSV Spreadsheet", &["csv"])
         .save_file()?;
 
     let format = match path.extension().and_then(|e| e.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("csv") => ExportFormat::Csv,
+        Some(ext) if ext.eq_ignore_ascii_case("blf") => ExportFormat::Blf,
         _ => ExportFormat::Asc,
     };
 
