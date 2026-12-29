@@ -980,6 +980,24 @@ impl TestRunHandle {
         }
     }
 
+    pub fn restore(
+        &self,
+        restored_results: Vec<UdsTestResult>,
+        restored_current: Option<UdsTestStep>,
+        restored_error: Option<String>,
+    ) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Ok(mut results) = self.results.lock() {
+            *results = restored_results;
+        }
+        if let Ok(mut current) = self.current.lock() {
+            *current = restored_current;
+        }
+        if let Ok(mut error) = self.error.lock() {
+            *error = restored_error;
+        }
+    }
+
     pub fn snapshot_results(&self) -> Vec<UdsTestResult> {
         self.results.lock().map(|results| results.clone()).unwrap_or_default()
     }

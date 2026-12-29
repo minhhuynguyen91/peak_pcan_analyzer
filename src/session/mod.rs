@@ -1,15 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cdd::uds_test::{TestStepStatus, UdsTestResult, UdsTestStep};
+use crate::cdd::uds_test::{TestStepStatus, TestSuiteRunMode, UdsTestResult, UdsTestStep};
 use crate::cdd::CddDatabase;
 use crate::filter::AnalysisFilter;
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
+use crate::script_engine::{ScriptController, ScriptEntry};
 use crate::state::{
-    parse_hex_bytes, ChannelProtocol, LinMode, SecurityProviderType, TesterPresentConfig,
-    UdsAddressing, UdsServiceEntry,
+    parse_hex_bytes, ChannelDiagnosticsState, ChannelProtocol, LinMode, SecurityProviderType,
+    TesterPresentConfig, UdsAddressing, UdsServiceEntry,
 };
 use crate::tx_generator::{ChannelTxList, TxMessageEntry};
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp, PlotStyle};
@@ -32,7 +34,187 @@ pub struct CustomCddServiceConfig {
     pub description: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScriptSnapshot {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub code: String,
+    #[serde(default = "default_script_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub is_running: bool,
+}
+
+fn default_script_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptControllerSnapshot {
+    #[serde(default)]
+    pub scripts: Vec<ScriptSnapshot>,
+    #[serde(default)]
+    pub active_idx: usize,
+    #[serde(default)]
+    pub next_untitled_idx: usize,
+    #[serde(default)]
+    pub show_window: bool,
+    #[serde(default)]
+    pub show_help_window: bool,
+}
+
+impl ScriptControllerSnapshot {
+    pub fn from_controller(controller: &ScriptController) -> Self {
+        Self {
+            scripts: controller
+                .scripts
+                .iter()
+                .map(|script| ScriptSnapshot {
+                    name: script.name.clone(),
+                    path: script.path.clone(),
+                    code: script.code.clone(),
+                    enabled: script.enabled.load(Ordering::Relaxed),
+                    last_status: script
+                        .last_status
+                        .lock()
+                        .map(|status| status.clone())
+                        .unwrap_or_default(),
+                    is_running: script.is_running.load(Ordering::Relaxed),
+                })
+                .collect(),
+            active_idx: controller.active_idx,
+            next_untitled_idx: controller.next_untitled_idx,
+            show_window: controller.show_window,
+            show_help_window: controller.show_help_window,
+        }
+    }
+
+    pub fn apply_to_controller(&self, controller: &mut ScriptController) {
+        if self.scripts.is_empty() {
+            *controller = ScriptController::default();
+            controller.show_window = self.show_window;
+            controller.show_help_window = self.show_help_window;
+            return;
+        }
+
+        for script in &controller.scripts {
+            if script.is_running.load(Ordering::Relaxed) {
+                script.stop();
+            }
+        }
+
+        controller.scripts = self
+            .scripts
+            .iter()
+            .map(|script| {
+                let entry = ScriptEntry::new(
+                    script.name.clone(),
+                    script.path.clone(),
+                    script.code.clone(),
+                );
+                entry.enabled.store(script.enabled, Ordering::Relaxed);
+                if let Ok(mut status) = entry.last_status.lock() {
+                    *status = if script.last_status.is_empty() {
+                        "Idle".to_string()
+                    } else {
+                        script.last_status.clone()
+                    };
+                }
+                entry
+            })
+            .collect();
+        controller.active_idx = self.active_idx.min(controller.scripts.len() - 1);
+        let next_untitled_idx = controller.scripts.len() + 1;
+        controller.next_untitled_idx = if self.next_untitled_idx == 0 {
+            next_untitled_idx
+        } else {
+            self.next_untitled_idx.max(next_untitled_idx)
+        };
+        controller.show_window = self.show_window;
+        controller.show_help_window = self.show_help_window;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TestSuiteSnapshot {
+    #[serde(default)]
+    pub queue: Vec<UdsTestStep>,
+    #[serde(default)]
+    pub results: Vec<UdsTestResult>,
+    #[serde(default)]
+    pub selected_row: Option<usize>,
+    #[serde(default)]
+    pub run_mode: TestSuiteRunMode,
+    #[serde(default)]
+    pub fill_auto_template: String,
+    #[serde(default)]
+    pub seq_editor_step_id: Option<u64>,
+    #[serde(default)]
+    pub show_help: bool,
+    #[serde(default)]
+    pub search: String,
+    #[serde(default)]
+    pub run_error: String,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
+    pub current_step: Option<UdsTestStep>,
+}
+
+impl TestSuiteSnapshot {
+    pub fn from_channel(state: &ChannelDiagnosticsState) -> Self {
+        let results = if state.test_run.is_running() {
+            state.test_run.snapshot_results()
+        } else {
+            state.test_results.clone()
+        };
+        Self {
+            queue: state.test_queue.clone(),
+            results,
+            selected_row: state.test_suite_selected_row,
+            run_mode: state.test_suite_run_mode,
+            fill_auto_template: state.test_suite_fill_auto_template.clone(),
+            seq_editor_step_id: state.test_suite_seq_editor_step_id,
+            show_help: state.test_suite_show_help,
+            search: state.test_suite_search.clone(),
+            run_error: state.test_run_error.clone(),
+            is_running: state.test_run.is_running(),
+            current_step: state.test_run.current_step(),
+        }
+    }
+
+    pub fn apply_to_channel(&self, state: &mut ChannelDiagnosticsState) {
+        state.test_queue = self.queue.clone();
+        state.test_results = self.results.clone();
+        state.test_suite_selected_row = self
+            .selected_row
+            .filter(|row| *row < state.test_queue.len());
+        state.test_suite_run_mode = self.run_mode;
+        state.test_suite_fill_auto_template = self.fill_auto_template.clone();
+        state.test_suite_seq_editor_step_id = self
+            .seq_editor_step_id
+            .filter(|id| state.test_queue.iter().any(|step| step.id == *id));
+        state.test_suite_show_help = self.show_help;
+        state.test_suite_search = self.search.clone();
+        state.test_run_error = self.run_error.clone();
+        if state.test_run.is_running() {
+            state.test_run.request_stop();
+        }
+        state.test_run.restore(
+            self.results.clone(),
+            self.current_step.clone(),
+            if self.run_error.is_empty() {
+                None
+            } else {
+                Some(self.run_error.clone())
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub version: u32,
     pub can1_enabled: bool,
@@ -102,6 +284,12 @@ pub struct SessionConfig {
     #[serde(default)]
     pub uds_test_results_can2: Vec<UdsTestResult>,
     #[serde(default)]
+    pub script_state: Option<ScriptControllerSnapshot>,
+    #[serde(default)]
+    pub uds_test_suite_can1: Option<TestSuiteSnapshot>,
+    #[serde(default)]
+    pub uds_test_suite_can2: Option<TestSuiteSnapshot>,
+    #[serde(default)]
     pub custom_cdd_services_can1: Vec<CustomCddServiceConfig>,
     #[serde(default)]
     pub custom_cdd_services_can2: Vec<CustomCddServiceConfig>,
@@ -146,13 +334,14 @@ impl SessionConfig {
         let lin_list = app.stats.lin_list.lock().unwrap().clone();
         let diagnostics = app.stats.diagnostics.lock().unwrap();
         let script = app.script.lock().unwrap();
-        let script_paths: Vec<PathBuf> = script
+        let script_state = ScriptControllerSnapshot::from_controller(&script);
+        let script_paths: Vec<PathBuf> = script_state
             .scripts
             .iter()
             .filter_map(|s| s.path.clone())
             .collect();
         let active_script_path = script.active_script().and_then(|s| s.path.clone());
-        let show_script_window = script.show_window;
+        let show_script_window = script_state.show_window;
 
         Self {
             version: 1,
@@ -252,6 +441,9 @@ impl SessionConfig {
                 .channel_state(2)
                 .map(|state| state.test_results.clone())
                 .unwrap_or_default(),
+            script_state: Some(script_state),
+            uds_test_suite_can1: Some(test_suite_snapshot(diagnostics.channel_state(1))),
+            uds_test_suite_can2: Some(test_suite_snapshot(diagnostics.channel_state(2))),
             dbc_can1_paths: ui_guard.dbc_can1.loaded_file_paths.clone(),
             dbc_can2_paths: ui_guard.dbc_can2.loaded_file_paths.clone(),
             ldf_can1_path: ui_guard.ldf_can1.loaded_file_paths.first().cloned(),
@@ -315,6 +507,9 @@ impl SessionConfig {
         let uds_test_results_can1 = self.uds_test_results_can1.clone();
         let uds_test_queue_can2 = self.uds_test_queue_can2.clone();
         let uds_test_results_can2 = self.uds_test_results_can2.clone();
+        let script_state = self.script_state.clone();
+        let uds_test_suite_can1 = self.uds_test_suite_can1.clone();
+        let uds_test_suite_can2 = self.uds_test_suite_can2.clone();
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -459,8 +654,12 @@ impl SessionConfig {
             state.dll_options = dll_options_can1;
             state.security_level = security_level_can1;
             state.security_provider_type = security_provider_type_can1;
-            state.test_queue = uds_test_queue_can1.clone();
-            state.test_results = uds_test_results_can1.clone();
+            restore_test_suite(
+                state,
+                uds_test_suite_can1.clone(),
+                uds_test_queue_can1.clone(),
+                uds_test_results_can1.clone(),
+            );
         }
         if let Some(state) = diagnostics.channel_state_mut(2) {
             state.uds_addressing = uds_addressing_can2;
@@ -470,8 +669,12 @@ impl SessionConfig {
             state.dll_options = dll_options_can2;
             state.security_level = security_level_can2;
             state.security_provider_type = security_provider_type_can2;
-            state.test_queue = uds_test_queue_can2.clone();
-            state.test_results = uds_test_results_can2.clone();
+            restore_test_suite(
+                state,
+                uds_test_suite_can2.clone(),
+                uds_test_queue_can2.clone(),
+                uds_test_results_can2.clone(),
+            );
         }
         drop(diagnostics);
 
@@ -479,16 +682,20 @@ impl SessionConfig {
             .script
             .lock()
             .map_err(|_| "Script controller lock is poisoned".to_string())?;
-        script.show_window = self.show_script_window;
-        if !self.script_paths.is_empty() {
-            script.load_from_paths(self.script_paths);
-            if let Some(active_path) = self.active_script_path {
-                if let Some(idx) = script
-                    .scripts
-                    .iter()
-                    .position(|s| s.path.as_ref() == Some(&active_path))
-                {
-                    script.active_idx = idx;
+        if let Some(state) = &script_state {
+            state.apply_to_controller(&mut script);
+        } else {
+            script.show_window = self.show_script_window;
+            if !self.script_paths.is_empty() {
+                script.load_from_paths(self.script_paths);
+                if let Some(active_path) = self.active_script_path {
+                    if let Some(idx) = script
+                        .scripts
+                        .iter()
+                        .position(|s| s.path.as_ref() == Some(&active_path))
+                    {
+                        script.active_idx = idx;
+                    }
                 }
             }
         }
@@ -586,6 +793,27 @@ fn restore_channel_cdd(
             .map(|first| first.request_hex.clone())
             .unwrap_or_default();
     }
+}
+
+fn test_suite_snapshot(state: Option<&ChannelDiagnosticsState>) -> TestSuiteSnapshot {
+    state
+        .map(TestSuiteSnapshot::from_channel)
+        .unwrap_or_default()
+}
+
+fn restore_test_suite(
+    state: &mut ChannelDiagnosticsState,
+    snapshot: Option<TestSuiteSnapshot>,
+    queue: Vec<UdsTestStep>,
+    results: Vec<UdsTestResult>,
+) {
+    let snapshot = snapshot.unwrap_or_else(|| TestSuiteSnapshot {
+        queue,
+        results,
+        fill_auto_template: state.test_suite_fill_auto_template.clone(),
+        ..Default::default()
+    });
+    snapshot.apply_to_channel(state);
 }
 
 #[cfg(test)]
@@ -721,6 +949,72 @@ mod tests {
             ],
             active_script_path: Some(PathBuf::from("/tmp/scripts/two.py")),
             show_script_window: true,
+            script_state: Some(ScriptControllerSnapshot {
+                scripts: vec![
+                    ScriptSnapshot {
+                        name: "gateway_test.py".to_string(),
+                        path: None,
+                        code: "print('default script')".to_string(),
+                        enabled: true,
+                        last_status: "Idle".to_string(),
+                        is_running: false,
+                    },
+                    ScriptSnapshot {
+                        name: "unsaved_test.py".to_string(),
+                        path: None,
+                        code: "sleep_ms(100)".to_string(),
+                        enabled: false,
+                        last_status: "Stopped".to_string(),
+                        is_running: false,
+                    },
+                ],
+                active_idx: 1,
+                next_untitled_idx: 3,
+                show_window: true,
+                show_help_window: true,
+            }),
+            uds_test_suite_can1: Some(TestSuiteSnapshot {
+                queue: vec![{
+                    let mut step = UdsTestStep::new(
+                        "Read VIN",
+                        0x22,
+                        None,
+                        Some(0xF190),
+                        "22 F1 90".to_string(),
+                        true,
+                    );
+                    step.id = 7;
+                    step.custom_sequence = vec!["10 03".to_string()];
+                    step.expected_nrc = Some(0x13);
+                    step
+                }],
+                results: vec![UdsTestResult {
+                    step: UdsTestStep::new(
+                        "Read VIN",
+                        0x22,
+                        None,
+                        Some(0xF190),
+                        "22 F1 90".to_string(),
+                        true,
+                    ),
+                    timestamp: "2026-12-29 12:00:00.000".to_string(),
+                    duration_ms: 12.5,
+                    tx_pdu: vec![0x22, 0xF1, 0x90],
+                    rx_pdu: Some(vec![0x62, 0xF1, 0x90, 0x01]),
+                    status: TestStepStatus::Pass,
+                    decoded_signals: vec![("DID".to_string(), "0xF190".to_string())],
+                }],
+                selected_row: Some(0),
+                run_mode: TestSuiteRunMode::QueueOnly,
+                fill_auto_template: "10 03; 27 01".to_string(),
+                seq_editor_step_id: Some(7),
+                show_help: true,
+                search: "VIN".to_string(),
+                run_error: String::new(),
+                is_running: false,
+                current_step: None,
+            }),
+            uds_test_suite_can2: None,
             graph_windows: vec![GraphWindowConfig {
                 title: "Powertrain".to_string(),
                 signals: vec![GraphSignalSelection {
@@ -775,6 +1069,9 @@ mod tests {
             cfg.security_provider_type_can2
         );
         assert_eq!(loaded.graph_windows, cfg.graph_windows);
+        assert_eq!(loaded.script_state, cfg.script_state);
+        assert_eq!(loaded.uds_test_suite_can1, cfg.uds_test_suite_can1);
+        assert_eq!(loaded.uds_test_suite_can2, cfg.uds_test_suite_can2);
         assert_eq!(loaded.can1_protocol, cfg.can1_protocol);
         assert_eq!(loaded.can2_protocol, cfg.can2_protocol);
         assert_eq!(loaded.lin1_bitrate, cfg.lin1_bitrate);
@@ -867,6 +1164,207 @@ mod tests {
         assert_eq!(loaded.seed_key_dll_path_can1, Some(PathBuf::from("/tmp/SeedKey.dll")));
         assert!(loaded.tester_present_can1.enabled);
         assert_eq!(loaded.tester_present_can1.interval_ms, 2_000);
+    }
+
+    #[test]
+    fn captures_and_restores_script_engine_and_test_suite_state() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let mut controller = crate::script_engine::ScriptController::default();
+        controller.show_help_window = true;
+        let unsaved_idx = controller.add_new_script();
+        {
+            let entry = &mut controller.scripts[unsaved_idx];
+            entry.code = "print('unsaved script')".to_string();
+            entry
+                .enabled
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            entry
+                .is_running
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            *entry.last_status.lock().unwrap() = "Running unsaved script".to_string();
+        }
+        let app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(controller)),
+        );
+
+        let step = {
+            let mut step = UdsTestStep::new(
+                "Routine Control",
+                0x31,
+                Some(0x01),
+                Some(0xFF00),
+                "31 01 FF 00 AA BB".to_string(),
+                true,
+            );
+            step.id = 42;
+            step.custom_sequence = vec!["10 03".to_string(), "27 01".to_string()];
+            step
+        };
+        let result = UdsTestResult {
+            step: step.clone(),
+            timestamp: "2026-12-29 12:05:00.000".to_string(),
+            duration_ms: 33.25,
+            tx_pdu: vec![0x31, 0x01, 0xFF, 0x00, 0xAA, 0xBB],
+            rx_pdu: Some(vec![0x71, 0x01, 0xFF, 0x00, 0x00]),
+            status: TestStepStatus::Pass,
+            decoded_signals: vec![("RoutineID".to_string(), "0xFF00".to_string())],
+        };
+
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            let state = diagnostics.channel_state_mut(1).unwrap();
+            state.test_queue = vec![step.clone()];
+            state.test_results = vec![result.clone()];
+            state.test_suite_selected_row = Some(0);
+            state.test_suite_run_mode = TestSuiteRunMode::PossibleNrcsOnly;
+            state.test_suite_fill_auto_template = "10 03; 27 03".to_string();
+            state.test_suite_seq_editor_step_id = Some(step.id);
+            state.test_suite_show_help = true;
+            state.test_suite_search = "routine".to_string();
+            state.test_run_error = "previous failure".to_string();
+            *state.test_run.current.lock().unwrap() = Some(step.clone());
+        }
+
+        let cfg = SessionConfig::from_app(&app);
+        let script_state = cfg.script_state.as_ref().unwrap();
+        assert_eq!(script_state.scripts.len(), 2);
+        assert_eq!(script_state.active_idx, 1);
+        assert_eq!(script_state.scripts[1].name, "script_1.py");
+        assert_eq!(script_state.scripts[1].code, "print('unsaved script')");
+        assert!(!script_state.scripts[1].enabled);
+        assert_eq!(script_state.scripts[1].last_status, "Running unsaved script");
+        assert!(script_state.scripts[1].is_running);
+        assert!(script_state.show_help_window);
+
+        let suite = cfg.uds_test_suite_can1.as_ref().unwrap();
+        assert_eq!(suite.queue, vec![step.clone()]);
+        assert_eq!(suite.results, vec![result.clone()]);
+        assert_eq!(suite.selected_row, Some(0));
+        assert_eq!(suite.run_mode, TestSuiteRunMode::PossibleNrcsOnly);
+        assert_eq!(suite.fill_auto_template, "10 03; 27 03");
+        assert_eq!(suite.seq_editor_step_id, Some(step.id));
+        assert!(suite.show_help);
+        assert_eq!(suite.search, "routine");
+        assert_eq!(suite.run_error, "previous failure");
+        assert_eq!(suite.current_step, Some(step.clone()));
+
+        let restored_stats = Arc::new(crate::state::SharedStats::default());
+        let (restored_cmd_tx, _restored_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut restored_app = PcanProFdApp::new(
+            restored_cmd_tx,
+            Arc::clone(&restored_stats),
+            Arc::new(std::sync::Mutex::new(
+                crate::script_engine::ScriptController::default(),
+            )),
+        );
+        cfg.apply_to_app(&mut restored_app).unwrap();
+
+        {
+            let restored_script = restored_app.script.lock().unwrap();
+            assert_eq!(restored_script.scripts.len(), 2);
+            assert_eq!(restored_script.active_idx, 1);
+            assert_eq!(restored_script.scripts[1].code, "print('unsaved script')");
+            assert!(
+                !restored_script.scripts[1]
+                    .enabled
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert!(!restored_script.scripts[1]
+                .is_running
+                .load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(
+                *restored_script.scripts[1].last_status.lock().unwrap(),
+                "Running unsaved script"
+            );
+            assert!(restored_script.show_help_window);
+        }
+
+        let restored_diagnostics = restored_stats.diagnostics.lock().unwrap();
+        let state = restored_diagnostics.channel_state(1).unwrap();
+        assert_eq!(state.test_queue, vec![step.clone()]);
+        assert_eq!(state.test_results, vec![result.clone()]);
+        assert_eq!(state.test_suite_selected_row, Some(0));
+        assert_eq!(
+            state.test_suite_run_mode,
+            TestSuiteRunMode::PossibleNrcsOnly
+        );
+        assert_eq!(state.test_suite_fill_auto_template, "10 03; 27 03");
+        assert_eq!(state.test_suite_seq_editor_step_id, Some(step.id));
+        assert!(state.test_suite_show_help);
+        assert_eq!(state.test_suite_search, "routine");
+        assert_eq!(state.test_run_error, "previous failure");
+        assert_eq!(state.test_run.snapshot_results(), vec![result.clone()]);
+        assert_eq!(state.test_run.current_step(), Some(step));
+        assert!(!state.test_run.is_running());
+    }
+
+    #[test]
+    fn restores_legacy_script_and_test_suite_fields() {
+        let directory =
+            std::env::temp_dir().join(format!("pcan_session_legacy_{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let script_path = directory.join("legacy.py");
+        fs::write(&script_path, "print('legacy')\n").unwrap();
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let mut app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(
+                crate::script_engine::ScriptController::default(),
+            )),
+        );
+
+        let step = UdsTestStep::new(
+            "Read VIN",
+            0x22,
+            None,
+            Some(0xF190),
+            "22 F1 90".to_string(),
+            true,
+        );
+        let mut cfg = sample_session_config();
+        cfg.script_paths = vec![script_path.clone()];
+        cfg.active_script_path = Some(script_path.clone());
+        cfg.show_script_window = true;
+        cfg.uds_test_queue_can1 = vec![step.clone()];
+        cfg.uds_test_results_can1 = Vec::new();
+        cfg.uds_test_queue_can2 = Vec::new();
+        cfg.uds_test_results_can2 = Vec::new();
+        cfg.cdd_can1_path = None;
+        cfg.cdd_can2_path = None;
+        cfg.dbc_can1_paths = Vec::new();
+        cfg.dbc_can2_paths = Vec::new();
+        cfg.ldf_can1_paths = Vec::new();
+        cfg.ldf_can2_paths = Vec::new();
+
+        let mut legacy_json = serde_json::to_value(&cfg).unwrap();
+        let legacy_object = legacy_json.as_object_mut().unwrap();
+        legacy_object.remove("script_state");
+        legacy_object.remove("uds_test_suite_can1");
+        legacy_object.remove("uds_test_suite_can2");
+        let cfg: SessionConfig = serde_json::from_value(legacy_json).unwrap();
+
+        cfg.apply_to_app(&mut app).unwrap();
+
+        {
+            let script = app.script.lock().unwrap();
+            assert!(script.show_window);
+            assert_eq!(script.scripts.len(), 2);
+            assert_eq!(script.active_idx, 1);
+            assert_eq!(script.scripts[1].path, Some(script_path.clone()));
+            assert_eq!(script.scripts[1].code, "print('legacy')\n");
+        }
+
+        let diagnostics = stats.diagnostics.lock().unwrap();
+        let state = diagnostics.channel_state(1).unwrap();
+        assert_eq!(state.test_queue, vec![step.clone()]);
+        assert!(state.test_results.is_empty());
+        assert!(state.test_run.snapshot_results().is_empty());
     }
 
     #[test]
