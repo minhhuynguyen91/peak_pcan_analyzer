@@ -13,6 +13,7 @@ pub(super) fn render_filter_sidebar(
     dbc: &DbcDatabase,
     channel: u8,
     _expanded_rows: &mut HashSet<(u8, usize)>,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     egui::ScrollArea::vertical()
@@ -21,9 +22,9 @@ pub(super) fn render_filter_sidebar(
             let label = if filter.filter_enabled {
                 RichText::new("Filter Active: ON")
                     .strong()
-                    .color(AppColors::PASS_GREEN)
+                    .color(AppColors::pass_green(dark_mode))
             } else {
-                RichText::new("Filter Active: OFF").color(AppColors::TEXT_MUTED)
+                RichText::new("Filter Active: OFF").color(AppColors::text_muted(dark_mode))
             };
             if ui.button(label).clicked() {
                 filter.filter_enabled = !filter.filter_enabled;
@@ -43,7 +44,7 @@ pub(super) fn render_filter_sidebar(
                             .id_salt(format!("popup_ch_{channel}fg{idx}"))
                             .default_open(true)
                             .show(ui, |ui| {
-                                render_single_group(group, dbc, channel, idx, ui);
+                                render_single_group(group, dbc, channel, idx, dark_mode, ui);
                             });
                         if idx > 0 && ui.small_button("🗑").clicked() {
                             group_to_remove = Some(idx);
@@ -62,6 +63,7 @@ pub(super) fn render_inspector_sidebar(
     filter: &AnalysisFilter,
     dbc: &DbcDatabase,
     ldf_db: &crate::ldf::LdfDatabase,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     egui::ScrollArea::vertical()
@@ -72,14 +74,14 @@ pub(super) fn render_inspector_sidebar(
                 ui.add_space(12.0);
                     ui.label(
                         RichText::new("Click any message row to inspect its payload and signals.\nCtrl + Click two rows to measure Δt.")
-                            .color(AppColors::TEXT_MUTED),
+                            .color(AppColors::text_muted(dark_mode)),
                     );
                 return;
             };
 
-            render_frame_metadata(frame, dbc, ldf_db, ui);
+            render_frame_metadata(frame, dbc, ldf_db, dark_mode, ui);
             ui.separator();
-            render_payload(frame, ui);
+            render_payload(frame, dark_mode, ui);
             ui.separator();
             if frame.kind == TraceEventKind::CanError {
                 render_error_details(frame, ui);
@@ -93,6 +95,7 @@ fn render_frame_metadata(
     frame: &TraceFrame,
     dbc: &DbcDatabase,
     ldf_db: &crate::ldf::LdfDatabase,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     let message_name = if frame.kind == TraceEventKind::CanError {
@@ -114,7 +117,7 @@ fn render_frame_metadata(
 
     // Show Message Name as main title if known, otherwise show the Hex ID prominently
     if let Some(name) = message_name {
-        ui.label(RichText::new(name).size(15.0).strong().color(AppColors::DBC_NAME));
+        ui.label(RichText::new(name).size(15.0).strong().color(AppColors::dbc_name(dark_mode)));
     } else {
         ui.label(RichText::new(format!("Frame {id}")).size(15.0).strong());
     }
@@ -125,11 +128,11 @@ fn render_frame_metadata(
         .num_columns(2)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
-            ui.label(RichText::new("ID").color(AppColors::TEXT_MUTED));
+            ui.label(RichText::new("ID").color(AppColors::text_muted(dark_mode)));
             ui.label(RichText::new(id).monospace());
             ui.end_row();
 
-            ui.label(RichText::new("Channel").color(AppColors::TEXT_MUTED));
+            ui.label(RichText::new("Channel").color(AppColors::text_muted(dark_mode)));
             ui.label(format!(
                 "{}{} {}",
                 frame.protocol.label(),
@@ -138,27 +141,27 @@ fn render_frame_metadata(
             ));
             ui.end_row();
 
-            ui.label(RichText::new("Direction").color(AppColors::TEXT_MUTED));
+            ui.label(RichText::new("Direction").color(AppColors::text_muted(dark_mode)));
             ui.label(if frame.is_rx { "Rx" } else { "Tx" });
             ui.end_row();
 
-            ui.label(RichText::new("DLC").color(AppColors::TEXT_MUTED));
+            ui.label(RichText::new("DLC").color(AppColors::text_muted(dark_mode)));
             ui.label(format!("{} bytes", frame.data.len()));
             ui.end_row();
 
-            ui.label(RichText::new("Time").color(AppColors::TEXT_MUTED));
+            ui.label(RichText::new("Time").color(AppColors::text_muted(dark_mode)));
             ui.label(RichText::new(format!("{:.6} s", frame.timestamp_sec)).monospace());
             ui.end_row();
         });
 }
 
 
-fn render_payload(frame: &TraceFrame, ui: &mut egui::Ui) {
-    ui.label(RichText::new("Payload").strong().color(AppColors::TEXT_MUTED));
+fn render_payload(frame: &TraceFrame, dark_mode: bool, ui: &mut egui::Ui) {
+    ui.label(RichText::new("Payload").strong().color(AppColors::text_muted(dark_mode)));
     ui.add_space(4.0);
 
     if frame.data.is_empty() {
-        ui.label(RichText::new("(empty)").italics().color(AppColors::TEXT_MUTED));
+        ui.label(RichText::new("(empty)").italics().color(AppColors::text_muted(dark_mode)));
         return;
     }
 
@@ -186,7 +189,7 @@ fn render_payload(frame: &TraceFrame, ui: &mut egui::Ui) {
                     RichText::new(format!("{:02X}: {hex:<23}  {ascii}", row_idx * 8))
                         .monospace()
                         .size(12.0)
-                        .color(AppColors::TEXT_PRIMARY),
+                        .color(AppColors::text_primary(dark_mode)),
                 );
             }
         });
@@ -290,6 +293,7 @@ fn render_single_group(
     dbc: &DbcDatabase,
     channel: u8,
     group_idx: usize,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     ui.add_enabled_ui(group.enabled, |ui| {
@@ -298,7 +302,7 @@ fn render_single_group(
             format!("popup_ch_{channel}stop{group_idx}"),
             &mut group.stop_filter_enabled,
             "⛔ Stop",
-            AppColors::STOP_CORAL,
+            AppColors::stop_coral(dark_mode),
             &mut group.stop_id_input,
             &mut group.stop_ids,
             dbc,
@@ -308,7 +312,7 @@ fn render_single_group(
             format!("popup_ch_{channel}pass{group_idx}"),
             &mut group.pass_filter_enabled,
             "✅ Pass",
-            AppColors::PASS_GREEN,
+            AppColors::pass_green(dark_mode),
             &mut group.pass_id_input,
             &mut group.pass_ids,
             dbc,

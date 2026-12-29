@@ -30,6 +30,7 @@ pub(super) fn render_popup_toolbar(
     paused: &mut bool,
     paused_frames: &mut Option<Vec<TraceFrame>>,
     stats: &SharedStats,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     ui.add_space(4.0);
@@ -59,9 +60,9 @@ pub(super) fn render_popup_toolbar(
 
         // Filter ON/OFF Pill
         let (filter_text, filter_color) = if filter.filter_enabled {
-            ("ON", AppColors::PASS_GREEN)
+            ("ON", AppColors::pass_green(dark_mode))
         } else {
-            ("OFF", AppColors::TEXT_MUTED)
+            ("OFF", AppColors::text_muted(dark_mode))
         };
         if ui
             .button(RichText::new(filter_text).strong().color(filter_color))

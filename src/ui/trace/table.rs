@@ -60,6 +60,7 @@ pub(super) fn render_channel_table(
     ldf_db: &LdfDatabase,
     paused_frames: Option<&[TraceFrame]>,
     expanded_rows: &mut HashSet<(u8, usize)>,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     if let Some(paused) = paused_frames {
@@ -73,6 +74,7 @@ pub(super) fn render_channel_table(
             dbc,
             ldf_db,
             expanded_rows,
+            dark_mode,
             ui,
         );
         return;
@@ -89,6 +91,7 @@ pub(super) fn render_channel_table(
             dbc,
             ldf_db,
             expanded_rows,
+            dark_mode,
             ui,
         );
     }
@@ -103,6 +106,7 @@ fn render_filtered_channel_table(
     dbc: &DbcDatabase,
     ldf_db: &LdfDatabase,
     expanded_rows: &mut HashSet<(u8, usize)>,
+    dark_mode: bool,
     ui: &mut egui::Ui,
 ) {
     let order_id = channel_order_id(channel);
@@ -187,13 +191,14 @@ fn render_filtered_channel_table(
                         ldf_db,
                         filter,
                         expanded_rows,
+                        dark_mode,
                     );
                 }
                 DisplayRow::ErrorDetail { key, value } => {
-                    render_detail_row(&mut row, body_clip_rect, key, value);
+                    render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
                 }
                 DisplayRow::EmptyDetail { key, value } => {
-                    render_detail_row(&mut row, body_clip_rect, key, value);
+                    render_detail_row(&mut row, body_clip_rect, key, value, dark_mode);
                 }
                 DisplayRow::SignalDetail { frame, signal_idx } => {
                     let frame_ptr = *frame as *const TraceFrame as usize;
@@ -202,7 +207,7 @@ fn render_filtered_channel_table(
                         .or_insert_with(|| decode_frame_signals(frame, dbc, ldf_db));
 
                     if let Some((name, value)) = signals.get(*signal_idx) {
-                        render_detail_row(&mut row, body_clip_rect, name, value);
+                        render_detail_row(&mut row, body_clip_rect, name, value, dark_mode);
                     }
                 }
             });
@@ -430,6 +435,7 @@ fn render_main_row(
     ldf_db: &LdfDatabase,
     filter: &mut AnalysisFilter,
     expanded_rows: &mut HashSet<(u8, usize)>,
+    dark_mode: bool,
 ) {
     let is_err = frame.kind == TraceEventKind::CanError;
     let is_anchor = filter.delta_t1 == Some(frame.timestamp_sec)
@@ -486,11 +492,11 @@ fn render_main_row(
             }
 
             let time_color = if is_err {
-                AppColors::STOP_CORAL
+                AppColors::stop_coral(dark_mode)
             } else if is_inspected {
-                AppColors::TEXT_PRIMARY
+                AppColors::text_primary(dark_mode)
             } else {
-                AppColors::TIMESTAMP
+                AppColors::timestamp(dark_mode)
             };
             ui.label(style_text(
                 RichText::new(format!("{:.6}", frame.timestamp_sec))
@@ -502,11 +508,11 @@ fn render_main_row(
 
     // Chn
     row.col(|ui| {
-        let ch_color = if is_err {
-            AppColors::STOP_CORAL
-        } else {
-            AppColors::TEXT_MUTED
-        };
+            let ch_color = if is_err {
+                AppColors::stop_coral(dark_mode)
+            } else {
+                AppColors::text_muted(dark_mode)
+            };
         ui.label(style_text(
             RichText::new(format!("{} {}", frame.protocol.label(), frame.channel)).color(ch_color),
         ));
@@ -519,7 +525,7 @@ fn render_main_row(
                 RichText::new(frame.id_hex())
                     .monospace()
                     .strong()
-                    .color(AppColors::CAN_ID),
+                    .color(AppColors::can_id(dark_mode)),
             );
         }
     });
@@ -536,9 +542,9 @@ fn render_main_row(
                     .unwrap_or("-")
             };
             let name_color = if msg_name == "-" {
-                AppColors::TEXT_MUTED
+                AppColors::text_muted(dark_mode)
             } else {
-                AppColors::DBC_NAME
+                AppColors::dbc_name(dark_mode)
             };
             let resp = ui.add(
                 egui::Label::new(style_text(RichText::new(msg_name).color(name_color))).truncate(),
@@ -554,9 +560,9 @@ fn render_main_row(
     row.col(|ui| {
         if is_err {
             ui.label(
-                RichText::new("CAN Error")
-                    .strong()
-                    .color(AppColors::STOP_CORAL),
+                    RichText::new("CAN Error")
+                        .strong()
+                        .color(AppColors::stop_coral(dark_mode)),
             );
         } else {
             let (event_type, hover_text) = if occurrences > 1 {
@@ -572,7 +578,7 @@ fn render_main_row(
             };
             let response = ui.add(
                 egui::Label::new(style_text(
-                    RichText::new(event_type).color(AppColors::TEXT_MUTED),
+                    RichText::new(event_type).color(AppColors::text_muted(dark_mode)),
                 ))
                 .truncate(),
             );
@@ -584,7 +590,7 @@ fn render_main_row(
 
     // Dir
     row.col(|ui| {
-        let (dir_text, dir_color) = direction_badge(frame, is_err);
+        let (dir_text, dir_color) = direction_badge(frame, is_err, dark_mode);
         ui.label(
             RichText::new(dir_text)
                 .monospace()
@@ -599,7 +605,7 @@ fn render_main_row(
             ui.label(style_text(
                 RichText::new(format!("{}", frame.data.len()))
                     .monospace()
-                    .color(AppColors::TEXT_MUTED),
+                    .color(AppColors::text_muted(dark_mode)),
             ));
         }
     });
@@ -612,7 +618,7 @@ fn render_main_row(
                 egui::Label::new(style_text(
                     RichText::new(summary.clone())
                         .monospace()
-                        .color(AppColors::STOP_CORAL),
+                        .color(AppColors::stop_coral(dark_mode)),
                 ))
                 .truncate(),
             )
@@ -623,7 +629,7 @@ fn render_main_row(
                 egui::Label::new(style_text(
                     RichText::new(data.clone())
                         .monospace()
-                        .color(AppColors::TEXT_PRIMARY),
+                        .color(AppColors::text_primary(dark_mode)),
                 ))
                 .truncate(),
             )
@@ -687,6 +693,7 @@ fn render_detail_row(
     table_clip_rect: egui::Rect,
     key: &str,
     value: &str,
+    dark_mode: bool,
 ) {
     let row_idx = row.index();
     let mut start_x = 0.0;
@@ -725,7 +732,7 @@ fn render_detail_row(
                 egui::Align2::LEFT_CENTER,
                 format!("└ {key}"),
                 font_id,
-                AppColors::DBC_NAME,
+                AppColors::dbc_name(dark_mode),
             );
         }
 
@@ -741,7 +748,7 @@ fn render_detail_row(
             egui::Label::new(
                 RichText::new(value)
                     .monospace()
-                    .color(AppColors::TEXT_PRIMARY),
+                    .color(AppColors::text_primary(dark_mode)),
             )
             .truncate(),
         )
@@ -749,12 +756,12 @@ fn render_detail_row(
     });
 }
 
-fn direction_badge(frame: &TraceFrame, is_err: bool) -> (&'static str, Color32) {
+fn direction_badge(frame: &TraceFrame, is_err: bool, dark_mode: bool) -> (&'static str, Color32) {
     match (is_err, frame.is_rx) {
-        (true, true) => ("RxErr", AppColors::STOP_CORAL),
-        (true, false) => ("TxErr", AppColors::STOP_CORAL),
-        (false, true) => ("Rx", AppColors::RX_BADGE),
-        (false, false) => ("Tx", AppColors::TX_BADGE),
+        (true, true) => ("RxErr", AppColors::stop_coral(dark_mode)),
+        (true, false) => ("TxErr", AppColors::stop_coral(dark_mode)),
+        (false, true) => ("Rx", AppColors::rx_badge(dark_mode)),
+        (false, false) => ("Tx", AppColors::tx_badge(dark_mode)),
     }
 }
 

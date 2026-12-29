@@ -102,7 +102,7 @@ pub(super) fn render_graph_windows(
                     return;
                 }
 
-                render_graph_contents(id, &stats, &trace_ui, popup_ctx);
+                render_graph_contents(id, &stats, &trace_ui, popup_ctx, dark_mode);
             },
         );
     }
@@ -238,6 +238,7 @@ fn render_graph_contents(
     stats: &SharedStats,
     trace_ui: &Mutex<TraceUiState>,
     ctx: &egui::Context,
+    dark_mode: bool,
 ) {
     let Ok(mut state) = trace_ui.lock() else {
         return;
@@ -401,7 +402,7 @@ fn render_graph_contents(
                 ui.label(
                     RichText::new("⏸ Plot updates paused")
                         .strong()
-                        .color(AppColors::TX_BADGE),
+                        .color(AppColors::tx_badge(dark_mode)),
                 );
             }
             ui.separator();
@@ -410,7 +411,7 @@ fn render_graph_contents(
             if graph.signals.is_empty() {
                 ui.label(
                     RichText::new("Add signals from either CAN trace DBC below.")
-                        .color(AppColors::TEXT_MUTED),
+                        .color(AppColors::text_muted(dark_mode)),
                 );
             }
 
@@ -433,7 +434,7 @@ fn render_graph_contents(
                         if let Some(s) = item {
                             ui.colored_label(s.color, "●");
                         }
-                        ui.label(RichText::new(label.clone()).color(AppColors::DBC_NAME))
+                        ui.label(RichText::new(label.clone()).color(AppColors::dbc_name(dark_mode)))
                             .on_hover_text(label);
                         ui.label(value);
                     });
@@ -504,10 +505,10 @@ fn render_graph_contents(
             );
             let query = graph.signal_search.trim().to_ascii_lowercase();
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                render_signal_catalog(ui, graph, 1, &catalog_can1, &query);
-                render_signal_catalog(ui, graph, 2, &catalog_can2, &query);
-            });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    render_signal_catalog(ui, graph, 1, &catalog_can1, &query, dark_mode);
+                    render_signal_catalog(ui, graph, 2, &catalog_can2, &query, dark_mode);
+                });
         });
 
     // High-visibility bordered keycap bar at the bottom of the window
@@ -1254,6 +1255,7 @@ fn render_signal_catalog(
     channel: u8,
     catalog: &[DbcSignalInfo],
     query: &str,
+    dark_mode: bool,
 ) {
     let channel_label = if channel == 1 { "CAN 1" } else { "CAN 2" };
     let is_searching = !query.is_empty();
@@ -1298,12 +1300,12 @@ fn render_signal_catalog(
         .open(open_channel)
         .show(ui, |ui| {
             if catalog.is_empty() {
-                ui.label(RichText::new("No DBC signals loaded").color(AppColors::TEXT_MUTED));
+                ui.label(RichText::new("No DBC signals loaded").color(AppColors::text_muted(dark_mode)));
                 return;
             }
 
             if grouped.is_empty() {
-                ui.label(RichText::new("No matching signals").color(AppColors::TEXT_MUTED));
+                ui.label(RichText::new("No matching signals").color(AppColors::text_muted(dark_mode)));
                 return;
             }
 
