@@ -150,18 +150,31 @@ impl ScriptEntry {
 
                 register_sleep_global(vm, &scope, &stop_flag);
 
-                match vm.run_code_string(scope, &script, script_name) {
+                match vm.run_code_string(scope.clone(), &script, script_name) {
                     Err(exc) => format_python_error(vm, &exc, &import_path_hint),
-                    Ok(_) => run_message_listener_loop(
-                        vm,
-                        &callbacks,
-                        &message_class,
-                        &stats,
-                        &stop_flag,
-                        &callback_active,
-                        &status,
-                        &import_path_hint,
-                    ),
+                    Ok(_) => {
+                        let main_loop = match scope.globals.get_item("main_loop", vm) {
+                            Ok(main_loop) if main_loop.is_callable() => Some(main_loop),
+                            Ok(_) => {
+                                let exc = vm.new_type_error(
+                                    "main_loop must be callable when defined".to_string(),
+                                );
+                                return format_python_error(vm, &exc, &import_path_hint);
+                            }
+                            Err(_) => None,
+                        };
+                        run_message_listener_loop(
+                            vm,
+                            &callbacks,
+                            &message_class,
+                            main_loop.as_ref(),
+                            &stats,
+                            &stop_flag,
+                            &callback_active,
+                            &status,
+                            &import_path_hint,
+                        )
+                    }
                 }
             });
 
@@ -184,6 +197,10 @@ fn build_vm_settings(script_path: Option<&std::path::Path>) -> vm::Settings {
             settings
                 .path_list
                 .push(parent.to_string_lossy().into_owned());
+            let libs = parent.join("libs");
+            if libs.is_dir() {
+                settings.path_list.push(libs.to_string_lossy().into_owned());
+            }
         }
     }
     settings.path_list.push(
@@ -1003,13 +1020,13 @@ def handle_message(message):
             r#"
 import bus
 
-@bus.on_message(0x100)
+@bus.on_message(0x100, channel=2)
 def handle_message(message):
     if (message.id, message.dlc, message.data, message.channel) != (0x100, 2, [0x12, 0x34], 2):
         raise RuntimeError("message fields mismatch")
     send_can1(message.id, [0x00])
 
-@bus.on_message("*")
+@bus.on_message("*", channel=1)
 def handle_any_message(message):
     if message.id == 0x101:
         raise RuntimeError("wildcard matched")
@@ -1085,7 +1102,7 @@ def handle_any_message(message):
             r#"
 import bus
 
-@bus.wait_for_message(0x321, 1000)
+@bus.wait_for_message(0x321, 1000, channel=1)
 def on_wait(result):
     assert result == 1
 

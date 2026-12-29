@@ -55,6 +55,10 @@ impl SeedKeyProvider for PythonProvider {
         if let Some(parent) = script.path.as_deref().and_then(|path| path.parent()) {
             if !parent.as_os_str().is_empty() {
                 settings.path_list.push(parent.to_string_lossy().into_owned());
+                let libs = parent.join("libs");
+                if libs.is_dir() {
+                    settings.path_list.push(libs.to_string_lossy().into_owned());
+                }
             }
         }
         settings.path_list.push("./scripts/libs".to_string());

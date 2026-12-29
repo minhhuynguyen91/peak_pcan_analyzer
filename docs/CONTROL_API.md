@@ -28,6 +28,25 @@ Every endpoint requires an `Authorization` header:
 Authorization: Bearer <TOKEN>
 ```
 
+## Example scripts and headless tests
+
+The runnable embedded-Python examples are in [`scripts/`](scripts/), with
+reusable helpers in [`scripts/libs/`](scripts/libs/). Their imports are
+available when the script is run from this workspace. Listener scripts may
+queue messages in `@bus.on_message` callbacks and process/transmit them from a
+top-level `main_loop()` function, which the script engine calls between
+listener polls. Do not transmit from an `on_message` callback.
+
+Run the stdlib-only Control API end-to-end suite from the repository root:
+
+```bash
+python docs/tests/test_e2e_headless.py
+```
+
+The suite launches the headless app itself. Set `CAN_APP_BINARY` to use an
+already-built executable, or override `CAN_APP_CONTROL_PORT` and
+`CAN_APP_CONTROL_TOKEN` when needed.
+
 ---
 
 ## Endpoints

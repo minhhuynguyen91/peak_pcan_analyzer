@@ -48,10 +48,11 @@ pub(super) fn register_bus_module(
     let callback_registry = Rc::clone(callbacks);
     let on_message = vm.new_function(
         "on_message",
-        move |pattern: PyObjectRef,
-              channel: OptionalArg<PyObjectRef>,
-              vm: &VirtualMachine|
-              -> vm::PyResult<PyObjectRef> {
+        move |args: vm::function::FuncArgs, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+            let pattern = args.args.first().cloned().ok_or_else(|| {
+                vm.new_type_error("on_message requires a CAN ID or '*'".to_string())
+            })?;
+            let channel = optional_channel_arg(&args, 1, vm)?;
             let parsed_pattern = parse_message_pattern(pattern, vm)?;
             let parsed_channel = parse_channel_arg(channel, vm)?;
             let filter = MessageFilter {
@@ -84,11 +85,14 @@ pub(super) fn register_bus_module(
     let wait_cancel = Arc::clone(stop_flag);
     let wait_for_message = vm.new_function(
         "wait_for_message",
-        move |message_id: PyObjectRef,
-              timeout_ms: PyObjectRef,
-              channel: OptionalArg<PyObjectRef>,
-              vm: &VirtualMachine|
-              -> vm::PyResult<PyObjectRef> {
+        move |args: vm::function::FuncArgs, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+            let message_id = args.args.first().cloned().ok_or_else(|| {
+                vm.new_type_error("wait_for_message requires a CAN ID".to_string())
+            })?;
+            let timeout_ms = args.args.get(1).cloned().ok_or_else(|| {
+                vm.new_type_error("wait_for_message requires timeout_ms".to_string())
+            })?;
+            let channel = optional_channel_arg(&args, 2, vm)?;
             let parsed_id = parse_wait_message_id(message_id, vm);
             let parsed_timeout = parse_wait_timeout_ms(timeout_ms, vm);
             let parsed_channel = parse_channel_arg(channel, vm)?;
@@ -150,6 +154,7 @@ pub(super) fn run_message_listener_loop(
     vm: &VirtualMachine,
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
     message_class: &PyObjectRef,
+    main_loop: Option<&PyObjectRef>,
     stats: &SharedStats,
     stop_flag: &AtomicBool,
     callback_active: &AtomicBool,
@@ -220,6 +225,13 @@ pub(super) fn run_message_listener_loop(
                 break;
             }
         }
+        if let Some(main_loop) = main_loop {
+            if let Err(exc) = main_loop.call((), vm) {
+                if let Ok(mut current_status) = status.lock() {
+                    *current_status = format_python_error(vm, &exc, import_path_hint);
+                }
+            }
+        }
     }
 
     if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
@@ -245,6 +257,25 @@ pub(super) fn parse_channel_arg(
                 Err(vm.new_value_error("channel must be 1 or 2".to_string()))
             }
         }
+    }
+}
+
+fn optional_channel_arg(
+    args: &vm::function::FuncArgs,
+    position: usize,
+    vm: &VirtualMachine,
+) -> vm::PyResult<OptionalArg<PyObjectRef>> {
+    if args.args.len() > position + 1 || args.kwargs.keys().any(|name| name != "channel") {
+        return Err(vm.new_type_error("unexpected argument to bus message decorator".to_string()));
+    }
+
+    match (args.args.get(position), args.kwargs.get("channel")) {
+        (Some(_), Some(_)) => {
+            Err(vm.new_type_error("channel specified more than once".to_string()))
+        }
+        (Some(channel), None) => Ok(OptionalArg::Present(channel.clone())),
+        (None, Some(channel)) => Ok(OptionalArg::Present(channel.clone())),
+        (None, None) => Ok(OptionalArg::Missing),
     }
 }
 
