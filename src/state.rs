@@ -118,7 +118,6 @@ pub enum DiagTab {
     #[default]
     Console,
     FaultMemory,
-    TestSuite,
 }
 
 pub enum WorkerCommand {

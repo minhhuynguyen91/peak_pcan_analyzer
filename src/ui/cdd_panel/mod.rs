@@ -96,7 +96,6 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     .selected_text(match diag.diag_view_tab {
                         DiagTab::Console => "Console",
                         DiagTab::FaultMemory => "Fault Memory",
-                        DiagTab::TestSuite => "Test Suite",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut diag.diag_view_tab, DiagTab::Console, "Console");
@@ -104,11 +103,6 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                             &mut diag.diag_view_tab,
                             DiagTab::FaultMemory,
                             "Fault Memory",
-                        );
-                        ui.selectable_value(
-                            &mut diag.diag_view_tab,
-                            DiagTab::TestSuite,
-                            "Test Suite",
                         );
                     });
                 ui.separator();
@@ -119,19 +113,6 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     DiagTab::FaultMemory => dtc_view::render_dtc_view(
                         &mut diag, is_running, can_send, &cmd_tx, popup_ctx, ui, &stats,
                     ),
-                    DiagTab::TestSuite => {
-                        let channel = diag.channel;
-                        let Some(channel_state) = diag.channel_state_mut(channel) else {
-                            return;
-                        };
-                        test_suite::render_test_suite_panel(
-                            channel_state,
-                            ui,
-                            &stats,
-                            &cmd_tx,
-                            &script_ctrl,
-                        );
-                    }
                 }
             });
         },
