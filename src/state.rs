@@ -364,6 +364,8 @@ pub struct ChannelDiagnosticsState {
     pub test_suite_fill_auto_template: String,
     /// Queue step ID currently open in the per-step custom sequence editor.
     pub test_suite_seq_editor_step_id: Option<u64>,
+    /// Whether the UDS Test Suite help window is open.
+    pub test_suite_show_help: bool,
     /// Search filter for the CD&D service list in the test-suite tab.
     pub test_suite_search: String,
     /// Last error surfaced by a background test-run thread.
@@ -417,6 +419,7 @@ impl ChannelDiagnosticsState {
             test_suite_run_mode: crate::cdd::uds_test::TestSuiteRunMode::default(),
             test_suite_fill_auto_template: "10 03; 27 01".to_string(),
             test_suite_seq_editor_step_id: None,
+            test_suite_show_help: false,
             test_suite_search: String::new(),
             test_run_error: String::new(),
             export_status: Arc::new(std::sync::Mutex::new(String::new())),

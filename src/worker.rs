@@ -415,9 +415,9 @@ mod windows_pcan {
 
                 for (ch, id, is_ext, is_fd, data) in due_frames {
                     if ch == 1 && ch1_open {
-                        send_fd_frame(CH1_HANDLE, 1, id, is_ext, is_fd, &data, &stats);
+                        send_fd_frame(CH1_HANDLE, 1, id, is_ext, is_fd, true, &data, &stats);
                     } else if ch == 2 && ch2_open {
-                        send_fd_frame(CH2_HANDLE, 2, id, is_ext, is_fd, &data, &stats);
+                        send_fd_frame(CH2_HANDLE, 2, id, is_ext, is_fd, true, &data, &stats);
                     }
                 }
 
@@ -754,7 +754,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 handle_rx_uds_check(channel, msg.ID, &payload, isotp, stats)
             {
                 let fc_handle = if fc_ch == 1 { CH1_HANDLE } else { CH2_HANDLE };
-                send_fd_frame(fc_handle, fc_ch, fc_id, fc_ext, fc_fd, &fc_data, stats);
+                send_fd_frame(fc_handle, fc_ch, fc_id, fc_ext, fc_fd, true, &fc_data, stats);
             }
             stats.push_trace(TraceFrame::new_can_frame(
                 stats.elapsed_sec(),

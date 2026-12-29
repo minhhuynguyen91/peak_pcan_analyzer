@@ -4,6 +4,7 @@
 //! normal worker/ISO-TP pipeline, and publishes results to
 //! [`crate::cdd::uds_test::TestRunHandle`] so the UI stays responsive.
 
+mod help;
 mod queue;
 mod results;
 mod runner;
@@ -39,6 +40,7 @@ pub fn render_test_suite_panel(
     render_header(diag, ui, results.len());
     ui.add_space(4.0);
     render_toolbar(diag, ui, stats, cmd_tx, script_ctrl, running);
+    help::render(diag, ui);
     ui.separator();
 
     services_panel::render(diag, ui);
@@ -157,6 +159,13 @@ fn render_toolbar(
         }
         if ui.button("Export HTML Report").clicked() {
             runner::export_html(diag);
+        }
+        if ui
+            .selectable_label(diag.test_suite_show_help, "? Help")
+            .on_hover_text("Open UDS Test Suite guide, execution steps, and Security Access (0x27) usage")
+            .clicked()
+        {
+            diag.test_suite_show_help = !diag.test_suite_show_help;
         }
 
         ui.separator();
