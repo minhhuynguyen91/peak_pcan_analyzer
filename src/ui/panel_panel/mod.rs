@@ -18,6 +18,8 @@ struct PanelUiState {
     resize_origin_size: Option<[f32; 2]>,
     resize_accumulated_delta: egui::Vec2,
     snap_to_grid: bool,
+    pub signal_search_query: String,
+    last_inspected_widget_id: Option<u64>,
 }
 
 impl Default for PanelUiState {
@@ -28,6 +30,8 @@ impl Default for PanelUiState {
             resize_origin_size: None,
             resize_accumulated_delta: egui::Vec2::ZERO,
             snap_to_grid: true,
+            signal_search_query: String::new(),
+            last_inspected_widget_id: None,
         }
     }
 }
@@ -208,6 +212,11 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                 d.get_temp_mut_or_default::<PanelUiState>(egui::Id::new("panel_ui_state"))
                     .clone()
             });
+
+            if app.panel_selected_widget != ui_state.last_inspected_widget_id {
+                ui_state.signal_search_query.clear();
+                ui_state.last_inspected_widget_id = app.panel_selected_widget;
+            }
 
             if app.panels.is_empty() {
                 app.panels.push(PanelDefinition {
@@ -394,15 +403,16 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
 
                 egui::SidePanel::right("panel_inspector")
                     .default_width(260.0)
+                    .width_range(220.0..=380.0)
                     .show(popup_ctx, |ui| {
+                        ui.set_max_width(ui.available_width());
                         let mut delete_requested = false;
                         let active_panel = &mut app.panels[app.active_panel_idx];
                         if let Some(sel_id) = app.panel_selected_widget {
                             if let Some(widget) =
                                 active_panel.widgets.iter_mut().find(|w| w.id == sel_id)
                             {
-                                let dbc_can1 = stats.dbc_can1.lock().unwrap();
-                                let dbc_can2 = stats.dbc_can2.lock().unwrap();
+                                let trace_guard = trace_ui.lock().unwrap();
                                 let env_var_names: Vec<String> = {
                                     let env_guard = env_vars.lock().unwrap();
                                     let mut names: Vec<String> =
@@ -415,9 +425,10 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                                         ui,
                                         widget,
                                         dark_mode,
-                                        &dbc_can1,
-                                        &dbc_can2,
+                                        &trace_guard.dbc_can1,
+                                        &trace_guard.dbc_can2,
                                         &env_var_names,
+                                        &mut ui_state.signal_search_query,
                                         &mut delete_requested,
                                     );
                                 });
@@ -760,20 +771,23 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                             }
                         }
 
-                        let dbc_can1 = stats.dbc_can1.lock().unwrap();
-                        let dbc_can2 = stats.dbc_can2.lock().unwrap();
-                        let dbc_databases: [(ChannelId, &DbcDatabase); 2] =
-                            [(ChannelId(1), &*dbc_can1), (ChannelId(2), &*dbc_can2)];
+                        if !pending_writes.is_empty() {
+                            let trace_guard = trace_ui.lock().unwrap();
+                            let dbc_databases: [(ChannelId, &DbcDatabase); 2] = [
+                                (ChannelId(1), &trace_guard.dbc_can1),
+                                (ChannelId(2), &trace_guard.dbc_can2),
+                            ];
 
-                        for (binding, val) in pending_writes.drain(..) {
-                            let mut env_guard = env_vars.lock().unwrap();
-                            runtime_state.write_binding_value(
-                                &binding,
-                                val,
-                                &mut env_guard,
-                                &dbc_databases,
-                                &cmd_tx,
-                            );
+                            for (binding, val) in pending_writes.drain(..) {
+                                let mut env_guard = env_vars.lock().unwrap();
+                                runtime_state.write_binding_value(
+                                    &binding,
+                                    val,
+                                    &mut env_guard,
+                                    &dbc_databases,
+                                    &cmd_tx,
+                                );
+                            }
                         }
 
                         for (binding, text) in pending_text_writes.drain(..) {
