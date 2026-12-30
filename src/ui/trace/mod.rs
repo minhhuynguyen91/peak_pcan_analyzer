@@ -170,7 +170,10 @@ fn render_launcher_bar(
                 .on_hover_text("HMI Panel Designer")
                 .clicked()
             {
-                app.trace_ui.lock().unwrap().show_panel_window = true;
+            if !app.panels.is_empty() {
+                let panel_id = app.panels[app.active_panel_idx].lock().unwrap().id;
+                app.open_panel(panel_id);
+            }
             }
 
             // Console Log + Error Badge

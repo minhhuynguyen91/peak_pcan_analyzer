@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub mod runtime;
 
@@ -32,16 +33,35 @@ impl PanelExportFile {
         Self { format_version: 1, panel: panel.clone(), referenced_env_vars }
     }
 
-    pub fn into_workspace(self, existing_panels: &mut Vec<PanelDefinition>, env_store: &mut EnvVarStore) -> u64 {
+    pub fn into_workspace(
+        self,
+        existing_panels: &mut Vec<Arc<Mutex<PanelDefinition>>>,
+        env_store: &mut EnvVarStore,
+    ) -> u64 {
         let mut panel = self.panel;
-        let max_id = existing_panels.iter().map(|p| p.id).max().unwrap_or(0);
+        let max_id = existing_panels
+            .iter()
+            .map(|p| p.lock().unwrap().id)
+            .max()
+            .unwrap_or(0);
         panel.id = max_id + 1;
-        let mut next_wid = existing_panels.iter().flat_map(|p| p.widgets.iter()).map(|w| w.id).max().unwrap_or(0) + 1;
+        let mut next_wid = existing_panels
+            .iter()
+            .flat_map(|p| {
+                let guard = p.lock().unwrap();
+                guard.widgets.iter().map(|w| w.id).collect::<Vec<_>>().into_iter()
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
         for w in &mut panel.widgets {
             w.id = next_wid;
             next_wid += 1;
         }
-        if existing_panels.iter().any(|p| p.title == panel.title) {
+        if existing_panels
+            .iter()
+            .any(|p| p.lock().unwrap().title == panel.title)
+        {
             panel.title = format!("{} (Imported)", panel.title);
         }
         for (name, ev) in self.referenced_env_vars {
@@ -50,7 +70,7 @@ impl PanelExportFile {
             }
         }
         let new_id = panel.id;
-        existing_panels.push(panel);
+        existing_panels.push(Arc::new(Mutex::new(panel)));
         new_id
     }
 }
@@ -532,4 +552,25 @@ pub struct PanelDefinition {
     pub canvas_size: [f32; 2],
     pub grid_size: f32,
     pub widgets: Vec<PanelWidget>,
+}
+
+/// Per-panel popup window persistence: whether the panel's popup window is open
+/// and whether it is showing in Design or Run/Preview mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelWindowState {
+    pub panel_id: u64,
+    #[serde(default)]
+    pub is_open: bool,
+    #[serde(default)]
+    pub design_mode: bool,
+}
+
+impl PanelWindowState {
+    pub fn new(panel_id: u64) -> Self {
+        Self {
+            panel_id,
+            is_open: false,
+            design_mode: false,
+        }
+    }
 }
