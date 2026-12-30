@@ -47,6 +47,35 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
                 ui.separator();
                 ui.label(format!("Elapsed: {:.1}s", t0.elapsed().as_secs_f32()));
             }
+
+            if app.stats.is_streaming_to_disk.load(Ordering::Relaxed) {
+                ui.separator();
+                let bytes = app.stats.stream_bytes_written.load(Ordering::Relaxed);
+                let dropped = app.stats.stream_dropped_frames.load(Ordering::Relaxed);
+                let file_name = app
+                    .stats
+                    .stream_file_path
+                    .lock()
+                    .ok()
+                    .and_then(|p| {
+                        p.as_ref()
+                            .and_then(|path| path.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| "capture.blf".to_string());
+                let size_mb = bytes as f64 / (1024.0 * 1024.0);
+                ui.label(
+                    RichText::new(format!("⏺ BLF: {file_name} ({size_mb:.2} MB)"))
+                        .color(Color32::LIGHT_RED),
+                );
+                if dropped > 0 {
+                    ui.label(
+                        RichText::new(format!("⚠ Dropped: {dropped}"))
+                            .color(Color32::YELLOW)
+                            .strong(),
+                    );
+                }
+            }
         });
     });
 }

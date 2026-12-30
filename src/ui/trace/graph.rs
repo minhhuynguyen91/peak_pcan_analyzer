@@ -1485,13 +1485,13 @@ fn collect_graph_series(
     let Ok(frames) = stats.trace_frames.lock() else {
         return Vec::new();
     };
-    let n = frames.len();
-    let last_ts = frames.last().map(|f| f.timestamp_sec).unwrap_or(0.0);
+    let next_seq = frames.next_seq_id() as usize;
+    let last_ts = frames.back().map(|f| f.timestamp_sec).unwrap_or(0.0);
 
     let needs_full = cache.is_none()
         || !same_signal_identities(cached_signals.as_slice(), signals)
-        || n < *frame_count
-        || (n == *frame_count && last_ts > *collected_last_timestamp);
+        || next_seq < *frame_count
+        || (next_seq == *frame_count && last_ts > *collected_last_timestamp);
 
     if needs_full {
         let mut series = build_series(signals, dbc_can1, dbc_can2);
@@ -1505,26 +1505,29 @@ fn collect_graph_series(
                 decimate(item);
             }
         }
-        *frame_count = n;
+        *frame_count = next_seq;
         *collected_last_timestamp = last_ts;
         *cached_signals = signals.to_vec();
         *cache = Some(series.clone());
         return series;
     }
 
-    if n == *frame_count {
+    if next_seq == *frame_count {
         return cache.as_ref().unwrap().clone();
     }
 
     let cache = cache.as_mut().unwrap();
     let indexes = build_signal_indexes(signals);
-    for frame in &frames[*frame_count..] {
-        collect_frame_points(frame, signals, &indexes, dbc_can1, dbc_can2, cache, false);
+    let start_seq = (*frame_count as u64).max(frames.base_seq_id());
+    for seq in start_seq..(next_seq as u64) {
+        if let Some(frame) = frames.get_by_seq(seq) {
+            collect_frame_points(frame, signals, &indexes, dbc_can1, dbc_can2, cache, false);
+        }
     }
     for item in cache.iter_mut() {
         decimate(item);
     }
-    *frame_count = n;
+    *frame_count = next_seq;
     *collected_last_timestamp = last_ts;
     cache.clone()
 }

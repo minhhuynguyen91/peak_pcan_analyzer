@@ -1,6 +1,8 @@
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use autors_blf::objects::{
@@ -45,6 +47,103 @@ pub fn export_blf(path: &Path, frames: &[TraceFrame]) -> Result<usize, String> {
         .map_err(|e| format!("Failed to finalize BLF file: {e}"))?;
 
     Ok(frames.len())
+}
+
+/// `Write + Seek` wrapper that tracks total bytes written to the underlying stream.
+pub struct CountingWriter<W> {
+    inner: W,
+    bytes_written: Arc<AtomicU64>,
+}
+
+impl<W> CountingWriter<W> {
+    pub fn new(inner: W, bytes_written: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            bytes_written,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes_written.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CountingWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Incremental streaming BLF writer that appends frames to disk and finalizes
+/// BLF headers and object counts on `stop()` or `Drop`.
+pub struct BlfStreamWriter {
+    writer: Option<BlfWriter<CountingWriter<BufWriter<File>>>>,
+    frames_written: u64,
+}
+
+impl BlfStreamWriter {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_counter(path, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn open_with_counter(path: &Path, bytes_written: Arc<AtomicU64>) -> Result<Self, String> {
+        let file = File::create(path).map_err(|e| format!("Failed to create BLF file: {e}"))?;
+        let buf_writer = BufWriter::with_capacity(64 * 1024, file);
+        let counting = CountingWriter::new(buf_writer, bytes_written);
+
+        let now = SystemTime::now();
+        let mut header = Header::new(true, AppId::CANOE, 1, 0, 0);
+        header.start = Time::from_system_time(now).unwrap_or_default();
+
+        let blf_writer = BlfWriter::new(counting, header)
+            .map_err(|e| format!("Failed to initialize BLF writer: {e}"))?;
+
+        Ok(Self {
+            writer: Some(blf_writer),
+            frames_written: 0,
+        })
+    }
+
+    pub fn write_frame(&mut self, frame: &TraceFrame) -> Result<(), String> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err("BLF stream writer is already closed".to_string());
+        };
+        let obj = trace_frame_to_blf_object(frame);
+        writer
+            .write_object(&obj)
+            .map_err(|e| format!("Failed to write BLF object: {e}"))?;
+        self.frames_written += 1;
+        Ok(())
+    }
+
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    pub fn stop(&mut self) -> Result<u64, String> {
+        if let Some(writer) = self.writer.take() {
+            writer
+                .finish()
+                .map_err(|e| format!("Failed to finalize BLF file: {e}"))?;
+        }
+        Ok(self.frames_written)
+    }
+}
+
+impl Drop for BlfStreamWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.finish();
+        }
+    }
 }
 
 fn trace_frame_to_blf_object(frame: &TraceFrame) -> BlfObject {
@@ -228,5 +327,59 @@ mod tests {
         assert_eq!(report.frames[4].kind, TraceEventKind::CanError);
         assert_eq!(report.frames[4].channel, 1);
         assert!((report.frames[4].timestamp_s - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blf_stream_writer_round_trips_10000_mixed_frames() {
+        let temp_dir = std::env::temp_dir();
+        let blf_path = temp_dir.join(format!("pcan_pro_fd_stream_10k_{}.blf", std::process::id()));
+        let bytes_counter = Arc::new(AtomicU64::new(0));
+        let mut writer = BlfStreamWriter::open_with_counter(&blf_path, Arc::clone(&bytes_counter))
+            .expect("open BlfStreamWriter");
+
+        let total = 10_000usize;
+        for i in 0..total {
+            let ts = i as f64 * 0.0001;
+            let frame = match i % 3 {
+                0 => TraceFrame::new_can_frame(
+                    ts,
+                    1,
+                    0x100 + (i as u32 & 0xFF),
+                    false,
+                    false,
+                    true,
+                    vec![0x11, 0x22, (i & 0xFF) as u8],
+                ),
+                1 => TraceFrame::new_can_frame(
+                    ts,
+                    2,
+                    0x1ABC_0000 | (i as u32 & 0xFF),
+                    true,
+                    true,
+                    false,
+                    vec![0xAA; 16],
+                ),
+                _ => TraceFrame::new_lin_frame(
+                    ts,
+                    1,
+                    (i as u32) & 0x3F,
+                    vec![0xDE, 0xAD, 0xBE, (i & 0xFF) as u8],
+                ),
+            };
+            writer.write_frame(&frame).expect("write streamed frame");
+        }
+
+        let written = writer.stop().expect("finalize streamed BLF");
+        assert_eq!(written, total as u64);
+        assert!(bytes_counter.load(Ordering::Relaxed) > 0);
+
+        let report = load_blf(&blf_path).expect("read back streamed BLF");
+        let _ = std::fs::remove_file(&blf_path);
+
+        assert_eq!(report.skipped_lines, 0);
+        assert_eq!(report.frames.len(), total);
+        assert_eq!(report.frames[0].protocol, TraceProtocol::Can);
+        assert_eq!(report.frames[1].is_fd, true);
+        assert_eq!(report.frames[2].protocol, TraceProtocol::Lin);
     }
 }

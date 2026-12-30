@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cdd::uds_test::{TestStepStatus, TestSuiteRunMode, UdsTestResult, UdsTestStep};
 use crate::cdd::CddDatabase;
-use crate::filter::AnalysisFilter;
+use crate::filter::{AnalysisFilter, DEFAULT_MAX_TRACE_FRAMES};
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
 use crate::script_engine::{ScriptController, ScriptEntry};
 use crate::state::{
@@ -222,6 +222,10 @@ fn default_bus_stats_err_pct() -> f64 {
     50.0
 }
 
+fn default_max_trace_frames() -> usize {
+    DEFAULT_MAX_TRACE_FRAMES
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub version: u32,
@@ -335,6 +339,8 @@ pub struct SessionConfig {
     pub show_script_window: bool,
     #[serde(default)]
     pub graph_windows: Vec<GraphWindowConfig>,
+    #[serde(default = "default_max_trace_frames")]
+    pub max_trace_frames: usize,
 }
 
 fn default_lin_bitrate() -> u16 {
@@ -484,6 +490,7 @@ impl SessionConfig {
                     signals: window.signals.clone(),
                 })
                 .collect(),
+            max_trace_frames: app.stats.max_trace_frames(),
         }
     }
 
@@ -738,6 +745,12 @@ impl SessionConfig {
         } else {
             self.bus_stats_err_pct
         };
+        let max_trace_frames = if self.max_trace_frames == 0 {
+            DEFAULT_MAX_TRACE_FRAMES
+        } else {
+            self.max_trace_frames
+        };
+        app.stats.set_max_trace_frames(max_trace_frames);
 
         if cdd_errors.is_empty() {
             Ok(())
@@ -991,6 +1004,7 @@ mod tests {
             bus_stats_open: true,
             bus_stats_warn_pct: 12.0,
             bus_stats_err_pct: 50.0,
+            max_trace_frames: DEFAULT_MAX_TRACE_FRAMES,
             script_state: Some(ScriptControllerSnapshot {
                 scripts: vec![
                     ScriptSnapshot {

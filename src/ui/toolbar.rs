@@ -96,6 +96,37 @@ fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool
             open_offline_trace(app);
         }
 
+        let is_streaming = app
+            .stats
+            .is_streaming_to_disk
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let record_text = if is_streaming {
+            RichText::new("⏹ Stop BLF").color(AppColors::stop_coral(app.dark_mode))
+        } else {
+            RichText::new("⏺ Record to BLF")
+        };
+        if ui
+            .add(
+                egui::Button::new(record_text)
+                    .selected(is_streaming)
+                    .corner_radius(CornerRadius::same(5)),
+            )
+            .on_hover_text("Stream captured frames directly to a .blf file on disk")
+            .clicked()
+        {
+            if is_streaming {
+                app.stats.stop_blf_streaming();
+            } else if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("capture.blf")
+                .add_filter("Vector BLF", &["blf"])
+                .save_file()
+            {
+                if let Err(err) = app.stats.start_blf_streaming(path) {
+                    app.stats.set_error(Some(err));
+                }
+            }
+        }
+
         ui.separator();
 
         // Session Config & Theme Controls (wrapped cleanly on narrow windows)

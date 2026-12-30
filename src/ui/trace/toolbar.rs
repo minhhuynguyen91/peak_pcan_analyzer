@@ -191,9 +191,17 @@ pub(super) fn render_popup_toolbar(
             }
 
             // Only show Δt badge when active or keep it compact
+            let base_seq_id = stats
+                .trace_frames
+                .lock()
+                .map(|g| g.base_seq_id())
+                .unwrap_or(0);
+            let t1_evicted = filter.delta_t1_seq.is_some_and(|s| s < base_seq_id);
+            let t2_evicted = filter.delta_t2_seq.is_some_and(|s| s < base_seq_id);
+            let evicted_suffix = if t1_evicted || t2_evicted { " [evicted]" } else { "" };
             let delta_label = match (filter.delta_t1, filter.delta_t2) {
-                (Some(t1), Some(t2)) => format!("Δt: {}", format_delta_t(t1, t2)),
-                (Some(_), None) => "Δt: pick 2nd".to_string(),
+                (Some(t1), Some(t2)) => format!("Δt: {}{}", format_delta_t(t1, t2), evicted_suffix),
+                (Some(_), None) => format!("Δt: pick 2nd{evicted_suffix}"),
                 _ => "Δt".to_string(),
             };
             if ui
@@ -203,6 +211,8 @@ pub(super) fn render_popup_toolbar(
             {
                 filter.delta_t1 = None;
                 filter.delta_t2 = None;
+                filter.delta_t1_seq = None;
+                filter.delta_t2_seq = None;
             }
         });
     });
@@ -237,7 +247,7 @@ pub(super) fn export_combined_traces(stats: &SharedStats, trace_ui: &Mutex<Trace
     let all_frames: Vec<_> = stats
         .trace_frames
         .lock()
-        .map(|guard| guard.clone())
+        .map(|guard| guard.to_vec())
         .unwrap_or_default();
 
     let default_name = if all_frames

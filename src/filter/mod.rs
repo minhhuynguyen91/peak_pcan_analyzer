@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -44,8 +44,11 @@ pub struct CanErrorDetail {
     pub related_data: Option<Vec<u8>>,
 }
 
+pub const DEFAULT_MAX_TRACE_FRAMES: usize = 500_000;
+
 #[derive(Clone, Debug)]
 pub struct TraceFrame {
+    pub seq_id: u64,
     pub timestamp_sec: f64,
     pub channel: u8,
     pub protocol: TraceProtocol,
@@ -69,6 +72,7 @@ impl TraceFrame {
         data: Vec<u8>,
     ) -> Self {
         Self {
+            seq_id: 0,
             timestamp_sec,
             channel,
             protocol: TraceProtocol::Can,
@@ -92,6 +96,7 @@ impl TraceFrame {
         data: Vec<u8>,
     ) -> Self {
         Self {
+            seq_id: 0,
             timestamp_sec,
             channel,
             protocol: TraceProtocol::Can,
@@ -108,6 +113,7 @@ impl TraceFrame {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn new_lin_frame(timestamp_sec: f64, channel: u8, id: u32, data: Vec<u8>) -> Self {
         Self {
+            seq_id: 0,
             timestamp_sec,
             channel,
             protocol: TraceProtocol::Lin,
@@ -128,6 +134,7 @@ impl TraceFrame {
         detail: CanErrorDetail,
     ) -> Self {
         Self {
+            seq_id: 0,
             timestamp_sec,
             channel,
             protocol: TraceProtocol::Can,
@@ -441,7 +448,7 @@ impl<'a> InspectedFrame<'a> {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterGroup {
     pub name: String,
     pub enabled: bool,
@@ -483,6 +490,303 @@ impl FilterGroup {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ChannelFilterIndex {
+    filter_enabled: bool,
+    groups: Vec<FilterGroup>,
+    search_query: String,
+    dbc_names: HashMap<(u32, bool), String>,
+    seq_ids: VecDeque<u64>,
+}
+
+impl Default for ChannelFilterIndex {
+    fn default() -> Self {
+        let default_filter = AnalysisFilter::default();
+        Self {
+            filter_enabled: default_filter.filter_enabled,
+            groups: default_filter.groups,
+            search_query: String::new(),
+            dbc_names: HashMap::new(),
+            seq_ids: VecDeque::new(),
+        }
+    }
+}
+
+impl ChannelFilterIndex {
+    fn matches(&self, frame: &TraceFrame) -> bool {
+        if !self.filter_enabled {
+            return true;
+        }
+        if frame.kind == TraceEventKind::CanError {
+            if self.search_query.is_empty() {
+                return true;
+            }
+            if let Some(err) = &frame.error_detail {
+                let summary =
+                    format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
+                return summary.contains(&self.search_query);
+            }
+            return true;
+        }
+        if !self.groups.iter().all(|g| g.allows(frame.id)) {
+            return false;
+        }
+        if !self.search_query.is_empty() {
+            let id_str = format!("{:x}", frame.id);
+            let id_prefixed = format!("0x{:x}", frame.id);
+            let data_str = frame.data_hex().to_ascii_lowercase();
+            let msg_name = if frame.protocol == TraceProtocol::Can {
+                self.dbc_names
+                    .get(&(frame.id, frame.is_extended))
+                    .map(String::as_str)
+                    .unwrap_or("")
+            } else {
+                ""
+            };
+            if !id_str.contains(&self.search_query)
+                && !id_prefixed.contains(&self.search_query)
+                && !data_str.contains(&self.search_query)
+                && !msg_name.contains(&self.search_query)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn prune_below(&mut self, base_seq_id: u64) {
+        while self.seq_ids.front().is_some_and(|&seq| seq < base_seq_id) {
+            self.seq_ids.pop_front();
+        }
+    }
+}
+
+/// Fixed-capacity ring buffer of `TraceFrame`s keyed by monotonic `seq_id`.
+#[derive(Clone, Debug)]
+pub struct TraceBuffer {
+    frames: VecDeque<TraceFrame>,
+    capacity: usize,
+    base_seq_id: u64,
+    next_seq_id: u64,
+    has_gaps: bool,
+    channel_filters: [ChannelFilterIndex; 2],
+}
+
+impl Default for TraceBuffer {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_TRACE_FRAMES)
+    }
+}
+
+impl TraceBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            frames: VecDeque::with_capacity(capacity.min(65_536)),
+            capacity,
+            base_seq_id: 0,
+            next_seq_id: 0,
+            has_gaps: false,
+            channel_filters: [ChannelFilterIndex::default(), ChannelFilterIndex::default()],
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn set_capacity(&mut self, new_capacity: usize) {
+        let new_capacity = new_capacity.max(1);
+        while self.frames.len() > new_capacity {
+            self.frames.pop_front();
+        }
+        self.capacity = new_capacity;
+        self.base_seq_id = self
+            .frames
+            .front()
+            .map(|f| f.seq_id)
+            .unwrap_or(self.next_seq_id);
+        for cf in &mut self.channel_filters {
+            cf.prune_below(self.base_seq_id);
+        }
+    }
+
+    pub fn base_seq_id(&self) -> u64 {
+        self.base_seq_id
+    }
+
+    pub fn next_seq_id(&self) -> u64 {
+        self.next_seq_id
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn push(&mut self, mut frame: TraceFrame) -> u64 {
+        let seq_id = self.next_seq_id;
+        self.next_seq_id += 1;
+        frame.seq_id = seq_id;
+
+        if self.frames.len() >= self.capacity {
+            self.frames.pop_front();
+            if self.has_gaps {
+                self.base_seq_id = self
+                    .frames
+                    .front()
+                    .map(|f| f.seq_id)
+                    .unwrap_or(seq_id);
+            } else {
+                self.base_seq_id += 1;
+            }
+        } else if self.frames.is_empty() {
+            self.base_seq_id = seq_id;
+        }
+
+        self.frames.push_back(frame);
+        for cf in &mut self.channel_filters {
+            cf.prune_below(self.base_seq_id);
+        }
+        if let Some(pushed) = self.frames.back() {
+            if let Some(ch_idx) = usize::from(pushed.channel).checked_sub(1) {
+                if let Some(cf) = self.channel_filters.get_mut(ch_idx) {
+                    if cf.matches(pushed) {
+                        if cf.seq_ids.len() >= self.capacity {
+                            cf.seq_ids.pop_front();
+                        }
+                        cf.seq_ids.push_back(seq_id);
+                    }
+                }
+            }
+        }
+        seq_id
+    }
+
+    pub fn get_by_seq(&self, seq_id: u64) -> Option<&TraceFrame> {
+        if seq_id < self.base_seq_id {
+            return None;
+        }
+        if !self.has_gaps {
+            let idx = (seq_id - self.base_seq_id) as usize;
+            return self.frames.get(idx);
+        }
+        let idx = self
+            .frames
+            .binary_search_by_key(&seq_id, |f| f.seq_id)
+            .ok()?;
+        self.frames.get(idx)
+    }
+
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, TraceFrame> {
+        self.frames.iter()
+    }
+
+    pub fn back(&self) -> Option<&TraceFrame> {
+        self.frames.back()
+    }
+
+    pub fn front(&self) -> Option<&TraceFrame> {
+        self.frames.front()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.base_seq_id = self.next_seq_id;
+        self.has_gaps = false;
+        for cf in &mut self.channel_filters {
+            cf.seq_ids.clear();
+        }
+    }
+
+    pub fn replace(&mut self, frames: Vec<TraceFrame>) {
+        self.clear();
+        for frame in frames {
+            self.push(frame);
+        }
+    }
+
+    pub fn retain<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&TraceFrame) -> bool,
+    {
+        let before = self.frames.len();
+        self.frames.retain(|f| predicate(f));
+        if self.frames.len() < before {
+            self.has_gaps = true;
+            self.base_seq_id = self
+                .frames
+                .front()
+                .map(|f| f.seq_id)
+                .unwrap_or(self.next_seq_id);
+            let mut valid = Vec::with_capacity(self.frames.len());
+            for f in &self.frames {
+                valid.push(f.seq_id);
+            }
+            for cf in &mut self.channel_filters {
+                cf.seq_ids.retain(|seq| valid.binary_search(seq).is_ok());
+            }
+        }
+    }
+
+    /// Synchronize a channel's incremental filter rules and re-index only if rules changed.
+    pub fn sync_channel_filter(
+        &mut self,
+        channel: u8,
+        filter: &AnalysisFilter,
+        dbc: &DbcDatabase,
+    ) {
+        let Some(ch_idx) = usize::from(channel).checked_sub(1) else {
+            return;
+        };
+        let Some(cf) = self.channel_filters.get_mut(ch_idx) else {
+            return;
+        };
+        let query = filter.search_query.trim().to_ascii_lowercase();
+        let rules_unchanged = cf.filter_enabled == filter.filter_enabled
+            && cf.search_query == query
+            && cf.groups == filter.groups;
+        if rules_unchanged {
+            return;
+        }
+        cf.filter_enabled = filter.filter_enabled;
+        cf.groups = filter.groups.clone();
+        cf.search_query = query;
+        cf.dbc_names.clear();
+        if !cf.search_query.is_empty() {
+            for frame in &self.frames {
+                if frame.channel == channel && frame.protocol == TraceProtocol::Can {
+                    let key = (frame.id, frame.is_extended);
+                    if !cf.dbc_names.contains_key(&key) {
+                        if let Some(name) = dbc.lookup_name(frame.id, frame.is_extended) {
+                            cf.dbc_names.insert(key, name.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        cf.seq_ids.clear();
+        for frame in &self.frames {
+            if frame.channel == channel && cf.matches(frame) {
+                cf.seq_ids.push_back(frame.seq_id);
+            }
+        }
+    }
+
+    /// Return the incrementally maintained filtered `seq_id` queue for a channel (1 or 2).
+    pub fn filtered_seq_ids(&self, channel: u8) -> Option<&VecDeque<u64>> {
+        let ch_idx = usize::from(channel).checked_sub(1)?;
+        self.channel_filters.get(ch_idx).map(|cf| &cf.seq_ids)
+    }
+
+    pub fn to_vec(&self) -> Vec<TraceFrame> {
+        self.frames.iter().cloned().collect()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnalysisFilter {
     pub sidebar_open: bool,
@@ -499,8 +803,14 @@ pub struct AnalysisFilter {
     pub delta_t1: Option<f64>,
     #[serde(default)]
     pub delta_t2: Option<f64>,
+    #[serde(default)]
+    pub delta_t1_seq: Option<u64>,
+    #[serde(default)]
+    pub delta_t2_seq: Option<u64>,
     #[serde(skip)]
     pub inspected_frame: Option<TraceFrame>,
+    #[serde(skip)]
+    pub inspected_seq_id: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -530,7 +840,10 @@ impl Default for AnalysisFilter {
             sidebar_view: SidebarView::Inspector,
             delta_t1: None,
             delta_t2: None,
+            delta_t1_seq: None,
+            delta_t2_seq: None,
             inspected_frame: None,
+            inspected_seq_id: None,
         }
     }
 }
@@ -541,55 +854,61 @@ impl AnalysisFilter {
         self.next_group_idx += 1;
     }
 
+    pub fn matches_frame(&self, f: &TraceFrame, dbc: &DbcDatabase) -> bool {
+        if !self.filter_enabled {
+            return true;
+        }
+
+        let query = self.search_query.trim().to_ascii_lowercase();
+
+        // Always keep CAN Error events visible unless filtered out by <Search>
+        if f.kind == TraceEventKind::CanError {
+            if query.is_empty() {
+                return true;
+            }
+            if let Some(err) = &f.error_detail {
+                let summary =
+                    format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
+                return summary.contains(&query);
+            }
+            return true;
+        }
+
+        if !self.groups.iter().all(|g| g.allows(f.id)) {
+            return false;
+        }
+
+        if !query.is_empty() {
+            let id_str = format!("{:x}", f.id);
+            let id_prefixed = format!("0x{:x}", f.id);
+            let data_str = f.data_hex().to_ascii_lowercase();
+            let msg_name = if f.protocol == TraceProtocol::Can {
+                dbc.lookup_name(f.id, f.is_extended).unwrap_or("")
+            } else {
+                ""
+            }
+            .to_ascii_lowercase();
+
+            if !id_str.contains(&query)
+                && !id_prefixed.contains(&query)
+                && !data_str.contains(&query)
+                && !msg_name.contains(&query)
+            {
+                return false;
+            }
+        }
+
+        true
+    }
+
     pub fn apply<'a>(&self, frames: &'a [TraceFrame], dbc: &DbcDatabase) -> Vec<&'a TraceFrame> {
         if !self.filter_enabled {
             return frames.iter().collect();
         }
 
-        let query = self.search_query.trim().to_ascii_lowercase();
-
         frames
             .iter()
-            .filter(|f| {
-                // Always keep CAN Error events visible unless filtered out by <Search>
-                if f.kind == TraceEventKind::CanError {
-                    if query.is_empty() {
-                        return true;
-                    }
-                    if let Some(err) = &f.error_detail {
-                        let summary =
-                            format!("can error {} {}", err.code, err.ecc).to_ascii_lowercase();
-                        return summary.contains(&query);
-                    }
-                    return true;
-                }
-
-                if !self.groups.iter().all(|g| g.allows(f.id)) {
-                    return false;
-                }
-
-                if !query.is_empty() {
-                    let id_str = format!("{:x}", f.id);
-                    let id_prefixed = format!("0x{:x}", f.id);
-                    let data_str = f.data_hex().to_ascii_lowercase();
-                    let msg_name = if f.protocol == TraceProtocol::Can {
-                        dbc.lookup_name(f.id, f.is_extended).unwrap_or("")
-                    } else {
-                        ""
-                    }
-                    .to_ascii_lowercase();
-
-                    if !id_str.contains(&query)
-                        && !id_prefixed.contains(&query)
-                        && !data_str.contains(&query)
-                        && !msg_name.contains(&query)
-                    {
-                        return false;
-                    }
-                }
-
-                true
-            })
+            .filter(|f| self.matches_frame(f, dbc))
             .collect()
     }
 }
@@ -774,5 +1093,69 @@ Frames {
             crate::export::format_frame_csv_row(&frame, &dbc)
         );
         assert!(snapshot.to_csv_row().contains("ClassicMsg"));
+    }
+
+    #[test]
+    fn trace_buffer_eviction_and_seq_id_lookup() {
+        let capacity = 250usize;
+        let mut buf = TraceBuffer::new(capacity);
+
+        for i in 0..(capacity + 100) {
+            let seq = buf.push(TraceFrame::new_frame(
+                i as f64 * 0.001,
+                1,
+                0x100 + (i as u32 & 0xFF),
+                false,
+                true,
+                vec![(i & 0xFF) as u8],
+            ));
+            assert_eq!(seq, i as u64);
+        }
+
+        assert_eq!(buf.len(), capacity);
+        assert_eq!(buf.base_seq_id(), 100);
+        assert_eq!(buf.next_seq_id(), (capacity + 100) as u64);
+
+        for evicted in 0..100u64 {
+            assert!(buf.get_by_seq(evicted).is_none());
+        }
+        for retained in 100..(capacity + 100) as u64 {
+            let frame = buf.get_by_seq(retained).expect("retained seq_id");
+            assert_eq!(frame.seq_id, retained);
+        }
+    }
+
+    #[test]
+    fn incremental_filter_sync_prunes_evicted_and_reindexes_on_rule_change() {
+        let capacity = 100usize;
+        let mut buf = TraceBuffer::new(capacity);
+        let dbc = DbcDatabase::default();
+
+        let mut filter = AnalysisFilter::default();
+        filter.filter_enabled = true;
+        filter.groups[0].pass_filter_enabled = true;
+        filter.groups[0].pass_ids.clear();
+        filter.groups[0].pass_ids.insert(0x404);
+        buf.sync_channel_filter(1, &filter, &dbc);
+
+        // Push 150 frames alternating 0x404 (matches) and 0x100 (filtered out).
+        for i in 0..150usize {
+            let id = if i % 2 == 0 { 0x404 } else { 0x100 };
+            buf.push(TraceFrame::new_frame(i as f64 * 0.01, 1, id, false, true, vec![1]));
+        }
+
+        assert_eq!(buf.base_seq_id(), 50);
+        let filtered = buf.filtered_seq_ids(1).unwrap();
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|&seq| seq >= 50 && seq % 2 == 0));
+        assert_eq!(filtered.len(), 50);
+
+        // Toggling filter_enabled off re-indexes all 100 retained frames.
+        filter.filter_enabled = false;
+        buf.sync_channel_filter(1, &filter, &dbc);
+        let bypassed = buf.filtered_seq_ids(1).unwrap();
+        assert_eq!(bypassed.len(), 100);
+        assert_eq!(*bypassed.front().unwrap(), 50);
+        assert_eq!(*bypassed.back().unwrap(), 149);
     }
 }
