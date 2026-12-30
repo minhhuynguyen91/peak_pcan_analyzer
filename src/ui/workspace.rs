@@ -10,7 +10,11 @@ use super::{theme, PcanProFdApp};
 pub fn render_workspace(app: &mut PcanProFdApp, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         render_error_banner(app, ui);
-        super::trace::render_trace_with_filter(app, ui);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                super::trace::render_trace_with_filter(app, ui);
+            });
     });
 }
 

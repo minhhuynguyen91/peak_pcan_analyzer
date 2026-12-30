@@ -113,216 +113,217 @@ fn render_launcher_bar(
 
     let coral = AppColors::stop_coral(dark_mode);
 
-    ui.horizontal_wrapped(|ui| {
-        // 1. Trace Channels
-        render_group_card(ui, "CHANNELS", dark_mode, |ui| {
-            render_channel_toggle(
-                ui,
-                1,
-                app.can1_protocol,
-                show_can1,
-                dbc1_name,
-                ldf1_name,
-                &app.trace_ui,
-                dark_mode,
-            );
-            render_channel_toggle(
-                ui,
-                2,
-                app.can2_protocol,
-                show_can2,
-                dbc2_name,
-                ldf2_name,
-                &app.trace_ui,
-                dark_mode,
-            );
-        });
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
 
-        // 2. Tools
-        render_group_card(ui, "TOOLS", dark_mode, |ui| {
-            if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
-                ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Gen")
-                    .on_hover_text("TX Generator (IG)");
-            }
-            if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
-                ui.toggle_value(&mut lin_guard.show_lin_window, "🔌 LIN Gen")
-                    .on_hover_text("LIN Generator (IG)");
-            }
-            if let Ok(mut script) = app.script.lock() {
-                ui.toggle_value(&mut script.show_window, "🐍 Script")
-                    .on_hover_text("Python Script");
-            }
-            if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
-                ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics")
-                    .on_hover_text("Diagnostics (CDD)");
-            }
+        // First row: channels, views, HMI panels (centered).
+        render_centered_card_row(ui, |ui| {
+            // 1. Trace Channels
+            render_group_card(ui, "CHANNELS", dark_mode, |ui| {
+                render_channel_toggle(
+                    ui,
+                    1,
+                    app.can1_protocol,
+                    show_can1,
+                    dbc1_name,
+                    ldf1_name,
+                    &app.trace_ui,
+                    dark_mode,
+                );
+                render_channel_toggle(
+                    ui,
+                    2,
+                    app.can2_protocol,
+                    show_can2,
+                    dbc2_name,
+                    ldf2_name,
+                    &app.trace_ui,
+                    dark_mode,
+                );
+            });
 
-            if ui
-                .button("📊 Bus Stats")
-                .on_hover_text("Bus Statistics & Cycle-Time Jitter")
-                .clicked()
-            {
-                app.bus_stats_window.open = true;
-            }
-
-            if ui
-                .button("🎛 Panel")
-                .on_hover_text("HMI Panel Designer")
-                .clicked()
-            {
-            if !app.panels.is_empty() {
-                let panel_id = app.panels[app.active_panel_idx].lock().unwrap().id;
-                app.open_panel(panel_id);
-            }
-            }
-
-            // Console Log + Error Badge
-            let (mut show_console, err_count) = {
-                let show = app.trace_ui.lock().unwrap().show_console_window;
-                let errs = app
-                    .stats
-                    .console_logs
-                    .lock()
-                    .map(|logs| {
-                        logs.iter()
-                            .filter(|e| {
-                                matches!(
-                                    e.kind,
-                                    crate::state::ConsoleLogKind::CanRxErr
-                                        | crate::state::ConsoleLogKind::CanTxErr
-                                )
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                (show, errs)
-            };
-
-            let console_label = if err_count > 0 {
-                RichText::new(format!("🖥 Console ({err_count})"))
-                    .color(coral)
-                    .strong()
-            } else {
-                RichText::new("🖥 Console")
-            };
-
-            if ui
-                .toggle_value(&mut show_console, console_label)
-                .on_hover_text("Console Log")
-                .changed()
-            {
-                app.trace_ui.lock().unwrap().show_console_window = show_console;
-            }
-
-            ui.separator();
-
-            if ui
-                .button("🧪 UDS Suite")
-                .on_hover_text("UDS Test Suite")
-                .clicked()
-            {
-                app.show_test_suite_window = true;
-            }
-
-            if ui
-                .button("📈 + Graph")
-                .on_hover_text("Add Graph")
-                .clicked()
-            {
-                if let Ok(mut trace_guard) = app.trace_ui.lock() {
-                    graph::add_graph_window(&mut trace_guard);
-                }
-            }
-        });
-
-        // 3. Global Trace Actions
-        render_group_card(ui, "ACTIONS", dark_mode, |ui| {
-            if ui
-                .button("💾 Export")
-                .on_hover_text("Export Combined")
-                .clicked()
-            {
-                toolbar::export_combined_traces(&app.stats, &app.trace_ui);
-            }
-
-            let confirm_id = ui.make_persistent_id("confirm_clear_all_traces");
-            let is_confirming =
-                ui.memory(|mem| mem.data.get_temp::<bool>(confirm_id).unwrap_or(false));
-
-            if is_confirming {
-                let confirm_btn = egui::Button::new(
-                    RichText::new("⚠ Confirm?")
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                )
-                .fill(coral);
-
-                if ui.add(confirm_btn).clicked() {
-                    clear_all_traces(&app.stats, &app.trace_ui);
-                    ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
-                }
-
-                if ui.button("✕").on_hover_text("Cancel").clicked() {
-                    ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
-                }
-            } else {
-                let clear_label = RichText::new("🗑 Clear").color(coral);
+            // 2. Trace Views
+            render_group_card(ui, "VIEWS", dark_mode, |ui| {
                 if ui
-                    .button(clear_label)
-                    .on_hover_text("Clear All")
+                    .button("📈 + Graph")
+                    .on_hover_text("Add a signal graph window")
                     .clicked()
                 {
-                    ui.memory_mut(|mem| mem.data.insert_temp(confirm_id, true));
+                    if let Ok(mut trace_guard) = app.trace_ui.lock() {
+                        graph::add_graph_window(&mut trace_guard);
+                    }
                 }
-            }
+
+                if ui
+                    .button("📊 Bus Stats")
+                    .on_hover_text("Bus Statistics & Cycle-Time Jitter")
+                    .clicked()
+                {
+                    app.bus_stats_window.open = true;
+                }
+
+                // Console Log + Error Badge
+                let (mut show_console, err_count) = {
+                    let show = app.trace_ui.lock().unwrap().show_console_window;
+                    let errs = app
+                        .stats
+                        .console_logs
+                        .lock()
+                        .map(|logs| {
+                            logs.iter()
+                                .filter(|e| {
+                                    matches!(
+                                        e.kind,
+                                        crate::state::ConsoleLogKind::CanRxErr
+                                            | crate::state::ConsoleLogKind::CanTxErr
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (show, errs)
+                };
+
+                let console_label = if err_count > 0 {
+                    RichText::new(format!("🖥 Console ({err_count})"))
+                        .color(coral)
+                        .strong()
+                } else {
+                    RichText::new("🖥 Console")
+                };
+
+                if ui
+                    .toggle_value(&mut show_console, console_label)
+                    .on_hover_text("Console Log")
+                    .changed()
+                {
+                    app.trace_ui.lock().unwrap().show_console_window = show_console;
+                }
+            });
+
+            // 3. HMI panels + environment variables
+            render_group_card(ui, "HMI PANELS", dark_mode, |ui| {
+                super::toolbar::render_panels_selector(app, ui);
+            });
+        });
+
+        // Second row: tools, diagnostics, actions (centered).
+        render_centered_card_row(ui, |ui| {
+            // 4. Generators & scripting
+            render_group_card(ui, "TOOLS", dark_mode, |ui| {
+                if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
+                    ui.toggle_value(&mut tx_guard.show_tx_window, "📡 TX Gen")
+                        .on_hover_text("TX Generator (IG)");
+                }
+                if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
+                    ui.toggle_value(&mut lin_guard.show_lin_window, "🔌 LIN Gen")
+                        .on_hover_text("LIN Generator (IG)");
+                }
+                if let Ok(mut script) = app.script.lock() {
+                    ui.toggle_value(&mut script.show_window, "🐍 Script")
+                        .on_hover_text("Python Script");
+                }
+            });
+
+            // 5. Diagnostics
+            render_group_card(ui, "DIAGNOSTICS", dark_mode, |ui| {
+                if let Ok(mut diag_guard) = app.stats.diagnostics.lock() {
+                    ui.toggle_value(&mut diag_guard.show_window, "🩺 Diagnostics")
+                        .on_hover_text("Diagnostics (CDD)");
+                }
+                if ui
+                    .button("🧪 UDS Suite")
+                    .on_hover_text("UDS Test Suite")
+                    .clicked()
+                {
+                    app.show_test_suite_window = true;
+                }
+            });
+
+            // 6. Global Trace Actions
+            render_group_card(ui, "ACTIONS", dark_mode, |ui| {
+                if ui
+                    .button("💾 Export")
+                    .on_hover_text("Export Combined")
+                    .clicked()
+                {
+                    toolbar::export_combined_traces(&app.stats, &app.trace_ui);
+                }
+
+                let confirm_id = ui.make_persistent_id("confirm_clear_all_traces");
+                let is_confirming =
+                    ui.memory(|mem| mem.data.get_temp::<bool>(confirm_id).unwrap_or(false));
+
+                if is_confirming {
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("⚠ Confirm?")
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(coral);
+
+                    if ui.add(confirm_btn).clicked() {
+                        clear_all_traces(&app.stats, &app.trace_ui);
+                        ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
+                    }
+
+                    if ui.button("✕").on_hover_text("Cancel").clicked() {
+                        ui.memory_mut(|mem| mem.data.remove::<bool>(confirm_id));
+                    }
+                } else {
+                    let clear_label = RichText::new("🗑 Clear").color(coral);
+                    if ui.button(clear_label).on_hover_text("Clear All").clicked() {
+                        ui.memory_mut(|mem| mem.data.insert_temp(confirm_id, true));
+                    }
+                }
+            });
         });
     });
 }
 
-/// Modern egui 0.31 card container tuned for both dark and light mode contrast
+const LAUNCHER_CARD_WIDTH: f32 = 320.0;
+const LAUNCHER_CARD_HEIGHT: f32 = 60.0;
+const LAUNCHER_CARD_GAP: f32 = 12.0;
+
+fn render_centered_card_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let available_width = ui.available_width();
+    let row_width = (3.0 * LAUNCHER_CARD_WIDTH + 2.0 * LAUNCHER_CARD_GAP).min(available_width);
+    ui.allocate_ui_with_layout(
+        egui::vec2(available_width, LAUNCHER_CARD_HEIGHT),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, LAUNCHER_CARD_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(LAUNCHER_CARD_GAP, 0.0);
+                    add_contents(ui);
+                },
+            );
+        },
+    );
+}
+
 fn render_group_card(
     ui: &mut egui::Ui,
     title: &str,
     dark_mode: bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let label_color = ui.visuals().weak_text_color();
-
-    let (card_fill, border_color) = if dark_mode {
-        (
-            egui::Color32::from_white_alpha(8),
-            egui::Color32::from_white_alpha(24),
-        )
-    } else {
-        (
-            egui::Color32::from_black_alpha(6),
-            egui::Color32::from_black_alpha(28),
-        )
-    };
-
-    egui::Frame::new()
-        .fill(card_fill)
-        .stroke(egui::Stroke::new(1.0_f32, border_color))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.label(
-                    RichText::new(title)
-                        .size(10.0)
-                        .strong()
-                        .color(label_color),
-                );
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
-                    add_contents(ui);
-                });
-            });
-        });
+    ui.allocate_ui_with_layout(
+        egui::vec2(LAUNCHER_CARD_WIDTH, LAUNCHER_CARD_HEIGHT),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            theme::fixed_card(
+                ui,
+                title,
+                dark_mode,
+                egui::vec2(LAUNCHER_CARD_WIDTH, LAUNCHER_CARD_HEIGHT),
+                add_contents,
+            );
+        },
+    );
 }
-
-
 
 /// Renders a subtle bordered container with a muted header label to visually group controls.
 fn render_group_box(
@@ -380,19 +381,11 @@ fn render_channel_toggle(
     let dbc_color = AppColors::dbc_name(dark_mode);
     if protocol == ChannelProtocol::Can {
         if let Some(name) = dbc_name {
-            ui.label(
-                RichText::new(format!("[{name}]"))
-                    .small()
-                    .color(dbc_color),
-            );
+            ui.label(RichText::new(format!("[{name}]")).small().color(dbc_color));
         }
     } else {
         if let Some(name) = ldf_name {
-            ui.label(
-                RichText::new(format!("[{name}]"))
-                    .small()
-                    .color(dbc_color),
-            );
+            ui.label(RichText::new(format!("[{name}]")).small().color(dbc_color));
         }
     }
 }
@@ -418,40 +411,53 @@ fn clear_all_traces(stats: &SharedStats, trace_ui: &Mutex<TraceUiState>) {
 // ============================================================================
 
 fn render_popup_hint(ui: &mut egui::Ui, dark_mode: bool) {
-    ui.separator();
+    ui.add_space(36.0);
     ui.vertical_centered(|ui| {
-        ui.add_space(60.0);
         ui.label(
             RichText::new("PCAN Pro FD Analysis")
                 .strong()
-                .size(26.0)
+                .size(24.0)
                 .color(AppColors::rx_badge(dark_mode)),
         );
         ui.add_space(4.0);
         ui.label(
             RichText::new("Multi-Window Trace & Analysis Workspace")
-                .size(15.0)
+                .size(14.0)
                 .color(AppColors::text_muted(dark_mode)),
         );
-        ui.add_space(20.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::symmetric(28, 18))
+        ui.add_space(18.0);
+
+        let (fill, border) = if dark_mode {
+            (
+                egui::Color32::from_white_alpha(8),
+                egui::Color32::from_white_alpha(22),
+            )
+        } else {
+            (
+                egui::Color32::from_black_alpha(5),
+                egui::Color32::from_black_alpha(22),
+            )
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(12.0)
+            .inner_margin(egui::Margin::symmetric(28, 18))
             .show(ui, |ui| {
+                ui.set_max_width(620.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
                         RichText::new(
-                            "Open a channel trace, signal graph, TX Generator, Python Sequencer, or Diagnostics (CDD)\n\
-                            from the launcher bar above. Each opens as its own OS popup window.\n\
-                            Load an independent .dbc file directly inside each CAN trace window.",
+                            "Use the cards above to open trace windows, generators, diagnostics, and HMI panels.\n\
+                            Each tool runs in its own OS window so you can arrange your workspace.",
                         )
                         .color(AppColors::text_muted(dark_mode)),
                     );
                 });
             });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.label(
-            RichText::new("Tip: toggle a channel above to start capturing frames.")
+            RichText::new("Tip: enable a channel under CHANNELS to start capturing frames.")
                 .small()
                 .italics()
                 .color(AppColors::text_muted(dark_mode)),
@@ -496,14 +502,7 @@ fn show_trace_popup_window(
                 }
             }
 
-            render_popup_contents(
-                channel,
-                protocol,
-                &stats,
-                &trace_ui,
-                popup_ctx,
-                dark_mode,
-            );
+            render_popup_contents(channel, protocol, &stats, &trace_ui, popup_ctx, dark_mode);
         },
     );
 }
@@ -545,7 +544,17 @@ fn render_popup_contents(
         ..
     } = &mut *ui_guard;
 
-    let (filter, dbc, arxml_db, ldf_db, paused, paused_frames, focused_row, auto_follow, focus_scroll) = if channel == 1 {
+    let (
+        filter,
+        dbc,
+        arxml_db,
+        ldf_db,
+        paused,
+        paused_frames,
+        focused_row,
+        auto_follow,
+        focus_scroll,
+    ) = if channel == 1 {
         (
             filter_can1,
             dbc_can1,
@@ -571,11 +580,7 @@ fn render_popup_contents(
         )
     };
 
-    let toast: &mut Option<Toast> = if channel == 1 {
-        toast_can1
-    } else {
-        toast_can2
-    };
+    let toast: &mut Option<Toast> = if channel == 1 { toast_can1 } else { toast_can2 };
 
     let mut nav = table::NavState {
         focused_row,
@@ -625,16 +630,14 @@ fn render_popup_contents(
                         ui,
                     )
                 }
-                SidebarView::Filter => {
-                    filter_sidebar::render_filter_sidebar(
-                        filter,
-                        dbc,
-                        channel,
-                        expanded_rows,
-                        dark_mode,
-                        ui,
-                    )
-                }
+                SidebarView::Filter => filter_sidebar::render_filter_sidebar(
+                    filter,
+                    dbc,
+                    channel,
+                    expanded_rows,
+                    dark_mode,
+                    ui,
+                ),
             });
     }
 

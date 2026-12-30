@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, Stroke, Visuals};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2, Visuals};
 
 /// Dual-palette color scheme (dark + light) tuned for the trace UI.
 ///
@@ -125,6 +125,94 @@ impl AppColors {
     pub const STOP_RED: Color32 = Self::STOP_RED_DARK;
     pub const PASS_GREEN: Color32 = Self::PASS_GREEN_DARK;
     pub const STOP_CORAL: Color32 = Self::STOP_CORAL_DARK;
+}
+
+/// Draw a titled card container with a subtle border and background tint.
+pub fn card(
+    ui: &mut egui::Ui,
+    title: &str,
+    dark_mode: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    card_with_border(ui, title, dark_mode, None, add_contents);
+}
+
+/// Like [`card`], but lets the caller override the border color (for example
+/// to highlight an enabled channel).
+pub fn card_with_border(
+    ui: &mut egui::Ui,
+    title: &str,
+    dark_mode: bool,
+    border_override: Option<Color32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    card_impl(ui, title, dark_mode, border_override, None, add_contents);
+}
+
+/// A card with an exact outer size. Useful when several cards must form a
+/// uniform grid.
+pub fn fixed_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    dark_mode: bool,
+    size: Vec2,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    card_impl(ui, title, dark_mode, None, Some(size), add_contents);
+}
+
+fn card_impl(
+    ui: &mut egui::Ui,
+    title: &str,
+    dark_mode: bool,
+    border_override: Option<Color32>,
+    fixed_size: Option<Vec2>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    const MARGIN_X: i8 = 10;
+    const MARGIN_Y: i8 = 7;
+
+    let (fill, border) = if dark_mode {
+        (
+            Color32::from_white_alpha(8),
+            Color32::from_white_alpha(24),
+        )
+    } else {
+        (
+            Color32::from_black_alpha(5),
+            Color32::from_black_alpha(24),
+        )
+    };
+
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border_override.unwrap_or(border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(MARGIN_X, MARGIN_Y))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                if let Some(size) = fixed_size {
+                    ui.set_min_size(Vec2::new(
+                        (size.x - 2.0 * f32::from(MARGIN_X)).max(0.0),
+                        (size.y - 2.0 * f32::from(MARGIN_Y)).max(0.0),
+                    ));
+                }
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                if !title.is_empty() {
+                    ui.label(
+                        RichText::new(title)
+                            .size(10.0)
+                            .strong()
+                            .color(AppColors::text_muted(dark_mode)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    add_contents(ui);
+                });
+            });
+        });
 }
 
 pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {

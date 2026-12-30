@@ -111,7 +111,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 500.0])
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([1040.0, 640.0])
             .with_title("In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)"),
         ..Default::default()
     };
