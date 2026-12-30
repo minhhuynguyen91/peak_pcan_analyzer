@@ -46,6 +46,7 @@ pub fn render_widget(
     edit_mode: bool,
 ) -> Option<f64> {
     let rect = rect.shrink(2.0);
+    let base_id = ui.id().with(("panel_widget_id", widget.id));
     match &widget.kind {
         WidgetKind::Led {
             on_value,
@@ -64,7 +65,17 @@ pub fn render_widget(
             label,
             ..
         } => {
-            let response = render_switch(ui, rect, current_val, *on_value, *off_value, label, dark_mode, edit_mode);
+            let response = render_switch(
+                ui,
+                rect,
+                current_val,
+                *on_value,
+                *off_value,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+            );
             switch_outcome(&response, current_val, *on_value, *off_value)
         }
         WidgetKind::Odometer {
@@ -94,7 +105,19 @@ pub fn render_widget(
             label,
             ..
         } => {
-            let response = render_numeric_input(ui, rect, current_val, *min, *max, *step, unit, label, dark_mode, edit_mode);
+            let response = render_numeric_input(
+                ui,
+                rect,
+                current_val,
+                *min,
+                *max,
+                *step,
+                unit,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+            );
             numeric_input_outcome(&response, current_val, *min, *max)
         }
         WidgetKind::Slider {
@@ -102,14 +125,25 @@ pub fn render_widget(
             max,
             orientation,
             label,
-        } => render_slider(ui, rect, current_val, *min, *max, *orientation, label, dark_mode, edit_mode),
+        } => render_slider(
+            ui,
+            rect,
+            current_val,
+            *min,
+            *max,
+            *orientation,
+            label,
+            base_id,
+            dark_mode,
+            edit_mode,
+        ),
         WidgetKind::Button {
             press_value,
             release_value,
             label,
             ..
         } => {
-            let response = render_button(ui, rect, label, dark_mode, edit_mode);
+            let response = render_button(ui, rect, label, base_id, dark_mode, edit_mode);
             match button_outcome(&response, *press_value, *release_value) {
                 ButtonOutcome::Pressed(v) => Some(v),
                 ButtonOutcome::Released(v) => v,
@@ -155,7 +189,17 @@ pub fn render_widget(
             send_on_change: _,
         } => {
             let mut selected_value: Option<i64> = None;
-            let response = render_enum_combobox(ui, rect, current_val, options, label, dark_mode, edit_mode, &mut selected_value);
+            let response = render_enum_combobox(
+                ui,
+                rect,
+                current_val,
+                options,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+                &mut selected_value,
+            );
             let _ = response;
             selected_value.map(|v| v as f64)
         }
@@ -209,7 +253,11 @@ pub fn render_text_widget(
                 .data(|d| d.get_temp::<String>(buf_id))
                 .unwrap_or_else(|| current_text.to_owned());
 
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .id_salt(("panel_text_ui", widget.id)),
+                |ui| {
                 ui.vertical(|ui| {
                     if !label.is_empty() {
                         ui.label(egui::RichText::new(label).size(11.0).color(text_color(dark_mode)));
@@ -344,6 +392,7 @@ fn render_led(
 // Switch
 pub enum SwitchOutcome { None, Toggled(f64) }
 
+#[allow(clippy::too_many_arguments)]
 fn render_switch(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -351,6 +400,7 @@ fn render_switch(
     on_value: f64,
     off_value: f64,
     label: &str,
+    base_id: egui::Id,
     dark_mode: bool,
     edit_mode: bool,
 ) -> Response {
@@ -390,7 +440,7 @@ fn render_switch(
     painter.rect_stroke(thumb_rect, track_h * 0.52, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
 
     let sense = if edit_mode { Sense::hover() } else { Sense::click() };
-    let response = ui.interact(rect, ui.id().with("panel_switch"), sense);
+    let response = ui.interact(rect, base_id, sense);
 
     if !label.is_empty() {
         let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), text_color(dark_mode));
@@ -478,6 +528,7 @@ fn render_numeric_display(painter: &Painter, rect: Rect, value: f64, decimals: u
 }
 
 // Numeric Input
+#[allow(clippy::too_many_arguments)]
 fn render_numeric_input(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -487,10 +538,11 @@ fn render_numeric_input(
     step: f64,
     unit: &str,
     label: &str,
+    base_id: egui::Id,
     dark_mode: bool,
     edit_mode: bool,
 ) -> Response {
-    let id = ui.id().with("panel_numeric_input");
+    let id = base_id;
     let mut value = current_val;
     let sense = if edit_mode { Sense::hover() } else { Sense::click() };
     let _response = ui.interact(rect, id, sense);
@@ -518,6 +570,7 @@ pub fn numeric_input_outcome(response: &Response, current_val: f64, min: f64, ma
 }
 
 // Slider
+#[allow(clippy::too_many_arguments)]
 fn render_slider(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -526,10 +579,11 @@ fn render_slider(
     max: f64,
     orientation: crate::panel::Orientation,
     label: &str,
+    base_id: egui::Id,
     dark_mode: bool,
     edit_mode: bool,
 ) -> Option<f64> {
-    let id = ui.id().with("panel_slider");
+    let id = base_id;
     let mut value = current_val;
     let sense = if edit_mode { Sense::hover() } else { Sense::click_and_drag() };
     let response = ui.interact(rect, id, sense);
@@ -585,9 +639,16 @@ fn render_slider(
 // Button
 pub enum ButtonOutcome { None, Pressed(f64), Released(Option<f64>) }
 
-fn render_button(ui: &mut egui::Ui, rect: Rect, label: &str, dark_mode: bool, edit_mode: bool) -> Response {
+fn render_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    base_id: egui::Id,
+    dark_mode: bool,
+    edit_mode: bool,
+) -> Response {
     let sense = if edit_mode { Sense::click() } else { Sense::click_and_drag() };
-    let response = ui.interact(rect, ui.id().with("panel_button"), sense);
+    let response = ui.interact(rect, base_id, sense);
     let is_pressed = response.is_pointer_button_down_on() && !edit_mode;
     let bg = if is_pressed {
         egui::Color32::from_rgb(70, 130, 180)
@@ -781,12 +842,14 @@ fn render_progress_bar(
 // EnumComboBox
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_enum_combobox(
     ui: &mut egui::Ui,
     rect: Rect,
     current_val: f64,
     options: &[crate::panel::EnumOption],
     label: &str,
+    base_id: egui::Id,
     dark_mode: bool,
     edit_mode: bool,
     selected_value: &mut Option<i64>,
@@ -805,7 +868,7 @@ fn render_enum_combobox(
         painter.galley(tp, galley, egui::Color32::TRANSPARENT);
     }
 
-    let id = ui.id().with("panel_enumcombo");
+    let id = base_id;
     if edit_mode {
         painter.rect_filled(rect, 4.0, body_color(dark_mode, true));
         painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);

@@ -29,7 +29,7 @@ pub fn render_inspector(
     ui.separator();
 
     egui::ScrollArea::vertical()
-        .id_salt("inspector_main_scroll")
+        .id_salt(("panel_inspector_inner_scroll", widget.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.label("Position");
@@ -240,7 +240,7 @@ pub fn render_inspector(
                             .inner_margin(egui::Margin::same(4))
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
-                                    .id_salt("dbc_signal_picker_scroll")
+                                    .id_salt(("panel_signal_search_scroll", widget.id))
                                     .max_height(180.0)
                                     .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
                                         let row_width = ui.available_width();

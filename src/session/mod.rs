@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,7 @@ use crate::cdd::uds_test::{TestStepStatus, TestSuiteRunMode, UdsTestResult, UdsT
 use crate::cdd::CddDatabase;
 use crate::filter::{AnalysisFilter, DEFAULT_MAX_TRACE_FRAMES};
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
-use crate::panel::{EnvVarStore, PanelDefinition};
+use crate::panel::{EnvVarStore, PanelDefinition, PanelWindowState};
 use crate::script_engine::{ScriptController, ScriptEntry};
 use crate::state::{
     parse_hex_bytes, ChannelDiagnosticsState, ChannelProtocol, LinMode, SecurityProviderType,
@@ -344,6 +344,8 @@ pub struct SessionConfig {
     #[serde(default)]
     pub panels: Vec<PanelDefinition>,
     #[serde(default)]
+    pub panel_windows: Vec<PanelWindowState>,
+    #[serde(default)]
     pub env_vars: EnvVarStore,
     #[serde(default = "default_max_trace_frames")]
     pub max_trace_frames: usize,
@@ -496,7 +498,16 @@ impl SessionConfig {
                     signals: window.signals.clone(),
                 })
                 .collect(),
-            panels: Vec::new(),
+            panels: app
+                .panels
+                .iter()
+                .map(|p| p.lock().unwrap().clone())
+                .collect(),
+            panel_windows: app
+                .panel_windows
+                .values()
+                .map(|w| w.lock().unwrap().clone())
+                .collect(),
             env_vars: app
                 .stats
                 .env_vars
@@ -769,6 +780,43 @@ impl SessionConfig {
         if let Ok(mut guard) = app.stats.env_vars.lock() {
             *guard = self.env_vars;
         }
+
+        // Restore panels and their per-window state. Legacy sessions may omit
+        // panel_windows entirely; populate any missing entries with closed
+        // Run/Preview windows so previously saved panels still render.
+        app.panels = self
+            .panels
+            .into_iter()
+            .map(|p| Arc::new(Mutex::new(p)))
+            .collect();
+        if app.panels.is_empty() {
+            app.panels.push(Arc::new(Mutex::new(PanelDefinition {
+                id: 1,
+                title: "Panel".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: Vec::new(),
+            })));
+        }
+        if app.active_panel_idx >= app.panels.len() {
+            app.active_panel_idx = 0;
+        }
+        let mut panel_windows = HashMap::new();
+        for panel in &app.panels {
+            let pid = panel.lock().unwrap().id;
+            let state = self
+                .panel_windows
+                .iter()
+                .find(|state| state.panel_id == pid)
+                .cloned()
+                .unwrap_or_else(|| PanelWindowState {
+                    panel_id: pid,
+                    is_open: false,
+                    design_mode: false,
+                });
+            panel_windows.insert(pid, Arc::new(Mutex::new(state)));
+        }
+        app.panel_windows = panel_windows;
 
         if cdd_errors.is_empty() {
             Ok(())
@@ -1101,6 +1149,7 @@ mod tests {
                 }],
             }],
             panels: Vec::new(),
+            panel_windows: Vec::new(),
             env_vars: HashMap::new(),
         }
     }
@@ -1574,5 +1623,67 @@ mod tests {
         );
         drop(diagnostics);
         fs::remove_file(cdd_path).unwrap();
+    }
+
+    #[test]
+    fn round_trips_panels_and_panel_windows() {
+        let panel = PanelDefinition {
+            id: 7,
+            title: "Imported Panel".to_string(),
+            canvas_size: [800.0, 600.0],
+            grid_size: 16.0,
+            widgets: vec![],
+        };
+        let mut cfg = sample_session_config();
+        cfg.panels = vec![panel.clone()];
+        cfg.panel_windows = vec![
+            PanelWindowState {
+                panel_id: 7,
+                is_open: true,
+                design_mode: false,
+            },
+            PanelWindowState {
+                panel_id: 3,
+                is_open: false,
+                design_mode: true,
+            },
+        ];
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.panels, vec![panel.clone()]);
+        assert_eq!(loaded.panel_windows, cfg.panel_windows);
+
+        // Backwards compatibility: a session with panels but no panel_windows
+        // entries auto-populates closed Run/Preview windows on apply.
+        let mut legacy_json = serde_json::to_value(&cfg).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("panel_windows");
+        let mut legacy: SessionConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.panel_windows.is_empty());
+        assert_eq!(legacy.panels, vec![panel.clone()]);
+        legacy.cdd_can1_path = None;
+        legacy.cdd_can2_path = None;
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let mut app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(
+                crate::script_engine::ScriptController::default(),
+            )),
+        );
+        legacy.apply_to_app(&mut app).unwrap();
+        assert_eq!(
+            app.panels
+                .iter()
+                .map(|p| p.lock().unwrap().clone())
+                .collect::<Vec<_>>(),
+            vec![panel.clone()]
+        );
+        assert_eq!(app.panel_windows.len(), 1);
+        let window = app.panel_windows.get(&7).unwrap();
+        assert!(!window.lock().unwrap().is_open);
+        assert!(!window.lock().unwrap().design_mode);
     }
 }

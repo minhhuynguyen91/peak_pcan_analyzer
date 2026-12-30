@@ -23,10 +23,10 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
-use crate::panel::{DataBinding, PanelDefinition, PanelWidget, WidgetKind};
+use crate::panel::{DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind};
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
-use panel_panel::render_panel_window;
+use panel_panel::{render_panel_popups, PanelEditorTransientState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum PlotStyle {
@@ -123,7 +123,6 @@ pub struct TraceUiState {
     pub show_can1_window: bool,
     pub show_can2_window: bool,
     pub show_console_window: bool,
-    pub show_panel_window: bool,
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub arxml_can1: ArxmlDatabase,
@@ -151,7 +150,6 @@ impl Default for TraceUiState {
             show_can1_window: false,
             show_can2_window: false,
             show_console_window: false,
-            show_panel_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             arxml_can1: ArxmlDatabase::default(),
@@ -222,10 +220,11 @@ pub struct PcanProFdApp {
     pub(crate) offline_frame_count: usize,
     pub(crate) offline_duration_s: f64,
     /// The panels edited/shown in the Panel Designer window.
-    pub(crate) panels: Vec<PanelDefinition>,
+    pub(crate) panels: Vec<Arc<Mutex<PanelDefinition>>>,
+    /// Per-panel popup window state (open/closed + Design/Preview mode).
+    pub(crate) panel_windows: HashMap<u64, Arc<Mutex<PanelWindowState>>>,
+    pub(crate) panel_editor_transient: HashMap<u64, Arc<Mutex<PanelEditorTransientState>>>,
     pub(crate) active_panel_idx: usize,
-    pub(crate) panel_design_mode: bool,
-    pub(crate) panel_selected_widget: Option<u64>,
     pub(crate) show_env_vars_window: bool,
     pub(crate) new_env_var_name: String,
     pub(crate) new_env_var_type: usize,
@@ -265,61 +264,145 @@ impl PcanProFdApp {
             offline_file_name: None,
             offline_frame_count: 0,
             offline_duration_s: 0.0,
-            panels: vec![PanelDefinition {
-                id: 1,
-                title: "Panel".to_string(),
-                canvas_size: [800.0, 600.0],
-                grid_size: 16.0,
-                widgets: vec![
-                    PanelWidget {
-                        id: 1,
-                        pos: [40.0, 40.0],
-                        size: [100.0, 40.0],
-                        binding: DataBinding::None,
-                        kind: WidgetKind::Switch {
-                            on_value: 1.0,
-                            off_value: 0.0,
-                            label: "Switch".to_string(),
-                            send_on_change: true,
+            panels: {
+                let panel = PanelDefinition {
+                    id: 1,
+                    title: "Panel".to_string(),
+                    canvas_size: [800.0, 600.0],
+                    grid_size: 16.0,
+                    widgets: vec![
+                        PanelWidget {
+                            id: 1,
+                            pos: [40.0, 40.0],
+                            size: [100.0, 40.0],
+                            binding: DataBinding::None,
+                            kind: WidgetKind::Switch {
+                                on_value: 1.0,
+                                off_value: 0.0,
+                                label: "Switch".to_string(),
+                                send_on_change: true,
+                            },
                         },
-                    },
-                    PanelWidget {
-                        id: 2,
-                        pos: [160.0, 40.0],
-                        size: [60.0, 60.0],
-                        binding: DataBinding::None,
-                        kind: WidgetKind::Led {
-                            on_value: 1.0,
-                            off_value: 0.0,
-                            on_color: [0, 255, 0, 255],
-                            off_color: [80, 80, 80, 255],
-                            label: "LED".to_string(),
+                        PanelWidget {
+                            id: 2,
+                            pos: [160.0, 40.0],
+                            size: [60.0, 60.0],
+                            binding: DataBinding::None,
+                            kind: WidgetKind::Led {
+                                on_value: 1.0,
+                                off_value: 0.0,
+                                on_color: [0, 255, 0, 255],
+                                off_color: [80, 80, 80, 255],
+                                label: "LED".to_string(),
+                            },
                         },
-                    },
-                    PanelWidget {
-                        id: 3,
-                        pos: [40.0, 100.0],
-                        size: [120.0, 30.0],
-                        binding: DataBinding::None,
-                        kind: WidgetKind::NumericInput {
-                            min: 0.0,
-                            max: 100.0,
-                            step: 1.0,
-                            unit: "".to_string(),
-                            label: "Value".to_string(),
-                            send_on_change: false,
+                        PanelWidget {
+                            id: 3,
+                            pos: [40.0, 100.0],
+                            size: [120.0, 30.0],
+                            binding: DataBinding::None,
+                            kind: WidgetKind::NumericInput {
+                                min: 0.0,
+                                max: 100.0,
+                                step: 1.0,
+                                unit: "".to_string(),
+                                label: "Value".to_string(),
+                                send_on_change: false,
+                            },
                         },
-                    },
-                ],
-            }],
+                    ],
+                };
+                vec![Arc::new(Mutex::new(panel))]
+            },
+            panel_windows: HashMap::from([(1, Arc::new(Mutex::new(PanelWindowState::new(1))))]),
             active_panel_idx: 0,
-            panel_design_mode: true,
-            panel_selected_widget: None,
+            panel_editor_transient: HashMap::new(),
             show_env_vars_window: false,
             new_env_var_name: String::new(),
             new_env_var_type: 0,
             new_env_var_value: "0".to_string(),
         }
+    }
+
+    /// Ensure a panel has an open window state, creating it with `is_open =
+    /// true` and `design_mode = false` when absent.
+    pub fn open_panel(&mut self, panel_id: u64) {
+        self.panel_windows
+            .entry(panel_id)
+            .or_insert_with(|| Arc::new(Mutex::new(PanelWindowState::new(panel_id))))
+            .lock()
+            .unwrap()
+            .is_open = true;
+    }
+
+    pub fn close_panel(&mut self, panel_id: u64) {
+        if let Some(state) = self.panel_windows.get(&panel_id) {
+            state.lock().unwrap().is_open = false;
+        }
+    }
+
+    /// Remove a panel and its window state, keeping `active_panel_idx` valid.
+    pub fn remove_panel(&mut self, panel_id: u64) {
+        self.panels
+            .retain(|p| p.lock().unwrap().id != panel_id);
+        self.panel_windows.remove(&panel_id);
+        self.panel_editor_transient.remove(&panel_id);
+        if self.active_panel_idx >= self.panels.len() {
+            self.active_panel_idx = self.panels.len().saturating_sub(1);
+        }
+    }
+
+    /// Import a `.panel.json` export from `path`, adding it to the workspace and
+    /// opening it in Run Mode (`is_open = true, design_mode = false`).
+    pub fn import_panel_from_path(&mut self, path: &std::path::Path) -> Option<u64> {
+        let contents = std::fs::read_to_string(path).ok()?;
+        let export: PanelExportFile = serde_json::from_str(&contents).or_else(|_| {
+            serde_json::from_str::<PanelDefinition>(&contents).map(|panel| PanelExportFile {
+                format_version: 1,
+                panel,
+                referenced_env_vars: Default::default(),
+            })
+        })
+        .ok()?;
+        let env_vars = self.stats.env_vars.clone();
+        let Ok(mut env_guard) = env_vars.lock() else {
+            return None;
+        };
+        let new_id = export.into_workspace(&mut self.panels, &mut env_guard);
+        self.active_panel_idx = self
+            .panels
+            .iter()
+            .position(|p| p.lock().unwrap().id == new_id)
+            .unwrap_or(0);
+        self.open_panel(new_id);
+        if let Some(state) = self.panel_windows.get(&new_id) {
+            state.lock().unwrap().design_mode = false;
+        }
+        Some(new_id)
+    }
+
+    /// Create a blank panel and open its popup window, optionally in Design Mode.
+    pub fn create_panel(&mut self, design_mode: bool) -> u64 {
+        let new_id = self
+            .panels
+            .iter()
+            .map(|p| p.lock().unwrap().id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.panels.push(Arc::new(Mutex::new(PanelDefinition {
+            id: new_id,
+            title: format!("Panel {}", new_id),
+            canvas_size: [800.0, 600.0],
+            grid_size: 16.0,
+            widgets: Vec::new(),
+        })));
+        self.active_panel_idx = self.panels.len() - 1;
+        self.open_panel(new_id);
+        if let Some(state) = self.panel_windows.get(&new_id) {
+            state.lock().unwrap().design_mode = design_mode;
+        }
+        new_id
     }
 }
 
@@ -343,7 +426,7 @@ impl eframe::App for PcanProFdApp {
         cdd_panel::render_diag_window(self, ctx);
         console_panel::render_console_window(self, ctx);
 
-        render_panel_window(self, ctx, self.dark_mode);
+        render_panel_popups(self, ctx, self.dark_mode);
 
         if self.bus_stats_window.open {
             let selected_channel = self.bus_stats_window.selected_channel;

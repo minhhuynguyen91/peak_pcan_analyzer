@@ -127,6 +127,8 @@ fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool
             }
         }
 
+        render_panels_selector(app, ui);
+
         ui.separator();
 
         // Session Config & Theme Controls (wrapped cleanly on narrow windows)
@@ -179,6 +181,77 @@ fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool
             }
         }
     });
+}
+
+/// Panels selector: lists every loaded/imported panel by title, flags open
+/// popups with `[Open]`, and opens the selected panel's popup window in Run
+/// Mode. Also provides "Import Panel..." (via `.panel.json`) and "+ New Panel"
+/// (Design Mode) actions.
+fn render_panels_selector(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
+    let active_idx = app.active_panel_idx;
+    let selected_title = if app.panels.is_empty() {
+        "No Panels".to_string()
+    } else {
+        app.panels
+            .get(active_idx)
+            .map(|p| p.lock().unwrap().title.clone())
+            .unwrap_or_else(|| "Panels".to_string())
+    };
+
+    // Snapshot panel metadata so the popup closure can mutate `app` freely.
+    let panels: Vec<(usize, u64, String, bool)> = app
+        .panels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let p = p.lock().unwrap();
+            let is_open = app
+                .panel_windows
+                .get(&p.id)
+                .map(|w| w.lock().unwrap().is_open)
+                .unwrap_or(false);
+            (i, p.id, p.title.clone(), is_open)
+        })
+        .collect();
+
+    egui::ComboBox::from_id_salt("toolbar_panels_combo")
+        .selected_text(selected_title)
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            for (i, panel_id, title, is_open) in &panels {
+                let label = if *is_open {
+                    format!("{title}  [Open]")
+                } else {
+                    title.clone()
+                };
+                if ui.selectable_label(*i == active_idx, label).clicked() {
+                    app.active_panel_idx = *i;
+                    app.open_panel(*panel_id);
+                    if let Some(state) = app.panel_windows.get(panel_id) {
+                        state.lock().unwrap().design_mode = false;
+                    }
+                }
+            }
+            ui.separator();
+            if ui.button("+ Create New Panel").clicked() {
+                let new_id = app.create_panel(true);
+                if let Some(transient) = app.panel_editor_transient.get(&new_id) {
+                    transient.lock().unwrap().selected_widget = None;
+                }
+            }
+            if ui.button("Import Panel...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Panel JSON", &["panel.json", "json"])
+                    .pick_file()
+                {
+                    let _ = app.import_panel_from_path(&path);
+                }
+            }
+        });
+    ui.separator();
+    if ui.button("Env Vars").clicked() {
+        app.show_env_vars_window = true;
+    }
 }
 
 /// Bottom deck: Measurement execution controls + stacked hardware channel cards with breakline
