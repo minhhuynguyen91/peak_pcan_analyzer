@@ -82,7 +82,7 @@ mod tests {
     use serde_json;
 
     #[test]
-    fn session_round_trip_all_14_widget_types() {
+    fn session_round_trip_all_16_widget_types() {
         let widgets: Vec<PanelWidget> = vec![
             PanelWidget {
                 id: 1,
@@ -255,6 +255,34 @@ mod tests {
                     border_color: [100, 100, 100, 255],
                 },
             },
+            PanelWidget {
+                id: 15,
+                pos: [140.0, 140.0],
+                size: [180.0, 48.0],
+                binding: DataBinding::EnvVar {
+                    name: "text_input".to_string(),
+                },
+                kind: WidgetKind::TextInput {
+                    placeholder: "Enter text...".to_string(),
+                    label: "Input".to_string(),
+                    send_on_enter: true,
+                    max_len: 128,
+                },
+            },
+            PanelWidget {
+                id: 16,
+                pos: [150.0, 150.0],
+                size: [180.0, 48.0],
+                binding: DataBinding::EnvVar {
+                    name: "text_output".to_string(),
+                },
+                kind: WidgetKind::TextOutput {
+                    prefix: "> ".to_string(),
+                    suffix: " <".to_string(),
+                    label: "Output".to_string(),
+                    monospace: true,
+                },
+            },
         ];
 
         let panel = PanelDefinition {
@@ -268,6 +296,203 @@ mod tests {
         let json = serde_json::to_string_pretty(&panel).unwrap();
         let deserialized: PanelDefinition = serde_json::from_str(&json).unwrap();
         assert_eq!(panel, deserialized);
+    }
+
+    mod export_tests {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        fn env_var(value: EnvVarType) -> EnvVar {
+            EnvVar {
+                value: value.clone(),
+                metadata: EnvVarMetadata {
+                    initial: value,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn widget(id: u64, binding: DataBinding) -> PanelWidget {
+            PanelWidget {
+                id,
+                pos: [0.0, 0.0],
+                size: [80.0, 40.0],
+                binding,
+                kind: WidgetKind::default(),
+            }
+        }
+
+        #[test]
+        fn export_file_only_includes_referenced_env_vars() {
+            let mut env_store = EnvVarStore::new();
+            env_store.insert("used".into(), env_var(EnvVarType::Float(5.0)));
+            env_store.insert("unused".into(), env_var(EnvVarType::Int(3)));
+            let panel = PanelDefinition {
+                id: 2,
+                title: "Panel".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![
+                    widget(
+                        1,
+                        DataBinding::EnvVar {
+                            name: "used".to_string(),
+                        },
+                    ),
+                    widget(2, DataBinding::None),
+                ],
+            };
+
+            let export = PanelExportFile::from_panel(&panel, &env_store);
+            assert_eq!(export.format_version, 1);
+            assert_eq!(export.panel, panel);
+            assert_eq!(export.referenced_env_vars.len(), 1);
+            assert_eq!(
+                export.referenced_env_vars["used"].value,
+                EnvVarType::Float(5.0)
+            );
+            assert!(!export.referenced_env_vars.contains_key("unused"));
+
+            let json = serde_json::to_string(&export).unwrap();
+            let parsed: PanelExportFile = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, export);
+        }
+
+        #[test]
+        fn import_remaps_ids_suffixes_titles_and_merges_env_vars() {
+            let existing = PanelDefinition {
+                id: 5,
+                title: "Demo".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![widget(10, DataBinding::None)],
+            };
+            let mut existing_panels = vec![Arc::new(Mutex::new(existing))];
+            let mut existing_env = EnvVarStore::new();
+            existing_env.insert("used".into(), env_var(EnvVarType::Float(1.0)));
+
+            let mut export_env = EnvVarStore::new();
+            export_env.insert("used".into(), env_var(EnvVarType::Float(2.0)));
+            export_env.insert(
+                "fresh".into(),
+                env_var(EnvVarType::String("hi".to_string())),
+            );
+            let exported = PanelDefinition {
+                id: 99,
+                title: "Demo".to_string(),
+                canvas_size: [640.0, 480.0],
+                grid_size: 8.0,
+                widgets: vec![
+                    widget(
+                        1,
+                        DataBinding::EnvVar {
+                            name: "used".to_string(),
+                        },
+                    ),
+                    widget(
+                        2,
+                        DataBinding::EnvVar {
+                            name: "fresh".to_string(),
+                        },
+                    ),
+                ],
+            };
+            let export = PanelExportFile::from_panel(&exported, &export_env);
+            assert_eq!(export.referenced_env_vars.len(), 2);
+
+            let new_id = export.into_workspace(&mut existing_panels, &mut existing_env);
+            assert_eq!(new_id, 6);
+            assert_eq!(existing_panels.len(), 2);
+
+            // Existing env var is not overwritten; missing ones are imported.
+            assert_eq!(existing_env["used"].value, EnvVarType::Float(1.0));
+            assert_eq!(
+                existing_env["fresh"].value,
+                EnvVarType::String("hi".to_string())
+            );
+
+            let imported = existing_panels[1].lock().unwrap();
+            assert_eq!(imported.id, 6);
+            assert_eq!(imported.title, "Demo (Imported)");
+            assert_eq!(imported.canvas_size, [640.0, 480.0]);
+            assert_eq!(imported.grid_size, 8.0);
+            assert_eq!(imported.widgets[0].id, 11);
+            assert_eq!(imported.widgets[1].id, 12);
+            assert_eq!(
+                imported.widgets[0].binding,
+                DataBinding::EnvVar {
+                    name: "used".to_string(),
+                }
+            );
+            assert_eq!(
+                imported.widgets[1].binding,
+                DataBinding::EnvVar {
+                    name: "fresh".to_string(),
+                }
+            );
+        }
+
+        #[test]
+        fn import_uses_max_existing_widget_id_across_all_panels() {
+            let first = PanelDefinition {
+                id: 1,
+                title: "A".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![widget(7, DataBinding::None)],
+            };
+            let second = PanelDefinition {
+                id: 4,
+                title: "B".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![widget(20, DataBinding::None)],
+            };
+            let mut existing_panels = vec![
+                Arc::new(Mutex::new(first)),
+                Arc::new(Mutex::new(second)),
+            ];
+            let mut existing_env = EnvVarStore::new();
+            let exported = PanelDefinition {
+                id: 50,
+                title: "Fresh".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![widget(1, DataBinding::None)],
+            };
+            let export = PanelExportFile::from_panel(&exported, &EnvVarStore::new());
+
+            let new_id = export.into_workspace(&mut existing_panels, &mut existing_env);
+            assert_eq!(new_id, 5);
+            let imported = existing_panels[2].lock().unwrap();
+            assert_eq!(imported.title, "Fresh");
+            assert_eq!(imported.widgets[0].id, 21);
+        }
+
+        #[test]
+        fn documented_example_panel_file_deserializes() {
+            let raw = include_str!("../../docs/examples/demo_panel.panel.json");
+            let export: PanelExportFile =
+                serde_json::from_str(raw).expect("example panel JSON parses");
+            assert_eq!(export.format_version, 1);
+            assert_eq!(export.panel.title, "Engine Demo");
+            assert_eq!(export.panel.widgets.len(), 5);
+            assert!(export.panel.widgets.iter().any(|w| matches!(
+                &w.binding,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 256,
+                    ..
+                }
+            )));
+            let mut env_names: Vec<&str> = export
+                .referenced_env_vars
+                .keys()
+                .map(String::as_str)
+                .collect();
+            env_names.sort_unstable();
+            assert_eq!(env_names, vec!["ignition", "status", "target_speed"]);
+        }
     }
 }
 

@@ -600,6 +600,9 @@ impl TraceBuffer {
         while self.frames.len() > new_capacity {
             self.frames.pop_front();
         }
+        if new_capacity < self.frames.capacity() {
+            self.frames.shrink_to(new_capacity);
+        }
         self.capacity = new_capacity;
         self.base_seq_id = self
             .frames

@@ -15,6 +15,24 @@ use tokio::sync::mpsc;
 
 /// Repaint interval for live panel popups while acquisition is running.
 const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+/// Fixed width of the Design Mode widget palette side panel.
+const PALETTE_PANEL_WIDTH: f32 = 176.0;
+/// Fixed width of the Design Mode property inspector side panel.
+const INSPECTOR_PANEL_WIDTH: f32 = 264.0;
+/// Minimum virtual canvas size so widgets can be placed beyond the nominal
+/// `canvas_size` even when the window is small.
+const MIN_CANVAS_WIDTH: f32 = 1600.0;
+const MIN_CANVAS_HEIGHT: f32 = 1200.0;
+
+/// Virtual canvas size: at least the panel's nominal canvas, the minimum design
+/// surface, and the currently available viewport so the grid fills and scales
+/// up with the panel window as it is enlarged.
+fn canvas_virtual_size(panel: &PanelDefinition, available: egui::Vec2) -> egui::Vec2 {
+    egui::vec2(
+        panel.canvas_size[0].max(MIN_CANVAS_WIDTH).max(available.x),
+        panel.canvas_size[1].max(MIN_CANVAS_HEIGHT).max(available.y),
+    )
+}
 
 /// Per-panel transient editor state: drag/resize accumulators, snap setting,
 /// DBC signal search query, the selected widget, and the last-known window
@@ -217,12 +235,22 @@ fn render_panel_canvas(
 ) {
     let grid_size = panel.grid_size;
     let selected_widget_id = transient.selected_widget;
-    let virtual_size = egui::vec2(
-        panel.canvas_size[0].max(1600.0),
-        panel.canvas_size[1].max(1200.0),
-    );
+    let virtual_size = canvas_virtual_size(panel, ui.available_size());
     let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
     let dbc_pairs: [(ChannelId, &DbcDatabase); 2] = [(ChannelId(1), dbc_a), (ChannelId(2), dbc_b)];
+
+    // Ensure every DBC-bound signal on this panel is tracked by the runtime
+    // cache so incoming trace frames keep its displayed value up to date.
+    for widget in &panel.widgets {
+        if let DataBinding::DbcSignal {
+            channel,
+            message_id,
+            signal_name,
+        } = &widget.binding
+        {
+            runtime.bind_dbc_signal(*channel, *message_id, signal_name.clone());
+        }
+    }
 
 egui::ScrollArea::both()
                 .auto_shrink([false, false])
@@ -667,9 +695,10 @@ pub fn show_panel_popup(
 
             let mut design_mode = win_guard.design_mode && !is_running;
 
-            egui::CentralPanel::default().show(popup_ctx, |ui| {
-                // 1. Per-panel toolbar: prominent two-state mode switcher.
-                ui.horizontal_wrapped(|ui| {
+            // 1. Per-panel toolbar: prominent two-state mode switcher.
+            egui::TopBottomPanel::top(egui::Id::new(("panel_toolbar", panel_id)))
+                .show(popup_ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(!design_mode, "Preview Mode")
                         .clicked()
@@ -727,70 +756,66 @@ pub fn show_panel_popup(
                             transient_guard.confirm_delete = true;
                         }
                     }
+                    });
                 });
 
-                // 2. Body: palette | canvas | inspector in Design Mode, canvas
-                //    only in Run Mode.
-                if design_mode {
-                    ui.columns(3, |cols| {
+            // 2. Body: fixed-width palette and inspector side panels in Design
+            //    Mode; the canvas fills the remaining window width in both
+            //    modes and its grid expands as the OS window is enlarged.
+            if design_mode {
+                egui::SidePanel::left(egui::Id::new(("panel_palette_panel", panel_id)))
+                    .resizable(false)
+                    .exact_width(PALETTE_PANEL_WIDTH)
+                    .show(popup_ctx, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("panel_palette_scroll")
-                            .show(&mut cols[0], |ui| {
-                            ui.heading("Widgets");
-                            ui.separator();
-                            ui.with_layout(
-                                egui::Layout::top_down_justified(egui::Align::LEFT),
-                                |ui| {
-                                    for &(icon, widget_name) in PALETTE_WIDGETS {
-                                        let label = format!("{}  {}", icon, widget_name);
-                                        if ui
-                                            .add_sized(
-                                                [ui.available_width(), 26.0],
-                                                egui::Button::new(label)
-                                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                            )
-                                            .clicked()
-                                        {
-                                            let (size, kind) =
-                                                default_widget_spec(widget_name);
-                                            let new_id = panel_guard
-                                                .widgets
-                                                .iter()
-                                                .map(|w| w.id)
-                                                .max()
-                                                .unwrap_or(0)
-                                                + 1;
-                                            panel_guard.widgets.push(PanelWidget {
-                                                id: new_id,
-                                                pos: [60.0, 60.0],
-                                                size,
-                                                binding: DataBinding::None,
-                                                kind,
-                                            });
-                                            transient_guard.selected_widget = Some(new_id);
-                                            transient_guard.signal_search_query.clear();
+                            .show(ui, |ui| {
+                                ui.heading("Widgets");
+                                ui.separator();
+                                ui.with_layout(
+                                    egui::Layout::top_down_justified(egui::Align::LEFT),
+                                    |ui| {
+                                        for &(icon, widget_name) in PALETTE_WIDGETS {
+                                            let label = format!("{}  {}", icon, widget_name);
+                                            if ui
+                                                .add_sized(
+                                                    [ui.available_width(), 26.0],
+                                                    egui::Button::new(label)
+                                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                                )
+                                                .clicked()
+                                            {
+                                                let (size, kind) =
+                                                    default_widget_spec(widget_name);
+                                                let new_id = panel_guard
+                                                    .widgets
+                                                    .iter()
+                                                    .map(|w| w.id)
+                                                    .max()
+                                                    .unwrap_or(0)
+                                                    + 1;
+                                                panel_guard.widgets.push(PanelWidget {
+                                                    id: new_id,
+                                                    pos: [60.0, 60.0],
+                                                    size,
+                                                    binding: DataBinding::None,
+                                                    kind,
+                                                });
+                                                transient_guard.selected_widget = Some(new_id);
+                                                transient_guard.signal_search_query.clear();
+                                            }
                                         }
-                                    }
-                                },
-                            );
-                        });
+                                    },
+                                );
+                            });
+                    });
 
-                        render_panel_canvas(
-                            &mut cols[1],
-                            popup_ctx,
-                            &mut *panel_guard,
-                            runtime,
-                            &mut *env_guard,
-                            dbc_a,
-                            dbc_b,
-                            &cmd_tx,
-                            dark_mode,
-                            design_mode,
-                            &mut *transient_guard,
-                        );
-
+                egui::SidePanel::right(egui::Id::new(("panel_inspector_panel", panel_id)))
+                    .resizable(false)
+                    .exact_width(INSPECTOR_PANEL_WIDTH)
+                    .show(popup_ctx, |ui| {
                         render_inspector_panel(
-                            &mut cols[2],
+                            ui,
                             &mut *panel_guard,
                             &mut *env_guard,
                             dbc_a,
@@ -799,21 +824,22 @@ pub fn show_panel_popup(
                             &mut *transient_guard,
                         );
                     });
-                } else {
-                    render_panel_canvas(
-                        ui,
-                        popup_ctx,
-                        &mut *panel_guard,
-                        runtime,
-                        &mut *env_guard,
-                        dbc_a,
-                        dbc_b,
-                        &cmd_tx,
-                        dark_mode,
-                        design_mode,
-                        &mut *transient_guard,
-                    );
-                }
+            }
+
+            egui::CentralPanel::default().show(popup_ctx, |ui| {
+                render_panel_canvas(
+                    ui,
+                    popup_ctx,
+                    &mut *panel_guard,
+                    runtime,
+                    &mut *env_guard,
+                    dbc_a,
+                    dbc_b,
+                    &cmd_tx,
+                    dark_mode,
+                    design_mode,
+                    &mut *transient_guard,
+                );
 
                 // Remember the content rect so keyboard shortcuts focus this
                 // popup when the pointer is over it.
@@ -998,5 +1024,77 @@ fn render_env_vars_editor(
 
     if let Some(k) = to_delete {
         guard.remove(&k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_value_snaps_only_when_enabled_and_grid_positive() {
+        assert_eq!(snap_value(23.0, 16.0, true), 16.0);
+        assert_eq!(snap_value(24.0, 16.0, true), 32.0);
+        assert_eq!(snap_value(23.0, 16.0, false), 23.0);
+        assert_eq!(snap_value(23.0, 0.0, true), 23.0);
+        assert_eq!(snap_value(-4.0, 0.0, false), -4.0);
+    }
+
+    #[test]
+    fn canvas_virtual_size_fills_viewport_and_respects_minimum_and_panel_size() {
+        let panel_with_size = |size: [f32; 2]| PanelDefinition {
+            id: 1,
+            title: "Panel".to_string(),
+            canvas_size: size,
+            grid_size: 16.0,
+            widgets: Vec::new(),
+        };
+        let small = panel_with_size([800.0, 600.0]);
+
+        // Small windows keep the minimum design surface.
+        assert_eq!(
+            canvas_virtual_size(&small, egui::vec2(400.0, 300.0)),
+            egui::vec2(MIN_CANVAS_WIDTH, MIN_CANVAS_HEIGHT)
+        );
+        // Enlarging the window grows the canvas to fill the available area.
+        assert_eq!(
+            canvas_virtual_size(&small, egui::vec2(2200.0, 1300.0)),
+            egui::vec2(2200.0, 1300.0)
+        );
+        // A panel configured larger than the window/minimum is never shrunk.
+        let large = panel_with_size([3000.0, 2000.0]);
+        assert_eq!(
+            canvas_virtual_size(&large, egui::vec2(500.0, 400.0)),
+            egui::vec2(3000.0, 2000.0)
+        );
+    }
+
+    #[test]
+    fn every_palette_widget_has_a_matching_default_spec() {
+        assert_eq!(PALETTE_WIDGETS.len(), 16);
+        for &(_icon, name) in PALETTE_WIDGETS {
+            let (size, kind) = default_widget_spec(name);
+            assert!(size[0] > 0.0 && size[1] > 0.0, "bad size for {name}");
+            let matches_kind = matches!(
+                (name, &kind),
+                ("LED", WidgetKind::Led { .. })
+                    | ("Switch", WidgetKind::Switch { .. })
+                    | ("Odometer", WidgetKind::Odometer { .. })
+                    | ("Numeric Display", WidgetKind::NumericDisplay { .. })
+                    | ("Numeric Input", WidgetKind::NumericInput { .. })
+                    | ("Slider", WidgetKind::Slider { .. })
+                    | ("Button", WidgetKind::Button { .. })
+                    | ("Text Label", WidgetKind::TextLabel { .. })
+                    | ("Text Input", WidgetKind::TextInput { .. })
+                    | ("Text Output", WidgetKind::TextOutput { .. })
+                    | ("Gauge", WidgetKind::Gauge { .. })
+                    | ("Progress Bar", WidgetKind::ProgressBar { .. })
+                    | ("Enum ComboBox", WidgetKind::EnumComboBox { .. })
+                    | ("Hex Display", WidgetKind::HexDisplay { .. })
+                    | ("Multi-State LED", WidgetKind::MultiStateLed { .. })
+                    | ("Group Box", WidgetKind::GroupBox { .. })
+            );
+            assert!(matches_kind, "palette {name} produced {kind:?}");
+        }
     }
 }

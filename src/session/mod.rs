@@ -1648,11 +1648,24 @@ mod tests {
                 design_mode: true,
             },
         ];
+        cfg.env_vars.insert(
+            "rpm".to_string(),
+            crate::panel::EnvVar {
+                value: crate::panel::EnvVarType::Int(1200),
+                metadata: crate::panel::EnvVarMetadata {
+                    min: 0.0,
+                    max: 9000.0,
+                    initial: crate::panel::EnvVarType::Int(0),
+                    unit: "rpm".to_string(),
+                },
+            },
+        );
 
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.panels, vec![panel.clone()]);
         assert_eq!(loaded.panel_windows, cfg.panel_windows);
+        assert_eq!(loaded.env_vars, cfg.env_vars);
 
         // Backwards compatibility: a session with panels but no panel_windows
         // entries auto-populates closed Run/Preview windows on apply.
@@ -1685,5 +1698,9 @@ mod tests {
         let window = app.panel_windows.get(&7).unwrap();
         assert!(!window.lock().unwrap().is_open);
         assert!(!window.lock().unwrap().design_mode);
+        assert_eq!(
+            app.stats.env_vars.lock().unwrap()["rpm"].value,
+            crate::panel::EnvVarType::Int(1200)
+        );
     }
 }

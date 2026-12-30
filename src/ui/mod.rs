@@ -190,6 +190,164 @@ mod tests {
         assert!(!state.show_can1_window);
         assert!(!state.show_can2_window);
     }
+
+    fn test_app() -> PcanProFdApp {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(SharedStats::default());
+        // Keep the trace buffer tiny so these UI tests do not distort the
+        // process-wide RSS measurement in the backend stress test.
+        stats.set_max_trace_frames(16);
+        PcanProFdApp::new(
+            cmd_tx,
+            stats,
+            Arc::new(Mutex::new(crate::script_engine::ScriptController::default())),
+        )
+    }
+
+    fn temp_panel_path(name: &str) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "pcan_panel_ui_test_{}_{name}.json",
+            std::process::id()
+        ));
+        path
+    }
+
+    #[test]
+    fn create_and_remove_panel_updates_window_state_and_active_index() {
+        let mut app = test_app();
+        assert_eq!(app.panels.len(), 1);
+        assert_eq!(app.panels[0].lock().unwrap().title, "Panel");
+
+        let design_id = app.create_panel(true);
+        assert_eq!(design_id, 2);
+        assert_eq!(app.active_panel_idx, 1);
+        {
+            let state = app.panel_windows.get(&design_id).unwrap().lock().unwrap();
+            assert!(state.is_open);
+            assert!(state.design_mode);
+        }
+
+        let preview_id = app.create_panel(false);
+        assert_eq!(preview_id, 3);
+        {
+            let state = app.panel_windows.get(&preview_id).unwrap().lock().unwrap();
+            assert!(state.is_open);
+            assert!(!state.design_mode);
+        }
+
+        app.close_panel(design_id);
+        assert!(!app
+            .panel_windows
+            .get(&design_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_open);
+
+        app.remove_panel(preview_id);
+        assert_eq!(app.panels.len(), 2);
+        assert_eq!(app.active_panel_idx, 1);
+        assert!(!app.panel_windows.contains_key(&preview_id));
+        assert!(!app.panel_editor_transient.contains_key(&preview_id));
+
+        app.remove_panel(design_id);
+        assert_eq!(app.panels.len(), 1);
+        assert_eq!(app.active_panel_idx, 0);
+
+        app.open_panel(42);
+        let state = app.panel_windows.get(&42).unwrap().lock().unwrap();
+        assert!(state.is_open);
+        assert!(!state.design_mode);
+    }
+
+    #[test]
+    fn import_panel_supports_export_envelope_and_legacy_definition() {
+        let mut app = test_app();
+        let export = PanelExportFile::from_panel(
+            &PanelDefinition {
+                id: 99,
+                title: "Panel".to_string(),
+                canvas_size: [640.0, 480.0],
+                grid_size: 8.0,
+                widgets: vec![PanelWidget {
+                    id: 1,
+                    pos: [48.0, 48.0],
+                    size: [120.0, 40.0],
+                    binding: DataBinding::EnvVar {
+                        name: "mode".to_string(),
+                    },
+                    kind: WidgetKind::default(),
+                }],
+            },
+            &HashMap::from([(
+                "mode".to_string(),
+                crate::panel::EnvVar {
+                    value: crate::panel::EnvVarType::String("auto".to_string()),
+                    metadata: crate::panel::EnvVarMetadata::default(),
+                },
+            )]),
+        );
+        let envelope_path = temp_panel_path("envelope");
+        std::fs::write(
+            &envelope_path,
+            serde_json::to_string_pretty(&export).unwrap(),
+        )
+        .unwrap();
+        let new_id = app
+            .import_panel_from_path(&envelope_path)
+            .expect("export envelope imports");
+        std::fs::remove_file(&envelope_path).ok();
+
+        assert_eq!(new_id, 2);
+        assert_eq!(app.active_panel_idx, 1);
+        {
+            let imported = app.panels[1].lock().unwrap();
+            assert_eq!(imported.id, 2);
+            assert_eq!(imported.title, "Panel (Imported)");
+            // Existing default panel uses widget IDs 1..=3.
+            assert_eq!(imported.widgets[0].id, 4);
+            assert_eq!(imported.canvas_size, [640.0, 480.0]);
+        }
+        assert_eq!(
+            app.stats.env_vars.lock().unwrap()["mode"].value,
+            crate::panel::EnvVarType::String("auto".to_string())
+        );
+        {
+            let state = app.panel_windows.get(&new_id).unwrap().lock().unwrap();
+            assert!(state.is_open);
+            assert!(!state.design_mode);
+        }
+
+        let legacy = PanelDefinition {
+            id: 7,
+            title: "Legacy".to_string(),
+            canvas_size: [800.0, 600.0],
+            grid_size: 16.0,
+            widgets: Vec::new(),
+        };
+        let legacy_path = temp_panel_path("legacy");
+        std::fs::write(&legacy_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let legacy_id = app
+            .import_panel_from_path(&legacy_path)
+            .expect("bare PanelDefinition imports");
+        std::fs::remove_file(&legacy_path).ok();
+        assert_eq!(legacy_id, 3);
+        assert_eq!(app.active_panel_idx, 2);
+        assert_eq!(app.panels[2].lock().unwrap().title, "Legacy");
+        assert!(app
+            .panel_windows
+            .get(&legacy_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_open);
+
+        let invalid_path = temp_panel_path("invalid");
+        std::fs::write(&invalid_path, "{ not json").unwrap();
+        assert_eq!(app.import_panel_from_path(&invalid_path), None);
+        std::fs::remove_file(&invalid_path).ok();
+    }
 }
 
 pub struct PcanProFdApp {

@@ -1,0 +1,128 @@
+{
+  "format_version": 1,
+  "panel": {
+    "id": 1,
+    "title": "Engine Demo",
+    "canvas_size": [800.0, 600.0],
+    "grid_size": 16.0,
+    "widgets": [
+      {
+        "id": 1,
+        "pos": [32.0, 32.0],
+        "size": [320.0, 200.0],
+        "binding": "None",
+        "kind": {
+          "GroupBox": {
+            "title": "Engine",
+            "border_color": [100, 100, 100, 255]
+          }
+        }
+      },
+      {
+        "id": 2,
+        "pos": [48.0, 72.0],
+        "size": [160.0, 144.0],
+        "binding": {
+          "DbcSignal": {
+            "channel": 1,
+            "message_id": 256,
+            "signal_name": "EngineSpeed"
+          }
+        },
+        "kind": {
+          "Gauge": {
+            "min": 0.0,
+            "max": 8000.0,
+            "warn_threshold": 6000.0,
+            "danger_threshold": 7000.0,
+            "major_ticks": 8,
+            "unit": "rpm",
+            "label": "Engine Speed"
+          }
+        }
+      },
+      {
+        "id": 3,
+        "pos": [224.0, 72.0],
+        "size": [112.0, 40.0],
+        "binding": {
+          "EnvVar": {
+            "name": "ignition"
+          }
+        },
+        "kind": {
+          "Switch": {
+            "on_value": 1.0,
+            "off_value": 0.0,
+            "label": "Ignition",
+            "send_on_change": true
+          }
+        }
+      },
+      {
+        "id": 4,
+        "pos": [224.0, 128.0],
+        "size": [112.0, 44.0],
+        "binding": {
+          "EnvVar": {
+            "name": "target_speed"
+          }
+        },
+        "kind": {
+          "NumericDisplay": {
+            "decimals": 1,
+            "unit": "km/h",
+            "label": "Target Speed"
+          }
+        }
+      },
+      {
+        "id": 5,
+        "pos": [48.0, 256.0],
+        "size": [240.0, 48.0],
+        "binding": {
+          "EnvVar": {
+            "name": "status"
+          }
+        },
+        "kind": {
+          "TextOutput": {
+            "prefix": "Status: ",
+            "suffix": "",
+            "label": "State",
+            "monospace": true
+          }
+        }
+      }
+    ]
+  },
+  "referenced_env_vars": {
+    "ignition": {
+      "value": { "Bool": true },
+      "metadata": {
+        "min": 0.0,
+        "max": 1.0,
+        "initial": { "Bool": false },
+        "unit": ""
+      }
+    },
+    "target_speed": {
+      "value": { "Float": 120.0 },
+      "metadata": {
+        "min": 0.0,
+        "max": 250.0,
+        "initial": { "Float": 0.0 },
+        "unit": "km/h"
+      }
+    },
+    "status": {
+      "value": { "String": "Ready" },
+      "metadata": {
+        "min": 0.0,
+        "max": 0.0,
+        "initial": { "String": "" },
+        "unit": ""
+      }
+    }
+  }
+}

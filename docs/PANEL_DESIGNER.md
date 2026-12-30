@@ -1,0 +1,258 @@
+# Panel Designer (HMI)
+
+The Panel Designer lets you build small operator panels (dashboards) from
+widgets, bind them to DBC signals or environment variables, and run them in
+their own native windows while CAN traffic is live.
+
+Each panel is opened as its own popup viewport, so it can be moved and resized
+independently of the main application window and of other panels. A fresh
+workspace starts with a demo panel containing a Switch, an LED, and a Numeric
+Input.
+
+## Quick start
+
+1. Select the Panels combo box in the top toolbar (it shows the active panel or
+   `No Panels`) and choose **+ Create New Panel**. The panel opens in **Design
+   Mode**.
+2. Add widgets from the **Widgets** palette on the left.
+3. Click a widget on the canvas and edit its properties in the **Property
+   Inspector** on the right.
+4. Load a DBC file for CAN 1 or CAN 2 in the main window if you want to bind
+   widgets to signals, then choose **DBC Signal** as the binding source.
+5. Switch to **Preview Mode** and press **Start** to use the panel live.
+
+Use **Import Panel...** in the Panels combo box to load a `.panel.json` file;
+imported panels are appended to the current workspace and opened in Preview
+Mode. A ready-to-import example lives in
+[`docs/examples/demo_panel.panel.json`](examples/demo_panel.panel.json).
+
+## Design Mode vs. Preview Mode
+
+Every panel window has a two-state switcher in its toolbar:
+
+- **Preview Mode** — the normal runtime view. Widgets are interactive and show
+  live data.
+- **Design Mode** — editing view with the widget palette, grid, canvas
+  selection/resize handles, and the Property Inspector. Design Mode is
+  automatically disabled while acquisition is running; stop measurement first.
+  The widget palette on the left and the Property Inspector on the right keep
+  fixed widths when the panel window is enlarged; the canvas and its grid
+  expand to fill the remaining space.
+
+In Design Mode the toolbar also shows:
+
+- **Title** — editable panel name (used as the window title and export file
+  name).
+- **Grid** — grid spacing in canvas units, 4–64 (default 16).
+- **Snap** — snap widget positions/sizes to the grid while dragging, resizing,
+  and nudging.
+- **Export Panel** — writes a self-contained `.panel.json` file (see
+  [Panel export format](#panel-export-format)).
+- **Env Vars** — shortcut button in the panel toolbar. Environment variables
+  are workspace-global; open the editor from the main toolbar's **Env Vars**
+  button (the Design Mode shortcut currently does not open the window itself).
+- **Delete Panel** — removes the panel after confirmation. Deleting a panel
+  does not remove environment variables it referenced.
+
+### Canvas controls
+
+- Click a widget to select it (blue outline with a resize handle in the
+  bottom-right corner).
+- Drag a widget to move it; drag the corner handle to resize it. Positions and
+  sizes are clamped (position ≥ 0, size ≥ 24) and snapped to the grid when
+  **Snap** is on.
+- Middle-mouse drag, or hold **Space** and drag with the left mouse button, to
+  pan the scrollable canvas.
+- Widget coordinates stay anchored to the canvas origin, so resizing the OS
+  window reveals more canvas without moving existing widgets.
+- The virtual canvas is at least 1600 × 1200, the panel's `canvas_size`, and the
+  current canvas viewport. Enlarging the window therefore extends the design
+  grid to fill the available area, so widgets can be placed outside the nominal
+  800 × 600 panel area.
+
+### Keyboard shortcuts (Design Mode)
+
+Shortcuts apply when a widget is selected and the panel popup has focus and no
+text field is active:
+
+| Shortcut | Action |
+| --- | --- |
+| Arrow keys | Move selected widget by one grid step (8 px if grid is 0) |
+| Shift + Arrow keys | Move selected widget by 1 px |
+| Cmd/Ctrl + Arrow keys | Resize selected widget by one grid step (minimum 24 px) |
+| Delete / Backspace | Delete selected widget |
+| Cmd/Ctrl + D | Duplicate selected widget, offset by one grid step |
+| Escape | Deselect widget |
+
+## Widgets
+
+The palette contains 16 widget types. Each widget has a name/label, geometry,
+and a data binding; the Property Inspector exposes the type-specific properties
+listed below.
+
+| Widget | Purpose | Properties |
+| --- | --- | --- |
+| **LED** | Two-state indicator lit when the bound value equals `On value` | Label, On value, Off value, colors (defaults in JSON) |
+| **Switch** | Toggle control that writes `On value` or `Off value` | Label, On value, Off value, Send on change |
+| **Odometer** | Roller-style numeric readout | Label, Digits (1–10), Decimals (0–6), Unit |
+| **Numeric Display** | Plain numeric readout | Label, Decimals (0–6), Unit |
+| **Numeric Input** | Editable numeric field clamped to range | Label, Min, Max, Step, Unit, Send on change |
+| **Slider** | Drag control clamped to range | Label, Min, Max, Orientation (Horizontal/Vertical) |
+| **Button** | Sends `Press value` while held and optional `Release value` on release | Label, Press value, Release value (optional) |
+| **Text Label** | Static multiline text | Text, Font size |
+| **Text Input** | Text entry bound to an environment variable | Label, Placeholder, Max length (0 = unlimited), Send on Enter |
+| **Text Output** | Displays bound text with prefix/suffix | Label, Prefix, Suffix, Monospace |
+| **Gauge** | Analog-style gauge with warning/danger coloring | Label, Min, Max, Warn threshold, Danger threshold, Major ticks (1–20), Unit |
+| **Progress Bar** | Horizontal or vertical fill bar | Label, Min, Max, Orientation, Fill color, Warn color, Warn threshold, Show percentage, Unit |
+| **Enum ComboBox** | Drop-down mapping integer values to labels | Label, Options (value + label, add/remove), Send on change; **Import from Bound DBC Signal** fills options from the signal's value descriptions |
+| **Hex Display** | Displays the bound numeric value as hexadecimal | Label, Byte width (1/2/4/8), Uppercase, Show prefix |
+| **Multi-State LED** | Maps integer values to colored states | Label, Default color, States (value + color + label, add/remove); **Import from Bound DBC Signal** fills states from the signal's value descriptions |
+| **Group Box** | Background container for grouping widgets | Title, Border color |
+
+Group boxes are always drawn beneath other widgets regardless of insertion
+order.
+
+> **Note:** Interactive widgets write their bound value whenever the user
+> changes them in Preview Mode. The `Send on change` flag on Switch, Numeric
+> Input, and Enum ComboBox is stored and editable but does not currently gate
+> transmission. For Text Input, `Send on Enter` does control commit timing:
+> when enabled, text is committed on Enter or when focus leaves the field;
+> when disabled, text is committed as it changes.
+
+## Data bindings
+
+Open the Property Inspector for a selected widget and choose **Data Binding →
+Source**:
+
+- **None** — widget displays/edits without a backing store.
+- **DBC Signal** — choose **Channel** (`CAN 1` or `CAN 2`), then browse or
+  search the signals from the DBC loaded for that channel. The picker shows the
+  signal name, message ID/name, and unit, and supports searching by signal name,
+  message name, or `0x` message ID. You can clear or change a binding at any
+  time.
+- **Environment Variable** — choose a variable from the **Variable** drop-down.
+  Variables are defined in the Environment Variables window.
+
+### Runtime behavior
+
+- Frames recorded in the trace (RX and TX) are decoded against the loaded DBC
+  and update the cached physical values for DBC-bound signals of open panels.
+  Widgets read the latest value (defaulting to `0` before the first matching
+  frame arrives). Binding a signal while a panel is open starts tracking it
+  immediately; closed panels pick up the next matching frame when reopened.
+- Writing a bound DBC signal from an interactive widget:
+  - encodes the physical value back into raw bits using the signal's factor,
+    offset, length, and byte order;
+  - keeps a 64-byte shadow payload per channel/message so other signals in the
+    same frame are preserved when one widget changes;
+  - transmits a **single-shot Classic CAN frame** on that channel. CAN FD
+    output is not currently used for panel widget writes.
+- Environment variable bindings update the variable in place while preserving
+  its type (Float/Int/Bool/String).
+- Text Input / Text Output widgets use the text read/write path (`Text Output`
+  shows prefix + text + suffix; `Text Input` edits the string value of an
+  environment variable), while all other widgets read and write numeric
+  (`f64`) values. Text Label is static text and ignores its binding.
+
+## Environment Variables
+
+Open **Env Vars** from the main toolbar or from the Design Mode toolbar of a
+panel.
+
+- Add a variable by entering a **Name**, choosing a type (**Float**, **Int**,
+  **Bool**, **String**), and an initial value; click **+ Add**.
+- Edit values inline (`DragValue` for numbers, checkbox for Bool, text field for
+  String) and click **Delete** to remove a variable.
+- Variables are global to the workspace and shared by all panels.
+- They are persisted in saved sessions, and variables referenced by a panel are
+  embedded in that panel's `.panel.json` export.
+- The `Bool` parser accepts `1`, `true`, `yes`, `on` (case-insensitive) as
+  true; anything else is false. Invalid numeric input falls back to `0`.
+
+## Panel export format
+
+**Export Panel** writes pretty-printed JSON with this envelope:
+
+```json
+{
+  "format_version": 1,
+  "panel": {
+    "id": 1,
+    "title": "Engine Demo",
+    "canvas_size": [800.0, 600.0],
+    "grid_size": 16.0,
+    "widgets": [
+      {
+        "id": 1,
+        "pos": [32.0, 32.0],
+        "size": [200.0, 120.0],
+        "binding": { "EnvVar": { "name": "ignition" } },
+        "kind": {
+          "Switch": {
+            "on_value": 1.0,
+            "off_value": 0.0,
+            "label": "Ignition",
+            "send_on_change": true
+          }
+        }
+      }
+    ]
+  },
+  "referenced_env_vars": {
+    "ignition": {
+      "value": { "Bool": true },
+      "metadata": {
+        "min": 0.0,
+        "max": 1.0,
+        "initial": { "Bool": false },
+        "unit": ""
+      }
+    }
+  }
+}
+```
+
+- `referenced_env_vars` contains only the variables actually bound by widgets
+  in that panel (looked up by name at export time).
+- `DataBinding` and `WidgetKind` are serde externally-tagged enums; unit
+  variants such as `DataBinding::None` serialize as the string `"None"`.
+- `ChannelId` serializes as its numeric value (`1` = CAN 1, `2` = CAN 2).
+- Colors are `[r, g, b, a]` byte arrays.
+- On **Import Panel...**, both the envelope above and a legacy bare
+  `PanelDefinition` object (just the `panel` contents) are accepted. The bare
+  form imports with no environment variables.
+- Import details:
+  - The imported panel and all its widgets receive fresh IDs (after the maximum
+    existing ID in the workspace), so imports never collide with existing
+    panels/widgets.
+  - If the imported title already exists in the workspace, `" (Imported)"` is
+    appended.
+  - Referenced environment variables are added to the workspace **only if a
+    variable with that name does not already exist**; existing values are not
+    overwritten.
+  - The imported panel opens in Preview Mode and becomes the active panel.
+
+## Session persistence
+
+Saving a workspace session stores:
+
+- all panels (`panels`: definitions including widgets, bindings, and
+  geometry);
+- per-panel window state (`panel_windows`: `is_open` and `design_mode`);
+- all environment variables (`env_vars`).
+
+Loading a session restores these. Older sessions without `panel_windows` are
+supported: panels are restored with closed Preview windows. If a session has no
+panels at all, the default demo panel is recreated.
+
+## See also
+
+- [`README.md`](../README.md) — feature overview and build instructions.
+- [`docs/CONTROL_API.md`](CONTROL_API.md) — loopback HTTP API for virtual-bus
+  automation.
+- [`src/panel/mod.rs`](../src/panel/mod.rs) — panel data model and export
+  envelope.
+- [`src/panel/runtime.rs`](../src/panel/runtime.rs) — binding reads/writes and
+  DBC signal TX encoding.
+- [`src/ui/panel_panel/mod.rs`](../src/ui/panel_panel/mod.rs) — popup window,
+  canvas, shortcuts, and environment variable editor.

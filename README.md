@@ -57,6 +57,19 @@ Built with `eframe`/`egui`, `tokio`, RustPython, and `autors-blf`.
 - Place and drag T1/T2 markers in the plot or marker bar to measure `Δt`.
 - Keyboard controls include `Space` for pause/resume, `F` for measure mode, `M` for markers, and `Escape` to clear markers.
 
+### Panel Designer (HMI)
+
+- Build operator panels in a separate popup window per panel, with Preview Mode for live use and Design Mode for editing.
+- Drag, resize, snap-to-grid, duplicate, and delete widgets on a scrollable canvas.
+- 16 widget types: LED, Switch, Odometer, Numeric Display, Numeric Input, Slider, Button, Text Label, Text Input, Text Output, Gauge, Progress Bar, Enum ComboBox, Hex Display, Multi-State LED, and Group Box.
+- Bind widgets to DBC signals from CAN 1/CAN 2 (with searchable signal picker) or to workspace environment variables (Float, Int, Bool, String).
+- Interactive DBC-bound widgets encode physical values into a shared shadow payload and transmit single-shot Classic CAN frames while preserving sibling signals.
+- Environment Variables editor shared across panels and saved with sessions.
+- Export and import panels as `.panel.json` files, with referenced environment variables embedded and ID/title collision handling on import.
+- A fresh workspace includes a demo panel, and a ready-to-import example is provided in `docs/examples/demo_panel.panel.json`.
+
+See [docs/PANEL_DESIGNER.md](docs/PANEL_DESIGNER.md) for the full guide, widget properties, keyboard shortcuts, bindings, and the export format.
+
 ### CAN Interactive Generator
 
 - Independent transmit lists for Channel A and Channel B.
@@ -140,7 +153,7 @@ See [CONTROL_API.md](docs/CONTROL_API.md) for endpoints and examples.
 ### Sessions and trace export
 
 - Save and restore JSON workspace configurations.
-- Sessions preserve channel enablement/protocol/bit rates, DBC/ARXML/LDF/CDD paths, filters, graph windows and plot styles, TX/LIN lists, custom UDS datasets, script paths, Tester Present settings, Security Access settings, and UDS test queues.
+- Sessions preserve channel enablement/protocol/bit rates, DBC/ARXML/LDF/CDD paths, filters, graph windows and plot styles, TX/LIN lists, custom UDS datasets, script paths, Tester Present settings, Security Access settings, UDS test queues, panels and their window states, and environment variables.
 - Export channel or combined traces to CSV or Vector BLF.
 - Export CAN-only traces to Vector ASC.
 - LIN traces are included in CSV and BLF exports; ASC export rejects traces containing LIN frames.
@@ -247,6 +260,8 @@ python docs/tests/test_e2e_headless.py
 ├── lib/x64/                     # PEAK .lib/.dll inputs
 ├── docs/
 │   ├── CONTROL_API.md           # HTTP control API reference
+│   ├── PANEL_DESIGNER.md        # Panel Designer (HMI) user guide
+│   ├── examples/                # Importable example panel (.panel.json)
 │   ├── scripts/                 # Runnable Python automation examples
 │   │   └── libs/                # Security and UDS helper modules
 │   └── tests/                   # Headless API client and end-to-end suite
@@ -271,6 +286,7 @@ python docs/tests/test_e2e_headless.py
     │   ├── mod.rs               # CDD/UDS XML parser
     │   └── uds_test.rs          # UDS test queue and asynchronous runner
     ├── isotp/                   # ISO-TP segmentation and reassembly
+    ├── panel/                   # Panel definitions, export envelope, runtime bindings
     ├── tx_generator/            # CAN/CAN-FD transmit-list model
     ├── export/
     │   ├── mod.rs               # ASC/CSV/BLF trace exporters
@@ -303,6 +319,7 @@ python docs/tests/test_e2e_headless.py
         ├── trace/               # Traces, filters, Inspector, export, and signal graphs
         ├── tx_panel/            # CAN Interactive Generator
         ├── lin_panel/           # LIN Generator and LDF inspector
+        ├── panel_panel/         # Panel Designer canvas, widgets, and inspector
         ├── cdd_panel/
         │   ├── mod.rs           # CDD/UDS diagnostics popup
         │   ├── security.rs      # Security Access provider UI

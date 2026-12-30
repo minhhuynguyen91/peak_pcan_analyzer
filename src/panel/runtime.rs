@@ -269,8 +269,9 @@ impl PanelRuntimeState {
         }
     }
 
-    /// Registers (or refreshes) a bound DBC signal in the value cache so
-    /// that subsequent frame ingestion updates it.
+    /// Registers a bound DBC signal in the value cache so that subsequent
+    /// frame ingestion updates it. Repeated registrations keep the latest
+    /// cached value instead of resetting it.
     pub fn bind_dbc_signal(
         &self,
         channel: ChannelId,
@@ -280,7 +281,8 @@ impl PanelRuntimeState {
         self.dbc_signal_values
             .lock()
             .unwrap()
-            .insert((channel, message_id, signal_name), 0.0);
+            .entry((channel, message_id, signal_name))
+            .or_insert(0.0);
     }
 }
 
@@ -485,5 +487,214 @@ BO_ 291 TestMessage: 8 Node
         let speed = decoded.iter().find(|s| s.name == "Speed").unwrap();
         assert_eq!(other.numeric_value, 100.0);
         assert_eq!(speed.numeric_value, 32.0);
+    }
+
+    fn env_var(value: EnvVarType) -> EnvVar {
+        EnvVar {
+            value: value.clone(),
+            metadata: EnvVarMetadata {
+                initial: value,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn read_binding_text_resolves_env_var_types_and_dbc_signals() {
+        let runtime = PanelRuntimeState::default();
+        let dbc = test_dbc();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert("float".to_string(), env_var(EnvVarType::Float(2.5)));
+        env_vars.insert("int".to_string(), env_var(EnvVarType::Int(7)));
+        env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(true)));
+        env_vars.insert("string".to_string(), env_var(EnvVarType::String("hello".into())));
+
+        let text = |name: &str, env: &EnvVarStore| {
+            runtime.read_binding_text(
+                &DataBinding::EnvVar {
+                    name: name.to_string(),
+                },
+                env,
+            )
+        };
+        assert_eq!(text("float", &env_vars), "2.5");
+        assert_eq!(text("int", &env_vars), "7");
+        assert_eq!(text("bool", &env_vars), "true");
+        assert_eq!(text("string", &env_vars), "hello");
+        assert_eq!(text("missing", &env_vars), "");
+        assert_eq!(runtime.read_binding_text(&DataBinding::None, &env_vars), "");
+
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+        runtime.update_from_frame(1, 291, false, &[0x40], &dbc);
+        assert_eq!(
+            runtime.read_binding_text(
+                &DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+                &env_vars,
+            ),
+            "32"
+        );
+    }
+
+    #[test]
+    fn write_binding_text_parses_by_type_and_creates_string_vars() {
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert("float".to_string(), env_var(EnvVarType::Float(1.0)));
+        env_vars.insert("int".to_string(), env_var(EnvVarType::Int(1)));
+        env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(false)));
+        env_vars.insert("string".to_string(), env_var(EnvVarType::String("old".into())));
+
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "float".into(),
+            },
+            "42.5".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "float".into(),
+            },
+            "not a number".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "int".into(),
+            },
+            "9".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "int".into(),
+            },
+            "bad".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "bool".into(),
+            },
+            "yes".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "string".into(),
+            },
+            "new".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "fresh".into(),
+            },
+            "created".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: String::new(),
+            },
+            "ignored".into(),
+            &mut env_vars,
+        );
+        runtime.write_binding_text(&DataBinding::None, "ignored".into(), &mut env_vars);
+
+        assert_eq!(env_vars["float"].value, EnvVarType::Float(42.5));
+        assert_eq!(env_vars["int"].value, EnvVarType::Int(9));
+        assert_eq!(env_vars["bool"].value, EnvVarType::Bool(true));
+        assert_eq!(env_vars["string"].value, EnvVarType::String("new".into()));
+        assert_eq!(env_vars["fresh"].value, EnvVarType::String("created".into()));
+        assert_eq!(env_vars.len(), 5);
+
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "bool".into(),
+            },
+            "off".into(),
+            &mut env_vars,
+        );
+        assert_eq!(env_vars["bool"].value, EnvVarType::Bool(false));
+
+        runtime.write_binding_text(
+            &DataBinding::EnvVar {
+                name: "int".into(),
+            },
+            "10".into(),
+            &mut env_vars,
+        );
+        assert_eq!(env_vars["int"].value, EnvVarType::Int(10));
+    }
+
+    #[test]
+    fn write_binding_value_preserves_env_var_types_and_ignores_missing_names() {
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert("float".to_string(), env_var(EnvVarType::Float(1.0)));
+        env_vars.insert("int".to_string(), env_var(EnvVarType::Int(1)));
+        env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(false)));
+        env_vars.insert("string".to_string(), env_var(EnvVarType::String("old".into())));
+        let tx = mpsc::unbounded_channel().0;
+
+        for (name, value) in [
+            ("float", 3.25),
+            ("int", 4.9),
+            ("bool", 2.0),
+            ("string", 5.0),
+            ("missing", 1.0),
+        ] {
+            runtime.write_binding_value(
+                &DataBinding::EnvVar {
+                    name: name.to_string(),
+                },
+                value,
+                &mut env_vars,
+                &[],
+                &tx,
+            );
+        }
+
+        assert_eq!(env_vars["float"].value, EnvVarType::Float(3.25));
+        assert_eq!(env_vars["int"].value, EnvVarType::Int(4));
+        assert_eq!(env_vars["bool"].value, EnvVarType::Bool(true));
+        assert_eq!(env_vars["string"].value, EnvVarType::String("5".into()));
+        assert!(!env_vars.contains_key("missing"));
+    }
+
+    #[test]
+    fn rebinding_keeps_cached_value_and_unregistered_signals_are_ignored() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x2A], &dbc);
+
+        // Registering the same binding again must not reset the cached value.
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+        let speed = runtime.read_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(speed, Some(32.0));
+
+        // "Other" was never registered, so frame ingestion does not cache it.
+        let other = runtime.read_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Other".to_string(),
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(other, None);
     }
 }

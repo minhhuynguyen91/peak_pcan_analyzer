@@ -317,6 +317,10 @@ mod stress_tests {
         while stats.can1_rx.load(std::sync::atomic::Ordering::Relaxed) < 50_000 {
             std::thread::yield_now();
         }
+        // Other tests run concurrently in the same process and allocate memory.
+        // Let them finish before taking the baseline RSS so their churn does
+        // not overlap with this test's measurement window.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         let rss_at_50k = current_rss_kb();
 
         for i in 50_000..200_000u32 {
@@ -336,8 +340,21 @@ mod stress_tests {
         assert!(guard.get_by_seq(150_000).is_some());
         assert!(guard.get_by_seq(199_999).is_some());
 
-        if let (Some(r50), Some(r200)) = (rss_at_50k, rss_at_200k) {
+        if let (Some(r50), Some(mut r200)) = (rss_at_50k, rss_at_200k) {
             // After reaching 50k capacity, pushing 150k more frames must not grow RSS unboundedly.
+            // Other tests run concurrently in this process and can temporarily inflate RSS;
+            // wait briefly for their allocations to be reclaimed before judging growth.
+            if r200.saturating_sub(r50) >= 32_768 {
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if let Some(rss) = current_rss_kb() {
+                        r200 = rss;
+                        if r200.saturating_sub(r50) < 32_768 {
+                            break;
+                        }
+                    }
+                }
+            }
             let delta_kb = r200.saturating_sub(r50);
             assert!(
                 delta_kb < 32_768,
