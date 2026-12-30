@@ -544,7 +544,7 @@ fn render_gauge(
     let end_angle = 30.0_f32.to_radians();
     let span = end_angle - start_angle;
 
-    draw_arc(painter, center, radius, start_angle, span, egui::Stroke::new(6.0, egui::Color32::from_gray(60)));
+    draw_arc(painter, center, radius, start_angle, span, egui::Stroke::new(6.0_f32, egui::Color32::from_gray(60)));
 
     if let Some(wt) = warn_threshold {
         let t0 = ((wt - min) / (max - min)).clamp(0.0, 1.0) as f32;
@@ -552,13 +552,13 @@ fn render_gauge(
             .map(|dt| ((dt - min) / (max - min)).clamp(0.0, 1.0) as f32)
             .unwrap_or(1.0);
         if t1 > t0 {
-            draw_arc(painter, center, radius, start_angle + t0 * span, (t1 - t0) * span, egui::Stroke::new(6.0, egui::Color32::from_rgb(255, 183, 77)));
+            draw_arc(painter, center, radius, start_angle + t0 * span, (t1 - t0) * span, egui::Stroke::new(6.0_f32, egui::Color32::from_rgb(255, 183, 77)));
         }
     }
     if let Some(dt) = danger_threshold {
         let t0 = ((dt - min) / (max - min)).clamp(0.0, 1.0) as f32;
         if t0 < 1.0 {
-            draw_arc(painter, center, radius, start_angle + t0 * span, (1.0 - t0) * span, egui::Stroke::new(6.0, egui::Color32::from_rgb(220, 60, 60)));
+            draw_arc(painter, center, radius, start_angle + t0 * span, (1.0 - t0) * span, egui::Stroke::new(6.0_f32, egui::Color32::from_rgb(220, 60, 60)));
         }
     }
 
@@ -579,7 +579,7 @@ fn render_gauge(
     let t = ((clamped - min) / (max - min)) as f32;
     let needle_angle = start_angle + t * span;
     let needle_tip = center + Vec2::new(needle_angle.cos() * (radius - 4.0), needle_angle.sin() * (radius - 4.0));
-    painter.line_segment([center, needle_tip], egui::Stroke::new(2.0, egui::Color32::from_rgb(220, 60, 60)));
+    painter.line_segment([center, needle_tip], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 60, 60)));
     painter.circle_filled(center, 4.0, egui::Color32::from_gray(200));
 
     let readout = format!("{:.1} {}", clamped, unit);

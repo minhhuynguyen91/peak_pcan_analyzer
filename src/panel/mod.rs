@@ -5,6 +5,57 @@ pub mod runtime;
 
 pub use runtime::PanelRuntimeState;
 
+/// Portable export envelope for a single panel layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PanelExportFile {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    pub panel: PanelDefinition,
+    #[serde(default)]
+    pub referenced_env_vars: HashMap<String, EnvVar>,
+}
+
+fn default_format_version() -> u32 {
+    1
+}
+
+impl PanelExportFile {
+    pub fn from_panel(panel: &PanelDefinition, env_store: &EnvVarStore) -> Self {
+        let mut referenced_env_vars = HashMap::new();
+        for w in &panel.widgets {
+            if let DataBinding::EnvVar { name } = &w.binding {
+                if let Some(ev) = env_store.get(name) {
+                    referenced_env_vars.insert(name.clone(), ev.clone());
+                }
+            }
+        }
+        Self { format_version: 1, panel: panel.clone(), referenced_env_vars }
+    }
+
+    pub fn into_workspace(self, existing_panels: &mut Vec<PanelDefinition>, env_store: &mut EnvVarStore) -> u64 {
+        let mut panel = self.panel;
+        let max_id = existing_panels.iter().map(|p| p.id).max().unwrap_or(0);
+        panel.id = max_id + 1;
+        let mut next_wid = existing_panels.iter().flat_map(|p| p.widgets.iter()).map(|w| w.id).max().unwrap_or(0) + 1;
+        for w in &mut panel.widgets {
+            w.id = next_wid;
+            next_wid += 1;
+        }
+        if existing_panels.iter().any(|p| p.title == panel.title) {
+            panel.title = format!("{} (Imported)", panel.title);
+        }
+        for (name, ev) in self.referenced_env_vars {
+            if !env_store.contains_key(&name) {
+                env_store.insert(name, ev);
+            }
+        }
+        let new_id = panel.id;
+        existing_panels.push(panel);
+        new_id
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
