@@ -5,6 +5,201 @@ pub mod runtime;
 
 pub use runtime::PanelRuntimeState;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json;
+
+    #[test]
+    fn session_round_trip_all_14_widget_types() {
+        let widgets: Vec<PanelWidget> = vec![
+            PanelWidget {
+                id: 1,
+                pos: [0.0, 0.0],
+                size: [100.0, 60.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Led {
+                    on_value: 1.0,
+                    off_value: 0.0,
+                    on_color: [0, 255, 0, 255],
+                    off_color: [80, 80, 80, 255],
+                    label: "LED".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 2,
+                pos: [10.0, 10.0],
+                size: [100.0, 40.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Switch {
+                    on_value: 1.0,
+                    off_value: 0.0,
+                    label: "Switch".to_string(),
+                    send_on_change: true,
+                },
+            },
+            PanelWidget {
+                id: 3,
+                pos: [20.0, 20.0],
+                size: [120.0, 40.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Odometer {
+                    digits: 6,
+                    decimals: 2,
+                    unit: "km".to_string(),
+                    label: "Odo".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 4,
+                pos: [30.0, 30.0],
+                size: [100.0, 40.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::NumericDisplay {
+                    decimals: 2,
+                    unit: "V".to_string(),
+                    label: "Voltage".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 5,
+                pos: [40.0, 40.0],
+                size: [100.0, 40.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::NumericInput {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 1.0,
+                    unit: "A".to_string(),
+                    label: "Current".to_string(),
+                    send_on_change: true,
+                },
+            },
+            PanelWidget {
+                id: 6,
+                pos: [50.0, 50.0],
+                size: [120.0, 30.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Slider {
+                    min: 0.0,
+                    max: 100.0,
+                    orientation: Orientation::Horizontal,
+                    label: "Slider".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 7,
+                pos: [60.0, 60.0],
+                size: [80.0, 30.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Button {
+                    press_value: 1.0,
+                    release_value: Some(0.0),
+                    label: "Btn".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 8,
+                pos: [70.0, 70.0],
+                size: [100.0, 20.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::TextLabel {
+                    text: "Hello".to_string(),
+                    font_size: 14.0,
+                },
+            },
+            PanelWidget {
+                id: 9,
+                pos: [80.0, 80.0],
+                size: [140.0, 140.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::Gauge {
+                    min: 0.0,
+                    max: 100.0,
+                    warn_threshold: Some(70.0),
+                    danger_threshold: Some(90.0),
+                    major_ticks: 5,
+                    unit: "rpm".to_string(),
+                    label: "RPM".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 10,
+                pos: [90.0, 90.0],
+                size: [120.0, 30.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::ProgressBar {
+                    min: 0.0,
+                    max: 100.0,
+                    orientation: Orientation::Horizontal,
+                    fill_color: [0, 122, 255, 255],
+                    warn_color: Some([255, 165, 0, 255]),
+                    warn_threshold: Some(80.0),
+                    show_percentage: true,
+                    unit: "%".to_string(),
+                    label: "Progress".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 11,
+                pos: [100.0, 100.0],
+                size: [160.0, 36.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::EnumComboBox {
+                    options: vec![EnumOption { value: 0, label: "Off".to_string() }, EnumOption { value: 1, label: "On".to_string() }],
+                    label: "Mode".to_string(),
+                    send_on_change: true,
+                },
+            },
+            PanelWidget {
+                id: 12,
+                pos: [110.0, 110.0],
+                size: [80.0, 30.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::HexDisplay {
+                    byte_width: 2,
+                    uppercase: true,
+                    show_prefix: true,
+                    label: "Hex".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 13,
+                pos: [120.0, 120.0],
+                size: [60.0, 60.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::MultiStateLed {
+                    states: vec![LedStateRule { value: 0, color: [0, 255, 0, 255], label: "OK".to_string() }],
+                    default_color: [128, 128, 128, 255],
+                    label: "State".to_string(),
+                },
+            },
+            PanelWidget {
+                id: 14,
+                pos: [130.0, 130.0],
+                size: [260.0, 180.0],
+                binding: DataBinding::None,
+                kind: WidgetKind::GroupBox {
+                    title: "Group".to_string(),
+                    border_color: [100, 100, 100, 255],
+                },
+            },
+        ];
+
+        let panel = PanelDefinition {
+            id: 1,
+            title: "Test Panel".to_string(),
+            canvas_size: [800.0, 600.0],
+            grid_size: 16.0,
+            widgets,
+        };
+
+        let json = serde_json::to_string_pretty(&panel).unwrap();
+        let deserialized: PanelDefinition = serde_json::from_str(&json).unwrap();
+        assert_eq!(panel, deserialized);
+    }
+}
+
 /// Identifier for a CAN/LIN channel (1-based, matching the rest of the codebase).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelId(pub u8);
@@ -41,6 +236,21 @@ impl Default for EnvVarType {
     fn default() -> Self {
         EnvVarType::Float(0.0)
     }
+}
+
+/// One option in an enum-based widget (e.g. a combo box).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumOption {
+    pub value: i64,
+    pub label: String,
+}
+
+/// A rule mapping an integer value to a color/label for a multi-state LED.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedStateRule {
+    pub value: i64,
+    pub color: [u8; 4],
+    pub label: String,
 }
 
 /// Metadata describing an environment variable's valid range and defaults.
@@ -124,6 +334,121 @@ pub enum WidgetKind {
         text: String,
         font_size: f32,
     },
+    Gauge {
+        min: f64,
+        max: f64,
+        warn_threshold: Option<f64>,
+        danger_threshold: Option<f64>,
+        major_ticks: u8,
+        unit: String,
+        label: String,
+    },
+    ProgressBar {
+        min: f64,
+        max: f64,
+        orientation: Orientation,
+        fill_color: [u8; 4],
+        warn_color: Option<[u8; 4]>,
+        warn_threshold: Option<f64>,
+        show_percentage: bool,
+        unit: String,
+        label: String,
+    },
+    EnumComboBox {
+        options: Vec<EnumOption>,
+        label: String,
+        send_on_change: bool,
+    },
+    HexDisplay {
+        byte_width: u8,
+        uppercase: bool,
+        show_prefix: bool,
+        label: String,
+    },
+    MultiStateLed {
+        states: Vec<LedStateRule>,
+        default_color: [u8; 4],
+        label: String,
+    },
+    GroupBox {
+        title: String,
+        border_color: [u8; 4],
+    },
+}
+
+impl Default for WidgetKind {
+    fn default() -> Self {
+        WidgetKind::TextLabel {
+            text: String::new(),
+            font_size: 14.0,
+        }
+    }
+}
+
+impl WidgetKind {
+    /// Construct a gauge widget with sensible defaults.
+    pub fn gauge(min: f64, max: f64, unit: impl Into<String>, label: impl Into<String>) -> Self {
+        WidgetKind::Gauge {
+            min,
+            max,
+            warn_threshold: None,
+            danger_threshold: None,
+            major_ticks: 5,
+            unit: unit.into(),
+            label: label.into(),
+        }
+    }
+
+    /// Construct a progress bar widget with sensible defaults.
+    pub fn progress_bar(min: f64, max: f64, label: impl Into<String>) -> Self {
+        WidgetKind::ProgressBar {
+            min,
+            max,
+            orientation: Orientation::default(),
+            fill_color: [0, 122, 255, 255],
+            warn_color: None,
+            warn_threshold: None,
+            show_percentage: true,
+            unit: String::new(),
+            label: label.into(),
+        }
+    }
+
+    /// Construct an enum combo box widget with sensible defaults.
+    pub fn enum_combo_box(label: impl Into<String>) -> Self {
+        WidgetKind::EnumComboBox {
+            options: Vec::new(),
+            label: label.into(),
+            send_on_change: true,
+        }
+    }
+
+    /// Construct a hex display widget with sensible defaults.
+    pub fn hex_display(byte_width: u8, label: impl Into<String>) -> Self {
+        WidgetKind::HexDisplay {
+            byte_width,
+            uppercase: true,
+            show_prefix: true,
+            label: label.into(),
+        }
+    }
+
+    /// Construct a multi-state LED widget with sensible defaults.
+    pub fn multi_state_led(default_color: [u8; 4], label: impl Into<String>) -> Self {
+        WidgetKind::MultiStateLed {
+            states: Vec::new(),
+            default_color,
+            label: label.into(),
+        }
+    }
+
+    /// Construct a group box widget with sensible defaults.
+    pub fn group_box(title: impl Into<String>, border_color: [u8; 4]) -> Self {
+        WidgetKind::GroupBox {
+            title: title.into(),
+            border_color,
+        }
+    }
 }
 
 /// A placed widget on a panel canvas.

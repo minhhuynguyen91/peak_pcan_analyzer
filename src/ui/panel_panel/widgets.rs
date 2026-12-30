@@ -103,6 +103,64 @@ pub fn render_widget(
             render_text_label(painter, rect, text, *font_size, dark_mode);
             ui.interact(rect, ui.id().with("panel_text_label"), Sense::hover())
         }
+        WidgetKind::Gauge {
+            min,
+            max,
+            warn_threshold,
+            danger_threshold,
+            major_ticks,
+            unit,
+            label,
+        } => {
+            let painter = ui.painter();
+            render_gauge(painter, rect, current_val, *min, *max, *warn_threshold, *danger_threshold, *major_ticks, unit, label, dark_mode);
+            ui.interact(rect, ui.id().with("panel_gauge"), Sense::hover())
+        }
+        WidgetKind::ProgressBar {
+            min,
+            max,
+            orientation,
+            fill_color,
+            warn_color,
+            warn_threshold,
+            show_percentage,
+            unit,
+            label,
+        } => {
+            let painter = ui.painter();
+            render_progress_bar(painter, rect, current_val, *min, *max, *orientation, *fill_color, *warn_color, *warn_threshold, *show_percentage, unit, label, dark_mode);
+            ui.interact(rect, ui.id().with("panel_progress"), Sense::hover())
+        }
+        WidgetKind::EnumComboBox {
+            options,
+            label,
+            send_on_change: _,
+        } => render_enum_combobox(ui, rect, current_val, options, label, dark_mode, edit_mode),
+        WidgetKind::HexDisplay {
+            byte_width,
+            uppercase,
+            show_prefix,
+            label,
+        } => {
+            let painter = ui.painter();
+            render_hex_display(painter, rect, current_val, *byte_width, *uppercase, *show_prefix, label, dark_mode);
+            ui.interact(rect, ui.id().with("panel_hex"), Sense::hover())
+        }
+        WidgetKind::MultiStateLed {
+            states,
+            default_color,
+            label,
+        } => {
+            let painter = ui.painter();
+            render_multi_state_led(painter, rect, current_val, states, *default_color, label, dark_mode);
+            ui.interact(rect, ui.id().with("panel_msled"), Sense::hover())
+        }
+        WidgetKind::GroupBox { title, border_color } => {
+            let painter = ui.painter();
+            render_group_box(painter, rect, title, *border_color, dark_mode);
+            ui.interact(rect, ui.id().with("panel_groupbox"), Sense::hover())
+        }
+        _ => ui.interact(rect, ui.id().with("panel_other"), Sense::hover()),
     }
 }
 
@@ -447,8 +505,337 @@ pub fn button_outcome(response: &Response, press_value: f64, release_value: Opti
 }
 
 // Text Label
+fn draw_arc(painter: &Painter, center: egui::Pos2, radius: f32, start: f32, sweep: f32, stroke: egui::Stroke) {
+    let steps = (sweep.abs() * 60.0).max(4.0) as usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start + sweep * (i as f32 / steps as f32);
+        pts.push(center + Vec2::new(a.cos() * radius, a.sin() * radius));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
 fn render_text_label(painter: &Painter, rect: Rect, text: &str, font_size: f32, dark_mode: bool) {
     let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(font_size), text_color(dark_mode));
     let text_pos = egui::Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
     painter.galley(text_pos, galley, egui::Color32::TRANSPARENT);
+}
+
+// ---------------------------------------------------------------------------
+// Gauge
+// ---------------------------------------------------------------------------
+
+fn render_gauge(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    min: f64,
+    max: f64,
+    warn_threshold: Option<f64>,
+    danger_threshold: Option<f64>,
+    major_ticks: u8,
+    unit: &str,
+    label: &str,
+    dark_mode: bool,
+) {
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.38;
+    let start_angle = -210.0_f32.to_radians();
+    let end_angle = 30.0_f32.to_radians();
+    let span = end_angle - start_angle;
+
+    draw_arc(painter, center, radius, start_angle, span, egui::Stroke::new(6.0, egui::Color32::from_gray(60)));
+
+    if let Some(wt) = warn_threshold {
+        let t0 = ((wt - min) / (max - min)).clamp(0.0, 1.0) as f32;
+        let t1 = danger_threshold
+            .map(|dt| ((dt - min) / (max - min)).clamp(0.0, 1.0) as f32)
+            .unwrap_or(1.0);
+        if t1 > t0 {
+            draw_arc(painter, center, radius, start_angle + t0 * span, (t1 - t0) * span, egui::Stroke::new(6.0, egui::Color32::from_rgb(255, 183, 77)));
+        }
+    }
+    if let Some(dt) = danger_threshold {
+        let t0 = ((dt - min) / (max - min)).clamp(0.0, 1.0) as f32;
+        if t0 < 1.0 {
+            draw_arc(painter, center, radius, start_angle + t0 * span, (1.0 - t0) * span, egui::Stroke::new(6.0, egui::Color32::from_rgb(220, 60, 60)));
+        }
+    }
+
+    let ticks = major_ticks.max(1) as usize;
+    for i in 0..=ticks {
+        let t = i as f32 / ticks as f32;
+        let angle = start_angle + t * span;
+        let outer = center + Vec2::new(angle.cos() * radius, angle.sin() * radius);
+        let inner = center + Vec2::new(angle.cos() * (radius - 8.0), angle.sin() * (radius - 8.0));
+        painter.line_segment([inner, outer], egui::Stroke::new(1.5_f32, text_color(dark_mode)));
+        let val = min + t as f64 * (max - min);
+        let galley = painter.layout_no_wrap(format!("{:.0}", val), egui::FontId::proportional(9.0), text_color(dark_mode));
+        let tp = egui::Pos2::new(inner.x - galley.size().x / 2.0, inner.y - galley.size().y / 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let clamped = current_val.clamp(min, max);
+    let t = ((clamped - min) / (max - min)) as f32;
+    let needle_angle = start_angle + t * span;
+    let needle_tip = center + Vec2::new(needle_angle.cos() * (radius - 4.0), needle_angle.sin() * (radius - 4.0));
+    painter.line_segment([center, needle_tip], egui::Stroke::new(2.0, egui::Color32::from_rgb(220, 60, 60)));
+    painter.circle_filled(center, 4.0, egui::Color32::from_gray(200));
+
+    let readout = format!("{:.1} {}", clamped, unit);
+    let galley = painter.layout_no_wrap(readout, egui::FontId::proportional(12.0), text_color(dark_mode));
+    let tp = egui::Pos2::new(center.x - galley.size().x / 2.0, rect.bottom() - galley.size().y - 16.0);
+    painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), muted_color(dark_mode));
+        let tp = egui::Pos2::new(center.x - galley.size().x / 2.0, rect.bottom() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProgressBar
+// ---------------------------------------------------------------------------
+
+fn render_progress_bar(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    min: f64,
+    max: f64,
+    orientation: crate::panel::Orientation,
+    fill_color: [u8; 4],
+    warn_color: Option<[u8; 4]>,
+    warn_threshold: Option<f64>,
+    show_percentage: bool,
+    unit: &str,
+    label: &str,
+    dark_mode: bool,
+) {
+    let t = ((current_val - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let fill = if warn_threshold.map(|wt| current_val >= wt).unwrap_or(false) {
+        warn_color.unwrap_or(fill_color)
+    } else {
+        fill_color
+    };
+    let fill = egui::Color32::from_rgba_unmultiplied(fill[0], fill[1], fill[2], fill[3]);
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), muted_color(dark_mode));
+        let tp = egui::Pos2::new(rect.left(), rect.top() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    match orientation {
+        crate::panel::Orientation::Horizontal => {
+            let bar_rect = rect.shrink2(Vec2::new(0.0, 2.0));
+            painter.rect_filled(bar_rect, 4.0, egui::Color32::from_gray(40));
+            let fill_rect = Rect::from_min_size(bar_rect.left_top(), Vec2::new(bar_rect.width() * t, bar_rect.height()));
+            painter.rect_filled(fill_rect, 4.0, fill);
+            painter.rect_stroke(bar_rect, 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
+            let overlay = if show_percentage {
+                format!("{:.0}%", t * 100.0)
+            } else {
+                format!("{:.1} {}", current_val, unit)
+            };
+            let galley = painter.layout_no_wrap(overlay, egui::FontId::proportional(11.0), text_color(dark_mode));
+            let tp = egui::Pos2::new(bar_rect.center().x - galley.size().x / 2.0, bar_rect.center().y - galley.size().y / 2.0);
+            painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+        }
+        crate::panel::Orientation::Vertical => {
+            let bar_rect = rect.shrink2(Vec2::new(2.0, 0.0));
+            painter.rect_filled(bar_rect, 4.0, egui::Color32::from_gray(40));
+            let fill_h = bar_rect.height() * t;
+            let fill_rect = Rect::from_min_size(
+                egui::Pos2::new(bar_rect.left(), bar_rect.bottom() - fill_h),
+                Vec2::new(bar_rect.width(), fill_h),
+            );
+            painter.rect_filled(fill_rect, 4.0, fill);
+            painter.rect_stroke(bar_rect, 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
+            let overlay = if show_percentage {
+                format!("{:.0}%", t * 100.0)
+            } else {
+                format!("{:.1} {}", current_val, unit)
+            };
+            let galley = painter.layout_no_wrap(overlay, egui::FontId::proportional(11.0), text_color(dark_mode));
+            let tp = egui::Pos2::new(bar_rect.center().x - galley.size().x / 2.0, bar_rect.center().y - galley.size().y / 2.0);
+            painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EnumComboBox
+// ---------------------------------------------------------------------------
+
+fn render_enum_combobox(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    current_val: f64,
+    options: &[crate::panel::EnumOption],
+    label: &str,
+    dark_mode: bool,
+    edit_mode: bool,
+) -> Response {
+    let painter = ui.painter();
+    let rounded = current_val.round() as i64;
+    let display = options
+        .iter()
+        .find(|o| o.value == rounded)
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| format!("Unknown ({})", rounded));
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), muted_color(dark_mode));
+        let tp = egui::Pos2::new(rect.left(), rect.top() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let id = ui.id().with("panel_enumcombo");
+    if edit_mode {
+        painter.rect_filled(rect, 4.0, body_color(dark_mode, true));
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
+        let galley = painter.layout_no_wrap(display, egui::FontId::proportional(12.0), text_color(dark_mode));
+        let tp = egui::Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+        ui.interact(rect, id, Sense::hover())
+    } else {
+        // Run mode: use egui ComboBox for real interaction.
+        painter.rect_filled(rect, 4.0, body_color(dark_mode, false));
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
+        let galley = painter.layout_no_wrap(display, egui::FontId::proportional(12.0), text_color(dark_mode));
+        let tp = egui::Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+
+        let mut response = ui.interact(rect, id, Sense::click());
+        // Render an invisible ComboBox on top to capture selection.
+        let combo_resp = egui::ComboBox::from_id_source(id)
+            .selected_text("")
+            .show_ui(ui, |ui| {
+                for opt in options {
+                    let selected = opt.value == rounded;
+                    if ui.selectable_label(selected, &opt.label).clicked() {
+                        // selection recorded via response; value communicated separately
+                    }
+                }
+            });
+        response = response.union(combo_resp.response);
+        response
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HexDisplay
+// ---------------------------------------------------------------------------
+
+fn render_hex_display(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    byte_width: u8,
+    uppercase: bool,
+    show_prefix: bool,
+    label: &str,
+    dark_mode: bool,
+) {
+    let raw = current_val.round() as u64;
+    let nibbles = byte_width.max(1) as usize * 2;
+    let formatted = if uppercase {
+        format!("{:0X}", raw)
+    } else {
+        format!("{:0x}", raw)
+    };
+    let padded = format!("{:0>width$}", formatted, width = nibbles);
+    let text = if show_prefix {
+        format!("0x{}", padded)
+    } else {
+        padded
+    };
+
+    painter.rect_filled(rect.shrink(2.0), 4.0, body_color(dark_mode, false));
+    painter.rect_stroke(rect.shrink(2.0), 4.0, egui::Stroke::new(1.0_f32, border_color(dark_mode)), egui::StrokeKind::Middle);
+    let galley = painter.layout_no_wrap(text, egui::FontId::monospace(rect.height() * 0.5), text_color(dark_mode));
+    let tp = egui::Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
+    painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), muted_color(dark_mode));
+        let tp = egui::Pos2::new(rect.center().x - galley.size().x / 2.0, rect.bottom() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MultiStateLed
+// ---------------------------------------------------------------------------
+
+fn render_multi_state_led(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    states: &[crate::panel::LedStateRule],
+    default_color: [u8; 4],
+    label: &str,
+    dark_mode: bool,
+) {
+    let rounded = current_val.round() as i64;
+    let state = states.iter().find(|s| s.value == rounded);
+    let color = state.map(|s| s.color).unwrap_or(default_color);
+    let state_label = state.map(|s| s.label.clone()).unwrap_or_default();
+
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.34;
+    painter.circle_filled(center, radius, egui::Color32::from_black_alpha(40));
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.5_f32, border_color(dark_mode)));
+    let fill = egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
+    painter.circle_filled(center, radius * 0.72, fill);
+    painter.circle_filled(center, radius * 0.55 * 0.72, fill.linear_multiply(1.35));
+    let highlight = center + Vec2::new(-radius * 0.28, -radius * 0.28);
+    painter.circle_filled(highlight, radius * 0.14, egui::Color32::from_white_alpha(90));
+
+    let meta = if state_label.is_empty() {
+        label.to_owned()
+    } else if label.is_empty() {
+        state_label
+    } else {
+        format!("{} — {}", label, state_label)
+    };
+    if !meta.is_empty() {
+        let galley = painter.layout_no_wrap(meta, egui::FontId::proportional(11.0), text_color(dark_mode));
+        let tp = egui::Pos2::new(rect.center().x - galley.size().x / 2.0, rect.bottom() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GroupBox
+// ---------------------------------------------------------------------------
+
+fn render_group_box(
+    painter: &Painter,
+    rect: Rect,
+    title: &str,
+    border_color_arr: [u8; 4],
+    dark_mode: bool,
+) {
+    let bc = egui::Color32::from_rgba_unmultiplied(
+        border_color_arr[0],
+        border_color_arr[1],
+        border_color_arr[2],
+        border_color_arr[3],
+    );
+    let fill = body_color(dark_mode, false);
+    painter.rect_filled(rect, 6.0, fill.linear_multiply(0.3));
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.5_f32, bc), egui::StrokeKind::Middle);
+
+    if !title.is_empty() {
+        let galley = painter.layout_no_wrap(title.to_owned(), egui::FontId::proportional(12.0), text_color(dark_mode));
+        let pill = Rect::from_min_size(
+            egui::Pos2::new(rect.left() + 8.0, rect.top() - galley.size().y / 2.0),
+            Vec2::new(galley.size().x + 8.0, galley.size().y + 2.0),
+        );
+        painter.rect_filled(pill, 3.0, body_color(dark_mode, false));
+        let tp = egui::Pos2::new(pill.left() + 4.0, pill.top() + 1.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
 }

@@ -7,7 +7,7 @@ use eframe::egui;
 pub fn render_inspector(
     ui: &mut egui::Ui,
     widget: &mut PanelWidget,
-    dark_mode: bool,
+    _dark_mode: bool,
     dbc_can1: &crate::dbc::DbcDatabase,
     dbc_can2: &crate::dbc::DbcDatabase,
     env_var_names: &[String],
@@ -361,6 +361,276 @@ pub fn render_inspector(
                 changed = true;
             }
         }
+        WidgetKind::Gauge {
+            min,
+            max,
+            warn_threshold,
+            danger_threshold,
+            major_ticks,
+            unit,
+            label,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.horizontal(|ui| {
+                ui.label("Min");
+                if ui.add(egui::DragValue::new(min).speed(0.1)).changed() { changed = true; }
+                ui.label("Max");
+                if ui.add(egui::DragValue::new(max).speed(0.1)).changed() { changed = true; }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Warn threshold");
+                let mut has = warn_threshold.is_some();
+                if ui.checkbox(&mut has, "Enable").changed() {
+                    *warn_threshold = if has { Some(0.0) } else { None };
+                    changed = true;
+                }
+                if let Some(w) = warn_threshold {
+                    if ui.add(egui::DragValue::new(w).speed(0.1)).changed() { changed = true; }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Danger threshold");
+                let mut has = danger_threshold.is_some();
+                if ui.checkbox(&mut has, "Enable").changed() {
+                    *danger_threshold = if has { Some(0.0) } else { None };
+                    changed = true;
+                }
+                if let Some(d) = danger_threshold {
+                    if ui.add(egui::DragValue::new(d).speed(0.1)).changed() { changed = true; }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Major ticks");
+                if ui.add(egui::DragValue::new(major_ticks).range(1..=20)).changed() { changed = true; }
+                ui.label("Unit");
+                if ui.text_edit_singleline(unit).changed() { changed = true; }
+            });
+        }
+        WidgetKind::ProgressBar {
+            min,
+            max,
+            orientation,
+            fill_color,
+            warn_color,
+            warn_threshold,
+            show_percentage,
+            unit,
+            label,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.horizontal(|ui| {
+                ui.label("Min");
+                if ui.add(egui::DragValue::new(min).speed(0.1)).changed() { changed = true; }
+                ui.label("Max");
+                if ui.add(egui::DragValue::new(max).speed(0.1)).changed() { changed = true; }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Orientation");
+                egui::ComboBox::from_label("")
+                    .selected_text(match orientation {
+                        crate::panel::Orientation::Horizontal => "Horizontal",
+                        crate::panel::Orientation::Vertical => "Vertical",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(matches!(orientation, crate::panel::Orientation::Horizontal), "Horizontal").clicked() {
+                            *orientation = crate::panel::Orientation::Horizontal;
+                            changed = true;
+                        }
+                        if ui.selectable_label(matches!(orientation, crate::panel::Orientation::Vertical), "Vertical").clicked() {
+                            *orientation = crate::panel::Orientation::Vertical;
+                            changed = true;
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Fill color");
+                let mut c = egui::Color32::from_rgba_unmultiplied(fill_color[0], fill_color[1], fill_color[2], fill_color[3]);
+                if ui.color_edit_button_srgba(&mut c).changed() {
+                    fill_color[0] = c.r(); fill_color[1] = c.g(); fill_color[2] = c.b(); fill_color[3] = c.a();
+                    changed = true;
+                }
+                ui.label("Warn color");
+                let mut has = warn_color.is_some();
+                if ui.checkbox(&mut has, "Enable").changed() {
+                    *warn_color = if has { Some([255, 165, 0, 255]) } else { None };
+                    changed = true;
+                }
+                if let Some(wc) = warn_color {
+                    let mut c = egui::Color32::from_rgba_unmultiplied(wc[0], wc[1], wc[2], wc[3]);
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        wc[0] = c.r(); wc[1] = c.g(); wc[2] = c.b(); wc[3] = c.a();
+                        changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Warn threshold");
+                let mut has = warn_threshold.is_some();
+                if ui.checkbox(&mut has, "Enable").changed() {
+                    *warn_threshold = if has { Some(0.0) } else { None };
+                    changed = true;
+                }
+                if let Some(w) = warn_threshold {
+                    if ui.add(egui::DragValue::new(w).speed(0.1)).changed() { changed = true; }
+                }
+                if ui.checkbox(show_percentage, "Show percentage").changed() { changed = true; }
+                ui.label("Unit");
+                if ui.text_edit_singleline(unit).changed() { changed = true; }
+            });
+        }
+        WidgetKind::EnumComboBox {
+            options,
+            label,
+            send_on_change,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            if ui.checkbox(send_on_change, "Send on change").changed() { changed = true; }
+
+            // Import from DBC value table if bound to a DBC signal.
+            if let DataBinding::DbcSignal { channel, message_id, .. } = &widget.binding {
+                let dbc = if channel.0 == 1 { dbc_can1 } else { dbc_can2 };
+                if ui.button("Import from Bound DBC Signal").clicked() {
+                    // Find the signal name from the binding.
+                    if let DataBinding::DbcSignal { signal_name, .. } = &widget.binding {
+                        if let Some((_, signals)) = dbc.editable_message(*message_id, false) {
+                            if let Some(sig) = signals.iter().find(|s| s.name == *signal_name) {
+                                // Use value_descriptions from DBC.
+                                let descs = dbc.signal_value_descriptions(*message_id, false, &sig.name);
+                                options.clear();
+                                for (v, lbl) in descs {
+                                    options.push(crate::panel::EnumOption {
+                                        value: v as i64,
+                                        label: lbl.clone(),
+                                    });
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Editable list of options.
+            let mut to_remove: Option<usize> = None;
+            for (i, opt) in options.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.add(egui::DragValue::new(&mut opt.value)).changed() { changed = true; }
+                    if ui.text_edit_singleline(&mut opt.label).changed() { changed = true; }
+                    if ui.button("Remove").clicked() {
+                        to_remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = to_remove {
+                options.remove(i);
+                changed = true;
+            }
+            if ui.button("+ Add Option").clicked() {
+                options.push(crate::panel::EnumOption { value: 0, label: "New".to_string() });
+                changed = true;
+            }
+        }
+        WidgetKind::HexDisplay {
+            byte_width,
+            uppercase,
+            show_prefix,
+            label,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.horizontal(|ui| {
+                ui.label("Byte width");
+                egui::ComboBox::from_label("")
+                    .selected_text(format!("{}", byte_width))
+                    .show_ui(ui, |ui| {
+                        for w in [1u8, 2, 4, 8] {
+                            if ui.selectable_label(*byte_width == w, format!("{}", w)).clicked() {
+                                *byte_width = w;
+                                changed = true;
+                            }
+                        }
+                    });
+                if ui.checkbox(uppercase, "Uppercase").changed() { changed = true; }
+                if ui.checkbox(show_prefix, "Show prefix").changed() { changed = true; }
+            });
+        }
+        WidgetKind::MultiStateLed {
+            states,
+            default_color,
+            label,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.label("Default color");
+            let mut c = egui::Color32::from_rgba_unmultiplied(default_color[0], default_color[1], default_color[2], default_color[3]);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                default_color[0] = c.r(); default_color[1] = c.g(); default_color[2] = c.b(); default_color[3] = c.a();
+                changed = true;
+            }
+
+            // Import from DBC value table.
+            if let DataBinding::DbcSignal { channel, message_id, signal_name } = &widget.binding {
+                if ui.button("Import from Bound DBC Signal").clicked() {
+                    let dbc = if channel.0 == 1 { dbc_can1 } else { dbc_can2 };
+                    if let Some((_, signals)) = dbc.editable_message(*message_id, false) {
+                        if let Some(sig) = signals.iter().find(|s| s.name == *signal_name) {
+                            let descs = dbc.signal_value_descriptions(*message_id, false, &sig.name);
+                            states.clear();
+                            for (v, lbl) in descs {
+                                states.push(crate::panel::LedStateRule {
+                                    value: v as i64,
+                                    color: [0, 122, 255, 255],
+                                    label: lbl.clone(),
+                                });
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            let mut to_remove: Option<usize> = None;
+            for (i, st) in states.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.add(egui::DragValue::new(&mut st.value)).changed() { changed = true; }
+                    let mut c = egui::Color32::from_rgba_unmultiplied(st.color[0], st.color[1], st.color[2], st.color[3]);
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        st.color[0] = c.r(); st.color[1] = c.g(); st.color[2] = c.b(); st.color[3] = c.a();
+                        changed = true;
+                    }
+                    if ui.text_edit_singleline(&mut st.label).changed() { changed = true; }
+                    if ui.button("Remove").clicked() {
+                        to_remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = to_remove {
+                states.remove(i);
+                changed = true;
+            }
+            if ui.button("+ Add State").clicked() {
+                states.push(crate::panel::LedStateRule {
+                    value: 0,
+                    color: [0, 122, 255, 255],
+                    label: "New".to_string(),
+                });
+                changed = true;
+            }
+        }
+        WidgetKind::GroupBox { title, border_color } => {
+            ui.label("Title");
+            if ui.text_edit_singleline(title).changed() { changed = true; }
+            ui.label("Border color");
+            let mut c = egui::Color32::from_rgba_unmultiplied(border_color[0], border_color[1], border_color[2], border_color[3]);
+            if ui.color_edit_button_srgba(&mut c).changed() {
+                border_color[0] = c.r(); border_color[1] = c.g(); border_color[2] = c.b(); border_color[3] = c.a();
+                changed = true;
+            }
+        }
+        _ => {}
     }
 
     changed
