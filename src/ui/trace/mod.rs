@@ -165,6 +165,14 @@ fn render_launcher_bar(
                 app.bus_stats_window.open = true;
             }
 
+            if ui
+                .button("🎛 Panel")
+                .on_hover_text("HMI Panel Designer")
+                .clicked()
+            {
+                app.trace_ui.lock().unwrap().show_panel_window = true;
+            }
+
             // Console Log + Error Badge
             let (mut show_console, err_count) = {
                 let show = app.trace_ui.lock().unwrap().show_console_window;

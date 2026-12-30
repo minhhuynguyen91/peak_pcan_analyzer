@@ -1,0 +1,410 @@
+use crate::dbc::{DbcDatabase, EditableDbcSignal, pack_signal_bits};
+use crate::panel::{ChannelId, DataBinding, EnvVarStore, EnvVarType};
+use crate::state::WorkerCommand;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
+
+/// Latest decoded physical value for a bound DBC signal.
+///
+/// Keyed by `(channel, message_id, signal_name)`.
+type SignalValueCache = HashMap<(ChannelId, u32, String), f64>;
+
+/// Shadow 64-byte payload buffer for a transmitable CAN message.
+///
+/// Keyed by `(channel, message_id)`. Preserves unmodified signals when one
+/// signal in a multi-signal frame is rewritten before transmission.
+type TxShadowPayloads = HashMap<(ChannelId, u32), [u8; 64]>;
+
+/**
+ * Runtime state for the panel subsystem.
+ *
+ * Holds the live cache of decoded DBC signal values (populated on RX/TX
+ * frame ingestion) and the shadow payload buffers used to encode and
+ * transmit bound DBC signals without disturbing sibling signals in the
+ * same frame.
+ */
+pub struct PanelRuntimeState {
+    dbc_signal_values: Mutex<SignalValueCache>,
+    tx_shadow_payloads: Mutex<TxShadowPayloads>,
+}
+
+impl Default for PanelRuntimeState {
+    fn default() -> Self {
+        Self {
+            dbc_signal_values: Mutex::new(HashMap::new()),
+            tx_shadow_payloads: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for PanelRuntimeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelRuntimeState")
+            .field("dbc_signal_values", &self.dbc_signal_values.lock().unwrap())
+            .field("tx_shadow_payloads", &self.tx_shadow_payloads.lock().unwrap())
+            .finish()
+    }
+}
+
+impl PanelRuntimeState {
+    /// Reads the current value for a `DataBinding` as an `f64`.
+    ///
+    /// - `DataBinding::EnvVar` resolves from `env_vars`.
+    /// - `DataBinding::DbcSignal` resolves from the latest cached decoded
+    ///   physical value (updated on frame ingestion).
+    pub fn read_binding_value(
+        &self,
+        binding: &DataBinding,
+        env_vars: &EnvVarStore,
+    ) -> Option<f64> {
+        match binding {
+            DataBinding::None => None,
+            DataBinding::EnvVar { name } => env_vars.get(name).and_then(|var| match &var.value {
+                EnvVarType::Float(v) => Some(*v),
+                EnvVarType::Int(v) => Some(*v as f64),
+                EnvVarType::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
+                EnvVarType::String(_) => None,
+            }),
+            DataBinding::DbcSignal {
+                channel,
+                message_id,
+                signal_name,
+            } => self
+                .dbc_signal_values
+                .lock()
+                .ok()
+                .and_then(|cache| {
+                    cache
+                        .get(&(*channel, *message_id, signal_name.clone()))
+                        .copied()
+                }),
+        }
+    }
+
+    /// Writes `value` to a `DataBinding`.
+    ///
+    /// - `DataBinding::EnvVar` updates the variable in `env_vars`.
+    /// - `DataBinding::DbcSignal` encodes the physical value into the raw
+    ///   bit-layout of the message's shadow payload buffer and dispatches a
+    ///   single-shot CAN frame via `tx_sender` when the widget's
+    ///   `send_on_change` semantics apply.
+    pub fn write_binding_value(
+        &self,
+        binding: &DataBinding,
+        value: f64,
+        env_vars: &mut EnvVarStore,
+        dbc_databases: &[(ChannelId, &DbcDatabase)],
+        tx_sender: &mpsc::UnboundedSender<WorkerCommand>,
+    ) {
+        match binding {
+            DataBinding::None => {}
+            DataBinding::EnvVar { name } => {
+                if let Some(var) = env_vars.get_mut(name) {
+                    var.value = match &var.value {
+                        EnvVarType::Float(_) => EnvVarType::Float(value),
+                        EnvVarType::Int(_) => EnvVarType::Int(value as i64),
+                        EnvVarType::Bool(_) => EnvVarType::Bool(value != 0.0),
+                        EnvVarType::String(_) => EnvVarType::String(value.to_string()),
+                    };
+                }
+            }
+            DataBinding::DbcSignal {
+                channel,
+                message_id,
+                signal_name,
+            } => {
+                let channel_id = *channel;
+                let message_id = *message_id;
+
+                // Resolve the DBC database for the channel and the signal
+                // definition, trying standard then extended framing.
+                let dbc = dbc_databases
+                    .iter()
+                    .find(|(c, _)| *c == channel_id)
+                    .map(|(_, d)| *d);
+                let Some(dbc) = dbc else {
+                    return;
+                };
+
+                let mut found: Option<(EditableDbcSignal, bool)> = None;
+                for is_extended in [false, true] {
+                    if let Some((_name, signals)) = dbc.editable_message(message_id, is_extended) {
+                        if let Some(sig) = signals.iter().find(|s| s.name == *signal_name) {
+                            found = Some((sig.clone(), is_extended));
+                            break;
+                        }
+                    }
+                }
+
+                let Some((sig, is_extended)) = found else {
+                    return;
+                };
+
+                // Encode the physical value into raw DBC bits.
+                let raw = ((value - sig.offset) / sig.factor).round() as i64;
+                let raw_u64 = raw_to_u64(raw, sig.length);
+
+                // Read-modify-write the shadow payload so sibling signals
+                // in the same frame are preserved.
+                let mut payloads = self.tx_shadow_payloads.lock().unwrap();
+                let payload = payloads
+                    .entry((channel_id, message_id))
+                    .or_insert([0u8; 64]);
+                pack_signal_bits(payload, sig.start_bit, sig.length, sig.is_big_endian, raw_u64);
+                let frame_data = payload.to_vec();
+                drop(payloads);
+
+                let _ = tx_sender.send(WorkerCommand::SendCustomFrame {
+                    channel: channel_id.0,
+                    id: message_id,
+                    is_extended,
+                    is_fd: false,
+                    brs: false,
+                    data: frame_data,
+                });
+            }
+        }
+    }
+
+    /// Called on every ingested CAN frame (RX or TX) to refresh the cached
+    /// physical values for any bound DBC signals carried by the frame.
+    pub fn update_from_frame(
+        &self,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+        dbc: &DbcDatabase,
+    ) {
+        let Some(decoded) = dbc.decode_signal_values(id, is_extended, data) else {
+            return;
+        };
+        let mut cache = self.dbc_signal_values.lock().unwrap();
+        let channel_id = ChannelId(channel);
+        for signal in decoded {
+            let key = (channel_id, id, signal.name.clone());
+            if cache.contains_key(&key) {
+                cache.insert(key, signal.numeric_value);
+            }
+        }
+    }
+
+    /// Registers (or refreshes) a bound DBC signal in the value cache so
+    /// that subsequent frame ingestion updates it.
+    pub fn bind_dbc_signal(
+        &self,
+        channel: ChannelId,
+        message_id: u32,
+        signal_name: String,
+    ) {
+        self.dbc_signal_values
+            .lock()
+            .unwrap()
+            .insert((channel, message_id, signal_name), 0.0);
+    }
+}
+
+/// Converts a signed raw value to an unsigned bit-pattern of `length` bits.
+fn raw_to_u64(raw: i64, length: u64) -> u64 {
+    if length == 0 || length > 64 {
+        return 0;
+    }
+    let mask = (1u64 << length) - 1;
+    // Two's complement representation within `length` bits for negatives,
+    // masked to the valid bit range for positives.
+    (raw as u64) & mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::ChannelId;
+
+    const DBC: &str = r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 8 Node
+  SG_ Speed : 0|8@1+ (0.5,0) [0|255] "km/h" Node
+  SG_ Other : 8|8@1+ (1,0) [0|255] "" Node
+"#;
+
+    fn test_dbc() -> DbcDatabase {
+        DbcDatabase::from_text(DBC).expect("test DBC parses")
+    }
+
+    #[test]
+    fn read_binding_value_resolves_env_var() {
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert(
+            "rpm".to_string(),
+            crate::panel::EnvVar {
+                value: EnvVarType::Float(3000.0),
+                metadata: crate::panel::EnvVarMetadata::default(),
+            },
+        );
+
+        let value = runtime.read_binding_value(
+            &DataBinding::EnvVar {
+                name: "rpm".to_string(),
+            },
+            &env_vars,
+        );
+        assert_eq!(value, Some(3000.0));
+
+        let int_value = runtime.read_binding_value(
+            &DataBinding::EnvVar {
+                name: "int".to_string(),
+            },
+            &env_vars,
+        );
+        assert_eq!(int_value, None);
+
+        // None binding and missing env var yield None.
+        assert_eq!(runtime.read_binding_value(&DataBinding::None, &env_vars), None);
+        assert_eq!(
+            runtime.read_binding_value(
+                &DataBinding::EnvVar {
+                    name: "missing".to_string()
+                },
+                &env_vars
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn write_binding_value_updates_env_var() {
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert(
+            "target".to_string(),
+            crate::panel::EnvVar {
+                value: EnvVarType::Float(0.0),
+                metadata: crate::panel::EnvVarMetadata::default(),
+            },
+        );
+
+        runtime.write_binding_value(
+            &DataBinding::EnvVar {
+                name: "target".to_string(),
+            },
+            123.5,
+            &mut env_vars,
+            &[],
+            &mpsc::unbounded_channel().0,
+        );
+
+        assert_eq!(env_vars["target"].value, EnvVarType::Float(123.5));
+    }
+
+    #[test]
+    fn receiving_a_frame_updates_bound_dbc_signal() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+
+        // Little-endian, start bit 0, size 8, factor 0.5: raw 0x40 -> 32.0.
+        runtime.update_from_frame(1, 291, false, &[0x40], &dbc);
+
+        let value = runtime.read_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(value, Some(32.0));
+    }
+
+    #[test]
+    fn writing_a_dbc_signal_encodes_and_sends_a_frame() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCommand>();
+        let mut env_vars: EnvVarStore = HashMap::new();
+
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            32.0,
+            &mut env_vars,
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        let cmd = rx
+            .try_recv()
+            .expect("a CAN frame should be dispatched");
+        let WorkerCommand::SendCustomFrame {
+            channel,
+            id,
+            is_extended,
+            data,
+            ..
+        } = cmd
+        else {
+            panic!("expected a custom frame");
+        };
+        assert_eq!(channel, 1);
+        assert_eq!(id, 291);
+
+        let decoded = dbc.decode_signal_values(id, is_extended, &data).unwrap();
+        let speed = decoded.iter().find(|s| s.name == "Speed").unwrap();
+        assert_eq!(speed.numeric_value, 32.0);
+    }
+
+    #[test]
+    fn writing_one_signal_preserves_sibling_signals() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCommand>();
+        let mut env_vars: EnvVarStore = HashMap::new();
+
+        // First write "Other" so its bits land in the shadow buffer.
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Other".to_string(),
+            },
+            100.0,
+            &mut env_vars,
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        // Then write "Speed"; "Other" must survive in the encoded frame.
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            32.0,
+            &mut env_vars,
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        // Consume the "Other" frame; the next frame carries both signals.
+        let first = rx.try_recv().expect("first frame");
+        let _ = first;
+        let second = rx.try_recv().expect("second frame");
+        let WorkerCommand::SendCustomFrame { id, is_extended, data, .. } = second else {
+            panic!("expected a custom frame");
+        };
+        let decoded = dbc.decode_signal_values(id, is_extended, &data).unwrap();
+        let other = decoded.iter().find(|s| s.name == "Other").unwrap();
+        let speed = decoded.iter().find(|s| s.name == "Speed").unwrap();
+        assert_eq!(other.numeric_value, 100.0);
+        assert_eq!(speed.numeric_value, 32.0);
+    }
+}

@@ -2,6 +2,7 @@ pub mod bus_stats;
 mod cdd_panel;
 mod console_panel;
 mod lin_panel;
+mod panel_panel;
 mod script_panel;
 mod statusbar;
 pub mod theme;
@@ -23,6 +24,8 @@ use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
+
+use panel_panel::render_panel_window;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum PlotStyle {
@@ -119,6 +122,7 @@ pub struct TraceUiState {
     pub show_can1_window: bool,
     pub show_can2_window: bool,
     pub show_console_window: bool,
+    pub show_panel_window: bool,
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub arxml_can1: ArxmlDatabase,
@@ -146,6 +150,7 @@ impl Default for TraceUiState {
             show_can1_window: false,
             show_can2_window: false,
             show_console_window: false,
+            show_panel_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             arxml_can1: ArxmlDatabase::default(),
@@ -273,6 +278,8 @@ impl eframe::App for PcanProFdApp {
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
         console_panel::render_console_window(self, ctx);
+
+        render_panel_window(self, ctx, self.dark_mode);
 
         if self.bus_stats_window.open {
             let selected_channel = self.bus_stats_window.selected_channel;

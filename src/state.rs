@@ -9,8 +9,10 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::cdd::{CddDatabase, CddDtcEntry, CddTransportConfig};
+use crate::dbc::DbcDatabase;
 use crate::filter::{TraceBuffer, TraceEventKind, TraceFrame};
 use crate::lin_generator::ChannelLinList;
+use crate::panel::{EnvVarStore, PanelRuntimeState};
 use crate::tx_generator::ChannelTxList;
 use crate::uds_dtc::status_mask::DtcStatusMask;
 
@@ -839,6 +841,14 @@ pub struct SharedStats {
     pub lin_signal_overrides: Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub bus_stats: Mutex<crate::stats::BusStatsManager>,
+    pub panel_runtime: PanelRuntimeState,
+    /// Live thread-safe environment variable (SysVar) store shared with the
+    /// Python script engine and the HTTP Control API.
+    pub env_vars: Arc<Mutex<EnvVarStore>>,
+    /// DBC databases mirrored here so the frame ingestion hook can decode
+    /// bound DBC signals without reaching into UI-owned state.
+    pub dbc_can1: Mutex<DbcDatabase>,
+    pub dbc_can2: Mutex<DbcDatabase>,
     pub is_streaming_to_disk: AtomicBool,
     pub stream_file_path: Mutex<Option<PathBuf>>,
     pub stream_bytes_written: Arc<AtomicU64>,
@@ -865,7 +875,39 @@ impl SharedStats {
             *err = msg;
         }
     }
+    pub fn load_dbc_into_channel(&self, channel: u8, path: &std::path::Path) -> Result<(), String> {
+        let guard = if channel == 1 {
+            &self.dbc_can1
+        } else if channel == 2 {
+            &self.dbc_can2
+        } else {
+            return Ok(());
+        };
+        let mut dbc = guard.lock().map_err(|_| "DBC state lock is poisoned".to_string())?;
+        dbc.add_from_path(path)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to load DBC into channel {channel}: {e}"))
+    }
+
     pub fn push_trace(&self, frame: TraceFrame) {
+        let channel = frame.channel;
+        let id = frame.id;
+        let is_extended = frame.is_extended;
+
+        if frame.kind == TraceEventKind::Frame
+            && frame.protocol == crate::filter::TraceProtocol::Can
+        {
+            let dbc = match channel {
+                1 => &self.dbc_can1,
+                2 => &self.dbc_can2,
+                _ => return,
+            };
+            if let Ok(dbc) = dbc.lock() {
+                self.panel_runtime
+                    .update_from_frame(channel, id, is_extended, &frame.data, &dbc);
+            }
+        }
+
         if frame.kind == TraceEventKind::CanError {
             let (kind, dir_label) = if frame.is_rx {
                 (ConsoleLogKind::CanRxErr, "RxErr")
