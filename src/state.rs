@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::cdd::{CddDatabase, CddDtcEntry, CddTransportConfig};
-use crate::filter::{TraceEventKind, TraceFrame};
+use crate::filter::{TraceBuffer, TraceEventKind, TraceFrame};
 use crate::lin_generator::ChannelLinList;
 use crate::tx_generator::ChannelTxList;
 use crate::uds_dtc::status_mask::DtcStatusMask;
@@ -827,7 +827,7 @@ pub struct SharedStats {
     pub can2_rx: AtomicU64,
     pub can2_tx: AtomicU64,
     pub last_error: Mutex<Option<String>>,
-    pub trace_frames: Mutex<Vec<TraceFrame>>,
+    pub trace_frames: Mutex<TraceBuffer>,
     pub console_logs: Mutex<Vec<ConsoleLogEntry>>,
     script_message_subscribers: Mutex<Vec<ScriptMessageSubscriber>>,
     next_script_message_subscriber_id: AtomicU64,
@@ -839,6 +839,12 @@ pub struct SharedStats {
     pub lin_signal_overrides: Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub bus_stats: Mutex<crate::stats::BusStatsManager>,
+    pub is_streaming_to_disk: AtomicBool,
+    pub stream_file_path: Mutex<Option<PathBuf>>,
+    pub stream_bytes_written: Arc<AtomicU64>,
+    pub stream_dropped_frames: AtomicU64,
+    blf_stream_sender: Mutex<Option<SyncSender<TraceFrame>>>,
+    blf_stream_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SharedStats {
@@ -884,12 +890,86 @@ impl SharedStats {
             });
         }
 
-        if let Ok(mut trace) = self.trace_frames.lock() {
-            if trace.len() >= 50_000 {
-                trace.remove(0);
+        if self.is_streaming_to_disk.load(Ordering::Relaxed) {
+            if let Ok(guard) = self.blf_stream_sender.lock() {
+                if let Some(sender) = guard.as_ref() {
+                    match sender.try_send(frame.clone()) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            self.stream_dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => {}
+                    }
+                }
             }
+        }
+
+        if let Ok(mut trace) = self.trace_frames.lock() {
             trace.push(frame);
         }
+    }
+
+    pub fn start_blf_streaming(&self, path: PathBuf) -> Result<(), String> {
+        self.stop_blf_streaming();
+        self.stream_bytes_written.store(0, Ordering::Relaxed);
+        self.stream_dropped_frames.store(0, Ordering::Relaxed);
+
+        let mut writer = crate::export::blf::BlfStreamWriter::open_with_counter(
+            &path,
+            Arc::clone(&self.stream_bytes_written),
+        )?;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TraceFrame>(16_384);
+        if let Ok(mut sender_guard) = self.blf_stream_sender.lock() {
+            *sender_guard = Some(tx);
+        }
+        if let Ok(mut path_guard) = self.stream_file_path.lock() {
+            *path_guard = Some(path);
+        }
+        self.is_streaming_to_disk.store(true, Ordering::Relaxed);
+
+        let handle = std::thread::Builder::new()
+            .name("blf-stream-writer".to_string())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    let _ = writer.write_frame(&frame);
+                }
+                let _ = writer.stop();
+            })
+            .map_err(|e| {
+                self.is_streaming_to_disk.store(false, Ordering::Relaxed);
+                format!("Failed to spawn BLF streaming thread: {e}")
+            })?;
+
+        if let Ok(mut thread_guard) = self.blf_stream_thread.lock() {
+            *thread_guard = Some(handle);
+        }
+        Ok(())
+    }
+
+    pub fn stop_blf_streaming(&self) {
+        self.is_streaming_to_disk.store(false, Ordering::Relaxed);
+        if let Ok(mut sender_guard) = self.blf_stream_sender.lock() {
+            sender_guard.take();
+        }
+        if let Ok(mut thread_guard) = self.blf_stream_thread.lock() {
+            if let Some(handle) = thread_guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub fn set_max_trace_frames(&self, max_frames: usize) {
+        if let Ok(mut trace) = self.trace_frames.lock() {
+            trace.set_capacity(max_frames);
+        }
+    }
+
+    pub fn max_trace_frames(&self) -> usize {
+        self.trace_frames
+            .lock()
+            .map(|trace| trace.capacity())
+            .unwrap_or(crate::filter::DEFAULT_MAX_TRACE_FRAMES)
     }
 
     pub fn push_console_log(&self, entry: ConsoleLogEntry) {
@@ -909,7 +989,7 @@ impl SharedStats {
 
     pub fn replace_trace_frames(&self, frames: Vec<TraceFrame>) {
         if let Ok(mut trace) = self.trace_frames.lock() {
-            *trace = frames;
+            trace.replace(frames);
         }
     }
 

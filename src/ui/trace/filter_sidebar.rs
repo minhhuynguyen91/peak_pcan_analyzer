@@ -66,6 +66,7 @@ pub(super) fn render_inspector_sidebar(
     filter: &AnalysisFilter,
     dbc: &DbcDatabase,
     ldf_db: &crate::ldf::LdfDatabase,
+    base_seq_id: u64,
     dark_mode: bool,
     toast: &mut Option<Toast>,
     ui: &mut egui::Ui,
@@ -83,6 +84,13 @@ pub(super) fn render_inspector_sidebar(
                 );
                 return;
             };
+            if filter.inspected_seq_id.is_some_and(|seq| seq < base_seq_id) {
+                ui.label(
+                    RichText::new("⚠ Evicted from ring buffer (showing snapshot)")
+                        .small()
+                        .color(AppColors::stop_coral(dark_mode)),
+                );
+            }
 
             render_action_bar(frame, dbc, ldf_db, toast, ui);
             ui.separator();

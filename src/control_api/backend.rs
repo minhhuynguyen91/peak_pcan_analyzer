@@ -269,11 +269,80 @@ fn spawn_virtual_worker(
                     let _ = stats.publish_script_message(CanMessage {
                         id,
                         dlc: data.len(),
-                        data,
+                        data: data.clone(),
                         channel,
                     });
+                    stats.push_trace(crate::filter::TraceFrame::new_can_frame(
+                        timestamp_ms as f64 / 1000.0,
+                        channel,
+                        id,
+                        id > 0x7FF,
+                        is_fd,
+                        true,
+                        data,
+                    ));
                 }
             }
         });
     });
+}
+
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+
+    fn current_rss_kb() -> Option<u64> {
+        let pid = std::process::id().to_string();
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+
+    #[test]
+    fn stress_test_200k_frames_memory_stabilizes_at_50k_capacity() {
+        let stats = Arc::new(SharedStats::default());
+        stats.set_max_trace_frames(50_000);
+        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        backend.start().unwrap();
+
+        let payload = vec![0xAA; 64];
+        for i in 0..50_000u32 {
+            backend
+                .send_frame(1, 0x100 + (i & 0x7F), true, payload.clone())
+                .unwrap();
+        }
+        // Wait for virtual worker to drain the first 50k frames
+        while stats.can1_rx.load(std::sync::atomic::Ordering::Relaxed) < 50_000 {
+            std::thread::yield_now();
+        }
+        let rss_at_50k = current_rss_kb();
+
+        for i in 50_000..200_000u32 {
+            backend
+                .send_frame(1, 0x100 + (i & 0x7F), true, payload.clone())
+                .unwrap();
+        }
+        while stats.can1_rx.load(std::sync::atomic::Ordering::Relaxed) < 200_000 {
+            std::thread::yield_now();
+        }
+        let rss_at_200k = current_rss_kb();
+
+        let guard = stats.trace_frames.lock().unwrap();
+        assert_eq!(guard.len(), 50_000);
+        assert_eq!(guard.base_seq_id(), 150_000);
+        assert!(guard.get_by_seq(149_999).is_none());
+        assert!(guard.get_by_seq(150_000).is_some());
+        assert!(guard.get_by_seq(199_999).is_some());
+
+        if let (Some(r50), Some(r200)) = (rss_at_50k, rss_at_200k) {
+            // After reaching 50k capacity, pushing 150k more frames must not grow RSS unboundedly.
+            let delta_kb = r200.saturating_sub(r50);
+            assert!(
+                delta_kb < 32_768,
+                "RSS grew too much after capacity: {r50} KB -> {r200} KB (delta {delta_kb} KB)"
+            );
+        }
+    }
 }

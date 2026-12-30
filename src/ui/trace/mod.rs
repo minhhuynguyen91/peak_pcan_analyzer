@@ -599,10 +599,16 @@ fn render_popup_contents(
             .min_width(180.0)
             .show(ctx, |ui| match filter.sidebar_view {
                 SidebarView::Inspector => {
+                    let base_seq_id = stats
+                        .trace_frames
+                        .lock()
+                        .map(|g| g.base_seq_id())
+                        .unwrap_or(0);
                     filter_sidebar::render_inspector_sidebar(
                         filter,
                         dbc,
                         ldf_db,
+                        base_seq_id,
                         dark_mode,
                         toast,
                         ui,
