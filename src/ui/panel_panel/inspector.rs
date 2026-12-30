@@ -11,6 +11,7 @@ pub fn render_inspector(
     dbc_can1: &crate::dbc::DbcDatabase,
     dbc_can2: &crate::dbc::DbcDatabase,
     env_var_names: &[String],
+    delete_requested: &mut bool,
 ) -> bool {
     let mut changed = false;
     ui.heading("Property Inspector");
@@ -39,6 +40,10 @@ pub fn render_inspector(
             changed = true;
         }
     });
+    ui.add_space(4.0);
+    if ui.button("Delete Widget").clicked() {
+        *delete_requested = true;
+    }
 
     ui.separator();
     ui.label("Data Binding");
@@ -630,7 +635,6 @@ pub fn render_inspector(
                 changed = true;
             }
         }
-        _ => {}
     }
 
     changed

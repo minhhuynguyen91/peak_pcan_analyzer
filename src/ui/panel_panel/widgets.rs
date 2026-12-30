@@ -733,7 +733,7 @@ fn render_enum_combobox(
 
         let mut response = ui.interact(rect, id, Sense::click());
         // Render an invisible ComboBox on top to capture selection.
-        let combo_resp = egui::ComboBox::from_id_source(id)
+        let combo_resp = egui::ComboBox::from_id_salt(id)
             .selected_text("")
             .show_ui(ui, |ui| {
                 for opt in options {

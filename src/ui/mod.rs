@@ -221,10 +221,15 @@ pub struct PcanProFdApp {
     pub(crate) offline_file_name: Option<String>,
     pub(crate) offline_frame_count: usize,
     pub(crate) offline_duration_s: f64,
-    /// The active panel layout edited/shown in the Panel Designer window.
-    pub(crate) panel: PanelDefinition,
+    /// The panels edited/shown in the Panel Designer window.
+    pub(crate) panels: Vec<PanelDefinition>,
+    pub(crate) active_panel_idx: usize,
     pub(crate) panel_design_mode: bool,
     pub(crate) panel_selected_widget: Option<u64>,
+    pub(crate) show_env_vars_window: bool,
+    pub(crate) new_env_var_name: String,
+    pub(crate) new_env_var_type: usize,
+    pub(crate) new_env_var_value: String,
 }
 
 impl PcanProFdApp {
@@ -260,7 +265,7 @@ impl PcanProFdApp {
             offline_file_name: None,
             offline_frame_count: 0,
             offline_duration_s: 0.0,
-            panel: PanelDefinition {
+            panels: vec![PanelDefinition {
                 id: 1,
                 title: "Panel".to_string(),
                 canvas_size: [800.0, 600.0],
@@ -306,9 +311,14 @@ impl PcanProFdApp {
                         },
                     },
                 ],
-            },
+            }],
+            active_panel_idx: 0,
             panel_design_mode: true,
             panel_selected_widget: None,
+            show_env_vars_window: false,
+            new_env_var_name: String::new(),
+            new_env_var_type: 0,
+            new_env_var_value: "0".to_string(),
         }
     }
 }
