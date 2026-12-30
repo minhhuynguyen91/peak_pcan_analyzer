@@ -1,5 +1,5 @@
 use crate::dbc::{DbcDatabase, EditableDbcSignal, pack_signal_bits};
-use crate::panel::{ChannelId, DataBinding, EnvVarStore, EnvVarType};
+use crate::panel::{ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
 use crate::state::WorkerCommand;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -79,6 +79,85 @@ impl PanelRuntimeState {
                         .get(&(*channel, *message_id, signal_name.clone()))
                         .copied()
                 }),
+        }
+    }
+
+    /// Reads the current value for a `DataBinding` as a `String`.
+    pub fn read_binding_text(&self, binding: &DataBinding, env_vars: &EnvVarStore) -> String {
+        match binding {
+            DataBinding::None => String::new(),
+            DataBinding::EnvVar { name } => env_vars
+                .get(name)
+                .map(|var| match &var.value {
+                    EnvVarType::String(s) => s.clone(),
+                    EnvVarType::Float(v) => v.to_string(),
+                    EnvVarType::Int(v) => v.to_string(),
+                    EnvVarType::Bool(b) => b.to_string(),
+                })
+                .unwrap_or_default(),
+            DataBinding::DbcSignal {
+                channel,
+                message_id,
+                signal_name,
+            } => self
+                .dbc_signal_values
+                .lock()
+                .ok()
+                .and_then(|cache| {
+                    cache
+                        .get(&(*channel, *message_id, signal_name.clone()))
+                        .copied()
+                })
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Writes `text` to a `DataBinding` (updating or inserting into `env_vars`).
+    pub fn write_binding_text(
+        &self,
+        binding: &DataBinding,
+        text: String,
+        env_vars: &mut EnvVarStore,
+    ) {
+        if let DataBinding::EnvVar { name } = binding {
+            if name.is_empty() {
+                return;
+            }
+            if let Some(var) = env_vars.get_mut(name) {
+                match &var.value {
+                    EnvVarType::Float(_) => {
+                        if let Ok(v) = text.trim().parse::<f64>() {
+                            var.value = EnvVarType::Float(v);
+                        }
+                    }
+                    EnvVarType::Int(_) => {
+                        if let Ok(v) = text.trim().parse::<i64>() {
+                            var.value = EnvVarType::Int(v);
+                        }
+                    }
+                    EnvVarType::Bool(_) => {
+                        var.value = EnvVarType::Bool(matches!(
+                            text.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        ));
+                    }
+                    EnvVarType::String(_) => {
+                        var.value = EnvVarType::String(text);
+                    }
+                }
+            } else {
+                env_vars.insert(
+                    name.clone(),
+                    EnvVar {
+                        value: EnvVarType::String(text.clone()),
+                        metadata: EnvVarMetadata {
+                            initial: EnvVarType::String(text),
+                            ..Default::default()
+                        },
+                    },
+                );
+            }
         }
     }
 

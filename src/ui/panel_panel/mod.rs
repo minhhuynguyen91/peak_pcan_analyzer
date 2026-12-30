@@ -128,6 +128,24 @@ fn default_widget_spec(name: &str) -> ([f32; 2], WidgetKind) {
             [240.0, 160.0],
             WidgetKind::group_box("Group", [100, 100, 100, 255]),
         ),
+        "Text Input" => (
+            [180.0, 48.0],
+            WidgetKind::TextInput {
+                placeholder: "Enter text...".to_string(),
+                label: "Text Input".to_string(),
+                send_on_enter: true,
+                max_len: 128,
+            },
+        ),
+        "Text Output" => (
+            [180.0, 48.0],
+            WidgetKind::TextOutput {
+                prefix: String::new(),
+                suffix: String::new(),
+                label: "Text Output".to_string(),
+                monospace: false,
+            },
+        ),
         _ => (
             [100.0, 28.0],
             WidgetKind::TextLabel {
@@ -147,6 +165,8 @@ const PALETTE_WIDGETS: &[(&str, &str)] = &[
     ("🎚️", "Slider"),
     ("🔘", "Button"),
     ("🔤", "Text Label"),
+    ("📝", "Text Input"),
+    ("📄", "Text Output"),
     ("⏲️", "Gauge"),
     ("📶", "Progress Bar"),
     ("🔽", "Enum ComboBox"),
@@ -463,6 +483,7 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                         }
 
                         let mut pending_writes: Vec<(DataBinding, f64)> = Vec::new();
+                        let mut pending_text_writes: Vec<(DataBinding, String)> = Vec::new();
                         let mut clicked_widget_id: Option<u64> = None;
 
                         // sort: GroupBox first (background layer), everything else on top
@@ -481,28 +502,64 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                                 canvas_rect.min + egui::vec2(w.pos[0], w.pos[1]),
                                 egui::vec2(w.size[0], w.size[1]),
                             );
-                            let env_guard = env_vars.lock().unwrap();
-                            let current_val = runtime_state
-                                .read_binding_value(&w.binding, &env_guard)
-                                .unwrap_or(0.0);
-                            drop(env_guard);
+                            let is_text_widget = matches!(
+                                w.kind,
+                                WidgetKind::TextInput { .. } | WidgetKind::TextOutput { .. }
+                            );
+                            if is_text_widget {
+                                let env_guard = env_vars.lock().unwrap();
+                                let current_text =
+                                    runtime_state.read_binding_text(&w.binding, &env_guard);
+                                drop(env_guard);
 
-                            let new_val = ui
-                                .allocate_new_ui(egui::UiBuilder::new().max_rect(widget_rect), |ui| {
-                                    crate::ui::panel_panel::widgets::render_widget(
-                                        ui,
-                                        widget_rect,
-                                        w,
-                                        current_val,
-                                        dark_mode,
-                                        design_mode,
+                                let new_text = ui
+                                    .allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(widget_rect),
+                                        |ui| {
+                                            crate::ui::panel_panel::widgets::render_text_widget(
+                                                ui,
+                                                widget_rect,
+                                                w,
+                                                &current_text,
+                                                dark_mode,
+                                                design_mode,
+                                            )
+                                        },
                                     )
-                                })
-                                .inner;
+                                    .inner;
 
-                            if !design_mode {
-                                if let Some(val) = new_val {
-                                    pending_writes.push((w.binding.clone(), val));
+                                if !design_mode {
+                                    if let Some(txt) = new_text {
+                                        pending_text_writes.push((w.binding.clone(), txt));
+                                    }
+                                }
+                            } else {
+                                let env_guard = env_vars.lock().unwrap();
+                                let current_val = runtime_state
+                                    .read_binding_value(&w.binding, &env_guard)
+                                    .unwrap_or(0.0);
+                                drop(env_guard);
+
+                                let new_val = ui
+                                    .allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(widget_rect),
+                                        |ui| {
+                                            crate::ui::panel_panel::widgets::render_widget(
+                                                ui,
+                                                widget_rect,
+                                                w,
+                                                current_val,
+                                                dark_mode,
+                                                design_mode,
+                                            )
+                                        },
+                                    )
+                                    .inner;
+
+                                if !design_mode {
+                                    if let Some(val) = new_val {
+                                        pending_writes.push((w.binding.clone(), val));
+                                    }
                                 }
                             }
 
@@ -717,6 +774,11 @@ pub fn render_panel_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Contex
                                 &dbc_databases,
                                 &cmd_tx,
                             );
+                        }
+
+                        for (binding, text) in pending_text_writes.drain(..) {
+                            let mut env_guard = env_vars.lock().unwrap();
+                            runtime_state.write_binding_text(&binding, text, &mut env_guard);
                         }
                     });
             });

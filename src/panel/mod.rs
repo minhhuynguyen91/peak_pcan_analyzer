@@ -425,6 +425,18 @@ pub enum WidgetKind {
         title: String,
         border_color: [u8; 4],
     },
+    TextInput {
+        placeholder: String,
+        label: String,
+        send_on_enter: bool,
+        max_len: usize,
+    },
+    TextOutput {
+        prefix: String,
+        suffix: String,
+        label: String,
+        monospace: bool,
+    },
 }
 
 impl Default for WidgetKind {

@@ -183,6 +183,96 @@ pub fn render_widget(
             render_group_box(painter, rect, title, *border_color, dark_mode);
             None
         }
+        WidgetKind::TextInput { .. } | WidgetKind::TextOutput { .. } => None,
+    }
+}
+
+pub fn render_text_widget(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    widget: &PanelWidget,
+    current_text: &str,
+    dark_mode: bool,
+    edit_mode: bool,
+) -> Option<String> {
+    let rect = rect.shrink(2.0);
+    match &widget.kind {
+        WidgetKind::TextInput {
+            placeholder,
+            label,
+            send_on_enter,
+            max_len,
+        } => {
+            let mut committed: Option<String> = None;
+            let buf_id = ui.id().with(("panel_text_input_buf", widget.id));
+            let mut buf = ui
+                .data(|d| d.get_temp::<String>(buf_id))
+                .unwrap_or_else(|| current_text.to_owned());
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.vertical(|ui| {
+                    if !label.is_empty() {
+                        ui.label(egui::RichText::new(label).size(11.0).color(text_color(dark_mode)));
+                    }
+                    let mut te = egui::TextEdit::singleline(&mut buf)
+                        .hint_text(placeholder.as_str())
+                        .desired_width(ui.available_width());
+                    if *max_len > 0 {
+                        te = te.char_limit(*max_len);
+                    }
+                    let resp = ui.add_enabled(!edit_mode, te);
+                    if !edit_mode {
+                        if resp.has_focus() {
+                            ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+                        } else if !resp.lost_focus() {
+                            buf = current_text.to_owned();
+                            ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+                        }
+
+                        if *send_on_enter {
+                            let enter_pressed =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter_pressed || resp.lost_focus() {
+                                committed = Some(buf.clone());
+                            }
+                        } else if resp.changed() {
+                            committed = Some(buf.clone());
+                        }
+                    }
+                });
+            });
+            committed
+        }
+        WidgetKind::TextOutput {
+            prefix,
+            suffix,
+            label,
+            monospace,
+        } => {
+            let display = format!("{}{}{}", prefix, current_text, suffix);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.vertical(|ui| {
+                    if !label.is_empty() {
+                        ui.label(egui::RichText::new(label).size(11.0).color(text_color(dark_mode)));
+                    }
+                    egui::Frame::new()
+                        .fill(body_color(dark_mode, edit_mode))
+                        .stroke(egui::Stroke::new(1.0_f32, border_color(dark_mode)))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let mut rt = egui::RichText::new(display).color(text_color(dark_mode));
+                            if *monospace {
+                                rt = rt.monospace();
+                            }
+                            ui.label(rt);
+                        });
+                });
+            });
+            None
+        }
+        _ => None,
     }
 }
 

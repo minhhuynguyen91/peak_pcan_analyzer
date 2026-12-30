@@ -635,6 +635,42 @@ pub fn render_inspector(
                 changed = true;
             }
         }
+        WidgetKind::TextInput {
+            placeholder,
+            label,
+            send_on_enter,
+            max_len,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.label("Placeholder");
+            if ui.text_edit_singleline(placeholder).changed() { changed = true; }
+            if ui.checkbox(send_on_enter, "Send on Enter").changed() { changed = true; }
+            ui.horizontal(|ui| {
+                ui.label("Max len");
+                if ui.add(egui::DragValue::new(max_len).range(0..=4096)).changed() {
+                    changed = true;
+                }
+            });
+        }
+        WidgetKind::TextOutput {
+            prefix,
+            suffix,
+            label,
+            monospace,
+        } => {
+            ui.label("Label");
+            if ui.text_edit_singleline(label).changed() { changed = true; }
+            ui.horizontal(|ui| {
+                ui.label("Prefix");
+                if ui.text_edit_singleline(prefix).changed() { changed = true; }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Suffix");
+                if ui.text_edit_singleline(suffix).changed() { changed = true; }
+            });
+            if ui.checkbox(monospace, "Monospace").changed() { changed = true; }
+        }
     }
 
     changed
