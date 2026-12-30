@@ -2,13 +2,14 @@ use crate::dbc::{DbcDatabase, EditableDbcSignal, pack_signal_bits};
 use crate::panel::{ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
 use crate::state::WorkerCommand;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
-/// Latest decoded physical value for a bound DBC signal.
+/// Latest decoded physical values for bound DBC signals.
 ///
-/// Keyed by `(channel, message_id, signal_name)`.
-type SignalValueCache = HashMap<(ChannelId, u32, String), f64>;
+/// Keyed by `(channel, message_id)` and then by `signal_name`.
+type SignalValueCache = HashMap<(ChannelId, u32), HashMap<String, f64>>;
 
 /// Shadow 64-byte payload buffer for a transmitable CAN message.
 ///
@@ -27,6 +28,9 @@ type TxShadowPayloads = HashMap<(ChannelId, u32), [u8; 64]>;
 pub struct PanelRuntimeState {
     dbc_signal_values: Mutex<SignalValueCache>,
     tx_shadow_payloads: Mutex<TxShadowPayloads>,
+    /// Incremented whenever a bound signal's decoded value actually changes.
+    /// Lets the UI detect whether a repaint is needed without diffing caches.
+    revision: AtomicU64,
 }
 
 impl Default for PanelRuntimeState {
@@ -34,6 +38,7 @@ impl Default for PanelRuntimeState {
         Self {
             dbc_signal_values: Mutex::new(HashMap::new()),
             tx_shadow_payloads: Mutex::new(HashMap::new()),
+            revision: AtomicU64::new(0),
         }
     }
 }
@@ -43,6 +48,7 @@ impl std::fmt::Debug for PanelRuntimeState {
         f.debug_struct("PanelRuntimeState")
             .field("dbc_signal_values", &self.dbc_signal_values.lock().unwrap())
             .field("tx_shadow_payloads", &self.tx_shadow_payloads.lock().unwrap())
+            .field("revision", &self.revision.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -76,8 +82,8 @@ impl PanelRuntimeState {
                 .ok()
                 .and_then(|cache| {
                     cache
-                        .get(&(*channel, *message_id, signal_name.clone()))
-                        .copied()
+                        .get(&(*channel, *message_id))
+                        .and_then(|values| values.get(signal_name).copied())
                 }),
         }
     }
@@ -105,8 +111,8 @@ impl PanelRuntimeState {
                 .ok()
                 .and_then(|cache| {
                     cache
-                        .get(&(*channel, *message_id, signal_name.clone()))
-                        .copied()
+                        .get(&(*channel, *message_id))
+                        .and_then(|values| values.get(signal_name).copied())
                 })
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
@@ -246,8 +252,28 @@ impl PanelRuntimeState {
         }
     }
 
+    /// Current runtime revision, bumped only when a bound signal value changes.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when at least one panel widget is bound to a signal of
+    /// this CAN message. Lets callers skip locking the DBC for ignored frames.
+    pub fn has_bound_signals(&self, channel: u8, id: u32) -> bool {
+        self.dbc_signal_values
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&(ChannelId(channel), id)).map(|m| !m.is_empty()))
+            .unwrap_or(false)
+    }
+
     /// Called on every ingested CAN frame (RX or TX) to refresh the cached
     /// physical values for any bound DBC signals carried by the frame.
+    ///
+    /// Frames for messages with no bound signals are ignored before any DBC
+    /// decoding happens. For messages with bindings, only the bound signals
+    /// are decoded and the cache is written only when the decoded value
+    /// actually changed.
     pub fn update_from_frame(
         &self,
         channel: u8,
@@ -256,16 +282,41 @@ impl PanelRuntimeState {
         data: &[u8],
         dbc: &DbcDatabase,
     ) {
-        let Some(decoded) = dbc.decode_signal_values(id, is_extended, data) else {
+        let channel_id = ChannelId(channel);
+        let bound_names: Vec<String> = {
+            let Ok(cache) = self.dbc_signal_values.lock() else {
+                return;
+            };
+            let Some(values) = cache.get(&(channel_id, id)) else {
+                return;
+            };
+            if values.is_empty() {
+                return;
+            }
+            values.keys().cloned().collect()
+        };
+
+        let Some(decoded) =
+            dbc.decode_signal_numeric_values_for_names(id, is_extended, data, &bound_names)
+        else {
             return;
         };
-        let mut cache = self.dbc_signal_values.lock().unwrap();
-        let channel_id = ChannelId(channel);
-        for signal in decoded {
-            let key = (channel_id, id, signal.name.clone());
-            if cache.contains_key(&key) {
-                cache.insert(key, signal.numeric_value);
+
+        let mut changed = false;
+        if let Ok(mut cache) = self.dbc_signal_values.lock() {
+            if let Some(values) = cache.get_mut(&(channel_id, id)) {
+                for (name, numeric_value) in decoded {
+                    if let Some(current) = values.get_mut(name) {
+                        if *current != numeric_value {
+                            *current = numeric_value;
+                            changed = true;
+                        }
+                    }
+                }
             }
+        }
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -281,7 +332,9 @@ impl PanelRuntimeState {
         self.dbc_signal_values
             .lock()
             .unwrap()
-            .entry((channel, message_id, signal_name))
+            .entry((channel, message_id))
+            .or_default()
+            .entry(signal_name)
             .or_insert(0.0);
     }
 }
@@ -696,5 +749,37 @@ BO_ 291 TestMessage: 8 Node
             &HashMap::new(),
         );
         assert_eq!(other, None);
+    }
+
+    #[test]
+    fn update_only_bumps_revision_when_a_bound_value_changes() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+
+        let initial_revision = runtime.revision();
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x2A], &dbc);
+        assert_eq!(runtime.revision(), initial_revision + 1);
+
+        // Same Speed value while unbound Other changes: no update, no revision.
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x99], &dbc);
+        assert_eq!(runtime.revision(), initial_revision + 1);
+
+        // Unbound message: ignored without decoding or bumping the revision.
+        runtime.update_from_frame(1, 123, false, &[0xFF; 8], &dbc);
+        assert_eq!(runtime.revision(), initial_revision + 1);
+
+        // Bound Speed changes: cache and revision update once.
+        runtime.update_from_frame(1, 291, false, &[0x41, 0x99], &dbc);
+        assert_eq!(runtime.revision(), initial_revision + 2);
+        let speed = runtime.read_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(speed, Some(32.5));
     }
 }

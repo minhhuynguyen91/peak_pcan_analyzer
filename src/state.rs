@@ -896,6 +896,7 @@ impl SharedStats {
 
         if frame.kind == TraceEventKind::Frame
             && frame.protocol == crate::filter::TraceProtocol::Can
+            && self.panel_runtime.has_bound_signals(channel, id)
         {
             let dbc = match channel {
                 1 => &self.dbc_can1,

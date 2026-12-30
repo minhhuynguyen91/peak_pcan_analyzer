@@ -311,19 +311,49 @@ impl DbcDatabase {
         Some(
             signals
                 .iter()
+                .filter(|signal| signal_active_for_multiplexer(signal, multiplexer_value))
+                .filter_map(|signal| decode_signal(data, signal))
+                .collect(),
+        )
+    }
+
+    /// Decodes only the numeric physical values of the named signals.
+    ///
+    /// Used by the panel runtime to avoid decoding and formatting every signal
+    /// in a frame when only a few are bound to HMI widgets.
+    pub fn decode_signal_numeric_values_for_names<'a>(
+        &'a self,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+        signal_names: &[String],
+    ) -> Option<Vec<(&'a str, f64)>> {
+        if signal_names.is_empty() {
+            return None;
+        }
+        let signals = self.message_signals.get(&(id, is_extended))?;
+        let multiplexer_value = signals
+            .iter()
+            .find(|signal| {
+                matches!(
+                    signal.definition.multiplexer_indicator(),
+                    MultiplexIndicator::Multiplexor
+                )
+            })
+            .and_then(|signal| decode_raw_value(data, &signal.definition));
+
+        Some(
+            signals
+                .iter()
+                .filter(|signal| {
+                    signal_names
+                        .iter()
+                        .any(|name| name == signal.definition.name())
+                })
+                .filter(|signal| signal_active_for_multiplexer(signal, multiplexer_value))
                 .filter_map(|signal| {
-                    match *signal.definition.multiplexer_indicator() {
-                        MultiplexIndicator::Plain | MultiplexIndicator::Multiplexor => {}
-                        MultiplexIndicator::MultiplexedSignal(value)
-                        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(value)
-                            if multiplexer_value != Some(value) =>
-                        {
-                            return None;
-                        }
-                        MultiplexIndicator::MultiplexedSignal(_)
-                        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(_) => {}
-                    }
-                    decode_signal(data, signal)
+                    let (_, _, numeric_value) = decode_signal_raw_and_numeric(data, signal)?;
+                    Some((signal.definition.name().as_str(), numeric_value))
                 })
                 .collect(),
         )
@@ -475,7 +505,18 @@ pub fn raw_to_signed(raw: u64, size: u64) -> i64 {
     signed_value(raw, size)
 }
 
-fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
+fn signal_active_for_multiplexer(signal: &DbcSignal, multiplexer_value: Option<u64>) -> bool {
+    match *signal.definition.multiplexer_indicator() {
+        MultiplexIndicator::Plain | MultiplexIndicator::Multiplexor => true,
+        MultiplexIndicator::MultiplexedSignal(value)
+        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(value) => {
+            multiplexer_value == Some(value)
+        }
+    }
+}
+
+/// Returns `(raw_bits, raw_value, numeric_value)` for a signal.
+fn decode_signal_raw_and_numeric(data: &[u8], signal: &DbcSignal) -> Option<(u64, f64, f64)> {
     let raw = decode_raw_value(data, &signal.definition)?;
     let raw_value = match signal.extended_value_type {
         Some(SignalExtendedValueType::IEEEfloat32Bit) => f32::from_bits(raw as u32) as f64,
@@ -489,6 +530,11 @@ fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
         }
     };
     let numeric_value = raw_value * signal.definition.factor + signal.definition.offset;
+    Some((raw, raw_value, numeric_value))
+}
+
+fn decode_signal(data: &[u8], signal: &DbcSignal) -> Option<DecodedSignal> {
+    let (raw, raw_value, numeric_value) = decode_signal_raw_and_numeric(data, signal)?;
     let value_description = signal
         .value_descriptions
         .iter()
