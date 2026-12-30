@@ -23,6 +23,7 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
+use crate::panel::{DataBinding, PanelDefinition, PanelWidget, WidgetKind};
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 use panel_panel::render_panel_window;
@@ -220,6 +221,10 @@ pub struct PcanProFdApp {
     pub(crate) offline_file_name: Option<String>,
     pub(crate) offline_frame_count: usize,
     pub(crate) offline_duration_s: f64,
+    /// The active panel layout edited/shown in the Panel Designer window.
+    pub(crate) panel: PanelDefinition,
+    pub(crate) panel_design_mode: bool,
+    pub(crate) panel_selected_widget: Option<u64>,
 }
 
 impl PcanProFdApp {
@@ -255,6 +260,55 @@ impl PcanProFdApp {
             offline_file_name: None,
             offline_frame_count: 0,
             offline_duration_s: 0.0,
+            panel: PanelDefinition {
+                id: 1,
+                title: "Panel".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![
+                    PanelWidget {
+                        id: 1,
+                        pos: [40.0, 40.0],
+                        size: [100.0, 40.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::Switch {
+                            on_value: 1.0,
+                            off_value: 0.0,
+                            label: "Switch".to_string(),
+                            send_on_change: true,
+                        },
+                    },
+                    PanelWidget {
+                        id: 2,
+                        pos: [160.0, 40.0],
+                        size: [60.0, 60.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::Led {
+                            on_value: 1.0,
+                            off_value: 0.0,
+                            on_color: [0, 255, 0, 255],
+                            off_color: [80, 80, 80, 255],
+                            label: "LED".to_string(),
+                        },
+                    },
+                    PanelWidget {
+                        id: 3,
+                        pos: [40.0, 100.0],
+                        size: [120.0, 30.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::NumericInput {
+                            min: 0.0,
+                            max: 100.0,
+                            step: 1.0,
+                            unit: "".to_string(),
+                            label: "Value".to_string(),
+                            send_on_change: false,
+                        },
+                    },
+                ],
+            },
+            panel_design_mode: true,
+            panel_selected_widget: None,
         }
     }
 }

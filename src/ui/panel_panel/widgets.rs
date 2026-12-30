@@ -44,7 +44,7 @@ pub fn render_widget(
     current_val: f64,
     dark_mode: bool,
     edit_mode: bool,
-) -> Response {
+) -> Option<f64> {
     let rect = rect.shrink(2.0);
     match &widget.kind {
         WidgetKind::Led {
@@ -56,14 +56,17 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_led(painter, rect, current_val, *on_value, *off_value, *on_color, *off_color, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_led"), Sense::hover())
+            None
         }
         WidgetKind::Switch {
             on_value,
             off_value,
             label,
             ..
-        } => render_switch(ui, rect, current_val, *on_value, *off_value, label, dark_mode, edit_mode),
+        } => {
+            let response = render_switch(ui, rect, current_val, *on_value, *off_value, label, dark_mode, edit_mode);
+            switch_outcome(&response, current_val, *on_value, *off_value)
+        }
         WidgetKind::Odometer {
             digits,
             decimals,
@@ -72,7 +75,7 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_odometer(painter, rect, current_val, *digits, *decimals, unit, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_odometer"), Sense::hover())
+            None
         }
         WidgetKind::NumericDisplay {
             decimals,
@@ -81,7 +84,7 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_numeric_display(painter, rect, current_val, *decimals, unit, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_numeric_display"), Sense::hover())
+            None
         }
         WidgetKind::NumericInput {
             min,
@@ -90,18 +93,33 @@ pub fn render_widget(
             unit,
             label,
             ..
-        } => render_numeric_input(ui, rect, current_val, *min, *max, *step, unit, label, dark_mode, edit_mode),
+        } => {
+            let response = render_numeric_input(ui, rect, current_val, *min, *max, *step, unit, label, dark_mode, edit_mode);
+            numeric_input_outcome(&response, current_val, *min, *max)
+        }
         WidgetKind::Slider {
             min,
             max,
             orientation,
             label,
         } => render_slider(ui, rect, current_val, *min, *max, *orientation, label, dark_mode, edit_mode),
-        WidgetKind::Button { label, .. } => render_button(ui, rect, label, dark_mode, edit_mode),
+        WidgetKind::Button {
+            press_value,
+            release_value,
+            label,
+            ..
+        } => {
+            let response = render_button(ui, rect, label, dark_mode, edit_mode);
+            match button_outcome(&response, *press_value, *release_value) {
+                ButtonOutcome::Pressed(v) => Some(v),
+                ButtonOutcome::Released(v) => v,
+                ButtonOutcome::None => None,
+            }
+        }
         WidgetKind::TextLabel { text, font_size } => {
             let painter = ui.painter();
             render_text_label(painter, rect, text, *font_size, dark_mode);
-            ui.interact(rect, ui.id().with("panel_text_label"), Sense::hover())
+            None
         }
         WidgetKind::Gauge {
             min,
@@ -114,7 +132,7 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_gauge(painter, rect, current_val, *min, *max, *warn_threshold, *danger_threshold, *major_ticks, unit, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_gauge"), Sense::hover())
+            None
         }
         WidgetKind::ProgressBar {
             min,
@@ -129,13 +147,18 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_progress_bar(painter, rect, current_val, *min, *max, *orientation, *fill_color, *warn_color, *warn_threshold, *show_percentage, unit, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_progress"), Sense::hover())
+            None
         }
         WidgetKind::EnumComboBox {
             options,
             label,
             send_on_change: _,
-        } => render_enum_combobox(ui, rect, current_val, options, label, dark_mode, edit_mode),
+        } => {
+            let mut selected_value: Option<i64> = None;
+            let response = render_enum_combobox(ui, rect, current_val, options, label, dark_mode, edit_mode, &mut selected_value);
+            let _ = response;
+            selected_value.map(|v| v as f64)
+        }
         WidgetKind::HexDisplay {
             byte_width,
             uppercase,
@@ -144,7 +167,7 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_hex_display(painter, rect, current_val, *byte_width, *uppercase, *show_prefix, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_hex"), Sense::hover())
+            None
         }
         WidgetKind::MultiStateLed {
             states,
@@ -153,14 +176,13 @@ pub fn render_widget(
         } => {
             let painter = ui.painter();
             render_multi_state_led(painter, rect, current_val, states, *default_color, label, dark_mode);
-            ui.interact(rect, ui.id().with("panel_msled"), Sense::hover())
+            None
         }
         WidgetKind::GroupBox { title, border_color } => {
             let painter = ui.painter();
             render_group_box(painter, rect, title, *border_color, dark_mode);
-            ui.interact(rect, ui.id().with("panel_groupbox"), Sense::hover())
+            None
         }
-        _ => ui.interact(rect, ui.id().with("panel_other"), Sense::hover()),
     }
 }
 
@@ -388,10 +410,6 @@ fn render_numeric_input(
         drag = drag.suffix(format!(" {unit}"));
     }
     let drag_response = ui.put(dv_rect, drag);
-    if drag_response.changed() { value = value.clamp(min, max); }
-    if drag_response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        value = value.clamp(min, max);
-    }
     let painter = ui.painter();
     if !label.is_empty() {
         let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), muted_color(dark_mode));
@@ -420,7 +438,7 @@ fn render_slider(
     label: &str,
     dark_mode: bool,
     edit_mode: bool,
-) -> Response {
+) -> Option<f64> {
     let id = ui.id().with("panel_slider");
     let mut value = current_val;
     let sense = if edit_mode { Sense::hover() } else { Sense::click_and_drag() };
@@ -431,8 +449,11 @@ fn render_slider(
             let mut slider = egui::Slider::new(&mut value, min..=max);
             slider = slider.text("");
             let sr = ui.put(slider_rect, slider);
-            if sr.changed() { value = value.clamp(min, max); }
-            response.union(sr)
+            if sr.changed() {
+                value = value.clamp(min, max);
+                return Some(value);
+            }
+            None
         }
         crate::panel::Orientation::Vertical => {
             let painter = ui.painter();
@@ -449,12 +470,14 @@ fn render_slider(
                 egui::Pos2::new(track_rect.left(), thumb_y - thumb_h / 2.0),
                 Vec2::new(track_w, thumb_h),
             );
+            let mut changed = false;
             if response.dragged() {
                 let delta = response.drag_delta().y;
                 let range = track_h - thumb_h;
                 let new_t = ((thumb_y - track_rect.top()) - delta) / range.max(1.0);
                 let new_t = new_t.clamp(0.0, 1.0);
                 value = min + (new_t as f64) * (max - min);
+                changed = true;
             }
             painter.rect_filled(track_rect, track_w / 2.0, egui::Color32::from_rgb(90, 100, 115));
             painter.rect_filled(thumb_rect, track_w / 2.0, text_color(dark_mode));
@@ -464,7 +487,7 @@ fn render_slider(
                 let text_pos = egui::Pos2::new(slider_rect.left(), slider_rect.top() - galley.size().y - 4.0);
                 painter.galley(text_pos, galley, egui::Color32::TRANSPARENT);
             }
-            response
+            changed.then_some(value)
         }
     }
 }
@@ -676,6 +699,7 @@ fn render_enum_combobox(
     label: &str,
     dark_mode: bool,
     edit_mode: bool,
+    selected_value: &mut Option<i64>,
 ) -> Response {
     let painter = ui.painter();
     let rounded = current_val.round() as i64;
@@ -715,7 +739,7 @@ fn render_enum_combobox(
                 for opt in options {
                     let selected = opt.value == rounded;
                     if ui.selectable_label(selected, &opt.label).clicked() {
-                        // selection recorded via response; value communicated separately
+                        *selected_value = Some(opt.value);
                     }
                 }
             });
