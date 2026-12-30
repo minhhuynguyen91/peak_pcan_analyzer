@@ -29,6 +29,7 @@ mod export;
 mod filter;
 mod ldf;
 mod lin;
+mod panel;
 mod replay;
 mod session;
 mod state;
@@ -74,7 +75,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (token, generated) = resolve_control_token(args.control_token)?;
         log_control_server(port, &token, generated);
         let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
-        control_api::serve_blocking(listener, ControlApiState { scripts, backend }, token)?;
+        control_api::serve_blocking(
+            listener,
+            ControlApiState {
+                scripts,
+                backend,
+                env_vars: Arc::default(),
+            },
+            token,
+        )?;
         return Ok(());
     }
 
@@ -94,6 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ControlApiState {
                 scripts: Arc::clone(&scripts),
                 backend,
+                env_vars: Arc::clone(&stats.env_vars),
             },
             token,
         );

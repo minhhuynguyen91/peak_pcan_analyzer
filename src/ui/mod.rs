@@ -2,6 +2,7 @@ pub mod bus_stats;
 mod cdd_panel;
 mod console_panel;
 mod lin_panel;
+mod panel_panel;
 mod script_panel;
 mod statusbar;
 pub mod theme;
@@ -22,7 +23,10 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::DbcDatabase;
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
+use crate::panel::{DataBinding, PanelDefinition, PanelWidget, WidgetKind};
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
+
+use panel_panel::render_panel_window;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum PlotStyle {
@@ -119,6 +123,7 @@ pub struct TraceUiState {
     pub show_can1_window: bool,
     pub show_can2_window: bool,
     pub show_console_window: bool,
+    pub show_panel_window: bool,
     pub dbc_can1: DbcDatabase,
     pub dbc_can2: DbcDatabase,
     pub arxml_can1: ArxmlDatabase,
@@ -146,6 +151,7 @@ impl Default for TraceUiState {
             show_can1_window: false,
             show_can2_window: false,
             show_console_window: false,
+            show_panel_window: false,
             dbc_can1: DbcDatabase::default(),
             dbc_can2: DbcDatabase::default(),
             arxml_can1: ArxmlDatabase::default(),
@@ -215,6 +221,15 @@ pub struct PcanProFdApp {
     pub(crate) offline_file_name: Option<String>,
     pub(crate) offline_frame_count: usize,
     pub(crate) offline_duration_s: f64,
+    /// The panels edited/shown in the Panel Designer window.
+    pub(crate) panels: Vec<PanelDefinition>,
+    pub(crate) active_panel_idx: usize,
+    pub(crate) panel_design_mode: bool,
+    pub(crate) panel_selected_widget: Option<u64>,
+    pub(crate) show_env_vars_window: bool,
+    pub(crate) new_env_var_name: String,
+    pub(crate) new_env_var_type: usize,
+    pub(crate) new_env_var_value: String,
 }
 
 impl PcanProFdApp {
@@ -250,6 +265,60 @@ impl PcanProFdApp {
             offline_file_name: None,
             offline_frame_count: 0,
             offline_duration_s: 0.0,
+            panels: vec![PanelDefinition {
+                id: 1,
+                title: "Panel".to_string(),
+                canvas_size: [800.0, 600.0],
+                grid_size: 16.0,
+                widgets: vec![
+                    PanelWidget {
+                        id: 1,
+                        pos: [40.0, 40.0],
+                        size: [100.0, 40.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::Switch {
+                            on_value: 1.0,
+                            off_value: 0.0,
+                            label: "Switch".to_string(),
+                            send_on_change: true,
+                        },
+                    },
+                    PanelWidget {
+                        id: 2,
+                        pos: [160.0, 40.0],
+                        size: [60.0, 60.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::Led {
+                            on_value: 1.0,
+                            off_value: 0.0,
+                            on_color: [0, 255, 0, 255],
+                            off_color: [80, 80, 80, 255],
+                            label: "LED".to_string(),
+                        },
+                    },
+                    PanelWidget {
+                        id: 3,
+                        pos: [40.0, 100.0],
+                        size: [120.0, 30.0],
+                        binding: DataBinding::None,
+                        kind: WidgetKind::NumericInput {
+                            min: 0.0,
+                            max: 100.0,
+                            step: 1.0,
+                            unit: "".to_string(),
+                            label: "Value".to_string(),
+                            send_on_change: false,
+                        },
+                    },
+                ],
+            }],
+            active_panel_idx: 0,
+            panel_design_mode: true,
+            panel_selected_widget: None,
+            show_env_vars_window: false,
+            new_env_var_name: String::new(),
+            new_env_var_type: 0,
+            new_env_var_value: "0".to_string(),
         }
     }
 }
@@ -273,6 +342,8 @@ impl eframe::App for PcanProFdApp {
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
         console_panel::render_console_window(self, ctx);
+
+        render_panel_window(self, ctx, self.dark_mode);
 
         if self.bus_stats_window.open {
             let selected_channel = self.bus_stats_window.selected_channel;

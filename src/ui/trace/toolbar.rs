@@ -337,6 +337,8 @@ fn load_can_db_with_dialog(
             Some(ext) if ext == "dbc" => {
                 if let Err(error) = dbc.add_from_path(&path) {
                     dbc_errors.push(format!("{}: {error}", path.display()));
+                } else if let Err(error) = stats.load_dbc_into_channel(channel, &path) {
+                    dbc_errors.push(format!("{}: {error}", path.display()));
                 }
             }
             Some(ext) if ext == "arxml" => {

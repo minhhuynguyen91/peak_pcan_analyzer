@@ -1,5 +1,6 @@
 mod backend;
 mod can;
+mod env;
 mod isotp;
 mod scripts;
 mod system;
@@ -21,6 +22,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Serialize;
 
+use crate::panel::EnvVarStore;
 use crate::script_engine::ScriptController;
 
 pub use backend::{MessageQuery, SimulationBackend, SimulationSnapshot, VirtualCanBackend};
@@ -34,6 +36,9 @@ pub type SharedScriptController = Arc<Mutex<ScriptController>>;
 pub struct ControlApiState {
     pub scripts: SharedScriptController,
     pub backend: Arc<dyn SimulationBackend>,
+    /// Live environment variable (SysVar) store shared with the GUI and the
+    /// Python script engine.
+    pub env_vars: Arc<Mutex<EnvVarStore>>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +150,8 @@ fn router(state: ControlApiState, token: String) -> Router {
         .route("/uds/run_sequence", post(uds::run_sequence))
         .route("/uds/report", post(uds::uds_report))
         .route("/trace/export", post(uds::export_trace))
+        .route("/env", get(env::get_env))
+        .route("/env/{name}", post(env::set_env))
         .with_state(state)
         .layer(middleware::from_fn_with_state(token, require_bearer_token))
 }
@@ -335,6 +342,7 @@ mod tests {
         let state = ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
             backend: backend.clone(),
+            env_vars: Arc::default(),
         };
 
         let Json(timeout_resp) = can::wait_for_message(
@@ -385,6 +393,7 @@ mod tests {
         let state = ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
             backend: backend.clone(),
+            env_vars: Arc::default(),
         };
 
         let rx_state = state.clone();
@@ -422,5 +431,43 @@ mod tests {
         let Json(recv_resp) = rx_task.await.unwrap();
         assert!(recv_resp.received);
         assert_eq!(recv_resp.data, vec![0x22, 0xF1, 0x90]);
+    }
+
+    #[tokio::test]
+    async fn env_get_and_set_endpoints() {
+        use crate::panel::{EnvVarStore, EnvVarType};
+        use axum::extract::{Path, State};
+        use axum::Json;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let env_vars = Arc::new(Mutex::new(EnvVarStore::new()));
+        let state = ControlApiState {
+            scripts: Arc::new(Mutex::new(ScriptController::default())),
+            backend: VirtualCanBackend::new(Arc::new(SharedStats::default())),
+            env_vars: Arc::clone(&env_vars),
+        };
+
+        // POST /env/DoorOpen  {"value": 1}
+        let Json(var) = env::set_env(
+            State(state.clone()),
+            Path("DoorOpen".to_string()),
+            Json(super::env::SetEnvRequest {
+                value: json!(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(var.value, EnvVarType::Int(1));
+
+        // Store reflects the write.
+        {
+            let guard = env_vars.lock().unwrap();
+            assert_eq!(guard["DoorOpen"].value, EnvVarType::Int(1));
+        }
+
+        // GET /env returns the store and contains the key.
+        let Json(store) = env::get_env(State(state)).await;
+        assert!(store.contains_key("DoorOpen"));
     }
 }

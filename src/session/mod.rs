@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -8,6 +9,7 @@ use crate::cdd::uds_test::{TestStepStatus, TestSuiteRunMode, UdsTestResult, UdsT
 use crate::cdd::CddDatabase;
 use crate::filter::{AnalysisFilter, DEFAULT_MAX_TRACE_FRAMES};
 use crate::lin_generator::{ChannelLinList, LinMessageEntry};
+use crate::panel::{EnvVarStore, PanelDefinition};
 use crate::script_engine::{ScriptController, ScriptEntry};
 use crate::state::{
     parse_hex_bytes, ChannelDiagnosticsState, ChannelProtocol, LinMode, SecurityProviderType,
@@ -339,6 +341,10 @@ pub struct SessionConfig {
     pub show_script_window: bool,
     #[serde(default)]
     pub graph_windows: Vec<GraphWindowConfig>,
+    #[serde(default)]
+    pub panels: Vec<PanelDefinition>,
+    #[serde(default)]
+    pub env_vars: EnvVarStore,
     #[serde(default = "default_max_trace_frames")]
     pub max_trace_frames: usize,
 }
@@ -490,6 +496,13 @@ impl SessionConfig {
                     signals: window.signals.clone(),
                 })
                 .collect(),
+            panels: Vec::new(),
+            env_vars: app
+                .stats
+                .env_vars
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
             max_trace_frames: app.stats.max_trace_frames(),
         }
     }
@@ -751,6 +764,11 @@ impl SessionConfig {
             self.max_trace_frames
         };
         app.stats.set_max_trace_frames(max_trace_frames);
+
+        // Restore persisted environment variables into the live store.
+        if let Ok(mut guard) = app.stats.env_vars.lock() {
+            *guard = self.env_vars;
+        }
 
         if cdd_errors.is_empty() {
             Ok(())
@@ -1082,6 +1100,8 @@ mod tests {
                     style: PlotStyle::Linear,
                 }],
             }],
+            panels: Vec::new(),
+            env_vars: HashMap::new(),
         }
     }
 

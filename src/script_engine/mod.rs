@@ -32,6 +32,7 @@ pub(crate) use isotp::{
     send_isotp_payload,
 };
 
+use crate::panel::{EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
 use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats, WorkerCommand};
 use crate::uds_security::{
     perform_security_access, PythonProvider, KeyGenRequest, SecurityAccessOutcome, SecurityError,
@@ -451,7 +452,67 @@ fn register_can_globals(
             .unwrap();
     }
 
+    // Environment variable built-ins: get_env / set_env.
+    {
+        let env_store = Arc::clone(&stats.env_vars);
+        let get_env = move |name: String, vm: &VirtualMachine| -> vm::PyResult<Option<PyObjectRef>> {
+            let guard = env_store
+                .lock()
+                .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
+            match guard.get(&name) {
+                Some(var) => Ok(Some(env_var_to_pyobj(vm, &var.value)?)),
+                None => Ok(None),
+            }
+        };
+        scope
+            .globals
+            .set_item("get_env", vm.new_function("get_env", get_env).into(), vm)
+            .unwrap();
+
+        let env_store = Arc::clone(&stats.env_vars);
+        let set_env = move |name: String, value: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<()> {
+            let ev = env_var_type_from_pyobj(vm, &value)?;
+            let metadata = EnvVarMetadata::default();
+            let mut guard = env_store
+                .lock()
+                .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
+            guard.insert(name, EnvVar { value: ev, metadata });
+            Ok(())
+        };
+        scope
+            .globals
+            .set_item("set_env", vm.new_function("set_env", set_env).into(), vm)
+            .unwrap();
+    }
+
     register_security_globals(vm, scope, cmd_tx, stats, Arc::clone(&script_ctrl));
+}
+
+/// Convert a Python object into an `EnvVarType`. The object's actual class
+/// name is inspected (rather than coercing via `try_into_value`) so that a
+/// Python `bool` maps to `Bool` and a Python `int` maps to `Int` — otherwise
+/// `1` would ambiguously convert to both.
+fn env_var_type_from_pyobj(vm: &VirtualMachine, obj: &PyObjectRef) -> vm::PyResult<EnvVarType> {
+    let type_name = obj.class().name();
+    match &*type_name {
+        "bool" => Ok(EnvVarType::Bool(obj.clone().try_into_value::<bool>(vm)?)),
+        "str" => Ok(EnvVarType::String(obj.clone().try_into_value::<String>(vm)?)),
+        "int" => Ok(EnvVarType::Int(obj.clone().try_into_value::<i64>(vm)?)),
+        "float" => Ok(EnvVarType::Float(obj.clone().try_into_value::<f64>(vm)?)),
+        _ => Err(vm.new_type_error(
+            "env value must be bool, str, int, or float".to_string(),
+        )),
+    }
+}
+
+/// Convert an `EnvVarType` into a Python object.
+fn env_var_to_pyobj(vm: &VirtualMachine, val: &EnvVarType) -> vm::PyResult<PyObjectRef> {
+    Ok(match val {
+        EnvVarType::Float(f) => vm.ctx.new_float(*f).into(),
+        EnvVarType::Int(i) => vm.ctx.new_int(*i).into(),
+        EnvVarType::Bool(b) => vm.ctx.new_bool(*b).into(),
+        EnvVarType::String(s) => vm.ctx.new_str(s.as_str()).into(),
+    })
 }
 
 fn register_security_globals(
@@ -1279,5 +1340,50 @@ def bad():
         );
 
         wait_for_status(&script, "exceeds maximum 8 bytes");
+    }
+
+    #[test]
+    fn python_get_env_and_set_env_round_trip() {
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new(
+            "env_test.py",
+            None,
+            r#"
+set_env("DoorOpen", 1)
+assert get_env("DoorOpen") == 1
+set_env("Enabled", True)
+assert get_env("Enabled") is True
+set_env("Name", "Panel1")
+assert get_env("Name") == "Panel1"
+set_env("Temp", 42.5)
+assert get_env("Temp") == 42.5
+assert get_env("Missing") is None
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !script.is_running.load(Ordering::Relaxed),
+            "script did not finish"
+        );
+
+        let guard = stats.env_vars.lock().unwrap();
+        assert_eq!(guard["DoorOpen"].value, EnvVarType::Int(1));
+        assert_eq!(guard["Enabled"].value, EnvVarType::Bool(true));
+        assert_eq!(
+            guard["Name"].value,
+            EnvVarType::String("Panel1".to_string())
+        );
+        assert_eq!(guard["Temp"].value, EnvVarType::Float(42.5));
+        assert!(!guard.contains_key("Missing"));
     }
 }
