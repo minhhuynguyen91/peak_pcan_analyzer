@@ -75,7 +75,7 @@ Built with `eframe`/`egui`, `tokio`, RustPython, and `autors-blf`.
 - Drag, resize, snap-to-grid, duplicate, and delete widgets on a scrollable canvas.
 - 16 widget types: LED, Switch, Odometer, Numeric Display, Numeric Input, Slider, Button, Text Label, Text Input, Text Output, Gauge, Progress Bar, Enum ComboBox, Hex Display, Multi-State LED, and Group Box.
 - Bind widgets to DBC signals from CAN 1/CAN 2 (with searchable signal picker) or to workspace environment variables (Float, Int, Bool, String).
-- Interactive DBC-bound widgets encode physical values into a shared shadow payload and transmit single-shot Classic CAN frames while preserving sibling signals.
+- Interactive DBC-bound widgets encode physical values into a shadow payload seeded from live frames and transmit single-shot Classic CAN or CAN FD frames sized to the DBC message while preserving sibling signals.
 - Environment Variables editor shared across panels and saved with sessions.
 - Export and import panels as `.panel.json` files, with referenced environment variables embedded and ID/title collision handling on import.
 - A fresh workspace includes a demo panel, and a ready-to-import example is provided in `docs/examples/demo_panel.panel.json`.

@@ -329,4 +329,27 @@ pub(super) mod can_utils {
         mac.update(&data);
         Ok(mac.finalize().into_bytes().to_vec())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{crc16, crc32, crc8};
+
+        #[test]
+        fn crc8_matches_smbus_reference_vector() {
+            assert_eq!(crc8(b"123456789".to_vec()), 0xF4);
+            assert_eq!(crc8(Vec::new()), 0x00);
+        }
+
+        #[test]
+        fn crc16_matches_ccitt_false_reference_vector() {
+            assert_eq!(crc16(b"123456789".to_vec()), 0x29B1);
+            assert_eq!(crc16(Vec::new()), 0xFFFF);
+        }
+
+        #[test]
+        fn crc32_matches_ieee_reference_vector() {
+            assert_eq!(crc32(b"123456789".to_vec()), 0xCBF4_3926);
+            assert_eq!(crc32(Vec::new()), 0x0000_0000);
+        }
+    }
 }

@@ -37,6 +37,8 @@ impl IsoTpReassembler {
                     // CAN FD SF escape length (0x00 <len> ...)
                     let fd_len = data[1] as usize;
                     if data.len() >= 2 + fd_len {
+                        self.expected_len = 0;
+                        self.buffer.clear();
                         return Some(data[2..2 + fd_len].to_vec());
                     }
                 }
@@ -566,4 +568,160 @@ fn wait_for_flow_control(
     }
 
     Err("Script stopped by user".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdd::CddTransportConfig;
+
+    fn classic_config(pad: bool, filler: u8) -> CddTransportConfig {
+        CddTransportConfig {
+            use_can_fd: false,
+            pad_frames: pad,
+            filler_byte: filler,
+            ..Default::default()
+        }
+    }
+
+    fn fd_config(pad: bool, filler: u8) -> CddTransportConfig {
+        CddTransportConfig {
+            use_can_fd: true,
+            pad_frames: pad,
+            filler_byte: filler,
+            ..Default::default()
+        }
+    }
+
+    fn reassemble(frames: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let mut r = IsoTpReassembler::default();
+        let mut out = None;
+        for f in frames {
+            if let Some(pdu) = r.on_rx_frame(f) {
+                out = Some(pdu);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn classic_single_frame_pads_and_uses_low_nibble_length() {
+        let frames = build_isotp_tx_frames(&[0x22, 0xF1, 0x90], &classic_config(true, 0xCC));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], vec![0x03, 0x22, 0xF1, 0x90, 0xCC, 0xCC, 0xCC, 0xCC]);
+    }
+
+    #[test]
+    fn classic_single_frame_without_padding_is_trimmed() {
+        let frames = build_isotp_tx_frames(&[0x3E, 0x00], &classic_config(false, 0));
+        assert_eq!(frames, vec![vec![0x02, 0x3E, 0x00]]);
+    }
+
+    #[test]
+    fn classic_multi_frame_splits_into_ff_and_numbered_cfs() {
+        let cfg = classic_config(false, 0);
+        let pdu: Vec<u8> = (0..10).collect();
+        let frames = build_isotp_tx_frames(&pdu, &cfg);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[0][..2], &[0x10, 0x0A]);
+        assert_eq!(frames[0].len(), 8);
+        assert_eq!(&frames[1][..1], &[0x21]);
+        assert_eq!(frames[1].len(), 5);
+        assert_eq!(reassemble(&frames).unwrap(), pdu);
+    }
+
+    #[test]
+    fn classic_multi_frame_wraps_sequence_number_after_fifteen() {
+        let cfg = classic_config(false, 0);
+        let pdu: Vec<u8> = (0..200).map(|i| i as u8).collect();
+        let frames = build_isotp_tx_frames(&pdu, &cfg);
+        // 6 bytes in FF, then ceil(194/7) = 28 consecutive frames.
+        assert_eq!(frames.len(), 29);
+        assert_eq!(frames[15][0], 0x2F, "fifteenth CF carries sequence number 0xF");
+        assert_eq!(frames[16][0], 0x20, "sequence number wraps back to 0x0");
+    }
+
+    #[test]
+    fn fd_single_frame_escape_encodes_length_and_padding() {
+        let cfg = fd_config(true, 0xAA);
+        let pdu: Vec<u8> = (1..=20).collect();
+        let frames = build_isotp_tx_frames(&pdu, &cfg);
+        assert_eq!(frames.len(), 1);
+        // 2-byte escape header + 20 bytes = 22, rounded up to the 24-byte FD DLC.
+        assert_eq!(frames[0].len(), 24);
+        assert_eq!(&frames[0][..2], &[0x00, 0x14]);
+        assert_eq!(&frames[0][2..22], pdu.as_slice());
+        assert!(frames[0][22..].iter().all(|b| *b == 0xAA));
+        assert_eq!(reassemble(&frames).unwrap(), pdu);
+    }
+
+    #[test]
+    fn fd_multi_frame_round_trips_large_payload() {
+        let cfg = fd_config(true, 0x00);
+        let pdu: Vec<u8> = (0..100).map(|i| i as u8).collect();
+        let frames = build_isotp_tx_frames(&pdu, &cfg);
+        assert!(frames.len() >= 2);
+        assert_eq!(frames[0].len(), 64);
+        assert_eq!(reassemble(&frames).unwrap(), pdu);
+    }
+
+    #[test]
+    fn reassembler_ignores_empty_and_unknown_pci_frames() {
+        let mut r = IsoTpReassembler::default();
+        assert_eq!(r.on_rx_frame(&[]), None);
+        assert_eq!(r.on_rx_frame(&[0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(r.on_rx_frame(&[0x50, 0x01]), None);
+    }
+
+    #[test]
+    fn fd_single_frame_clears_stale_multi_frame_state() {
+        let mut r = IsoTpReassembler::default();
+        assert_eq!(r.on_rx_frame(&[0x10, 0x20, 1, 2, 3, 4, 5, 6]), None);
+        let pdu = vec![0x22, 0xF1, 0x90, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+        let mut sf = vec![0x00, pdu.len() as u8];
+        sf.extend_from_slice(&pdu);
+        assert_eq!(r.on_rx_frame(&sf), Some(pdu));
+        // A stray CF after the single frame must not complete the stale message.
+        assert_eq!(r.on_rx_frame(&[0x21, 0xFF, 0xFF]), None);
+    }
+
+    #[test]
+    fn decode_uds_response_summary_classifies_positive_and_negative() {
+        assert_eq!(decode_uds_response_summary(&[]), (false, "Empty PDU".to_string()));
+        assert_eq!(
+            decode_uds_response_summary(&[0x62, 0xF1, 0x90]),
+            (true, "Positive Response (SID 0x62)".to_string())
+        );
+        let (ok, text) = decode_uds_response_summary(&[0x7F, 0x22, 0x31]);
+        assert!(!ok);
+        assert!(text.contains("NRC 0x31"));
+        assert!(text.contains("RequestOutOfRange"));
+        assert!(text.contains("SID 0x22"));
+        let (_, unknown) = decode_uds_response_summary(&[0x7F, 0x22, 0x99]);
+        assert!(unknown.contains("NegativeResponse"));
+    }
+
+    #[test]
+    fn st_min_parsing_handles_millisecond_microsecond_and_invalid_values() {
+        assert_eq!(parse_st_min(0x00), Duration::from_millis(0));
+        assert_eq!(parse_st_min(0x20), Duration::from_millis(32));
+        assert_eq!(parse_st_min(0xF1), Duration::from_micros(100));
+        assert_eq!(parse_st_min(0xF9), Duration::from_micros(900));
+        assert_eq!(parse_st_min(0xFA), Duration::from_millis(127));
+    }
+
+    #[test]
+    fn pad_uds_frame_rounds_up_to_can_or_fd_dlc() {
+        let mut classic = vec![0x02, 0x3E, 0x00];
+        pad_uds_frame(&mut classic, false);
+        assert_eq!(classic.len(), 8);
+        assert!(classic[3..].iter().all(|b| *b == 0));
+
+        let mut fd = vec![0u8; 9];
+        pad_uds_frame(&mut fd, true);
+        assert_eq!(fd.len(), 12);
+        let mut fd_large = vec![0u8; 33];
+        pad_uds_frame(&mut fd_large, true);
+        assert_eq!(fd_large.len(), 48);
+    }
 }

@@ -143,10 +143,12 @@ Source**:
 - Writing a bound DBC signal from an interactive widget:
   - encodes the physical value back into raw bits using the signal's factor,
     offset, length, and byte order;
-  - keeps a 64-byte shadow payload per channel/message so other signals in the
-    same frame are preserved when one widget changes;
-  - transmits a **single-shot Classic CAN frame** on that channel. CAN FD
-    output is not currently used for panel widget writes.
+  - keeps a per-channel/message shadow payload seeded from the latest received
+    frame so other signals in the same frame preserve their live values when
+    one widget changes;
+  - trims the payload to the DBC message's declared size and transmits a
+    **single-shot frame** on that channel, using CAN FD framing when the
+    message is larger than 8 bytes.
 - Environment variable bindings update the variable in place while preserving
   its type (Float/Int/Bool/String).
 - Text Input / Text Output widgets use the text read/write path (`Text Output`

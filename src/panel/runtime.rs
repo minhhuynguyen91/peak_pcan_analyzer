@@ -230,6 +230,14 @@ impl PanelRuntimeState {
                 let raw = ((value - sig.offset) / sig.factor).round() as i64;
                 let raw_u64 = raw_to_u64(raw, sig.length);
 
+                // Trim the frame to the message's declared payload length and use
+                // CAN FD framing when the DBC message is larger than 8 bytes.
+                let message_len = dbc
+                    .message_size(message_id, is_extended)
+                    .unwrap_or(8)
+                    .clamp(1, 64);
+                let is_fd = message_len > 8;
+
                 // Read-modify-write the shadow payload so sibling signals
                 // in the same frame are preserved.
                 let mut payloads = self.tx_shadow_payloads.lock().unwrap();
@@ -237,15 +245,15 @@ impl PanelRuntimeState {
                     .entry((channel_id, message_id))
                     .or_insert([0u8; 64]);
                 pack_signal_bits(payload, sig.start_bit, sig.length, sig.is_big_endian, raw_u64);
-                let frame_data = payload.to_vec();
+                let frame_data = payload[..message_len].to_vec();
                 drop(payloads);
 
                 let _ = tx_sender.send(WorkerCommand::SendCustomFrame {
                     channel: channel_id.0,
                     id: message_id,
                     is_extended,
-                    is_fd: false,
-                    brs: false,
+                    is_fd,
+                    brs: is_fd,
                     data: frame_data,
                 });
             }
@@ -301,6 +309,15 @@ impl PanelRuntimeState {
         else {
             return;
         };
+
+        // Seed the shadow payload with the received frame so later writes from
+        // panel widgets preserve sibling signals that came from the bus.
+        if let Ok(mut payloads) = self.tx_shadow_payloads.lock() {
+            let buffer = payloads.entry((channel_id, id)).or_insert([0u8; 64]);
+            buffer.fill(0);
+            let copy_len = data.len().min(buffer.len());
+            buffer[..copy_len].copy_from_slice(&data[..copy_len]);
+        }
 
         let mut changed = false;
         if let Ok(mut cache) = self.dbc_signal_values.lock() {
@@ -781,5 +798,105 @@ BO_ 291 TestMessage: 8 Node
             &HashMap::new(),
         );
         assert_eq!(speed, Some(32.5));
+    }
+
+    #[test]
+    fn writing_a_classic_dbc_signal_sends_a_message_sized_classic_frame() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCommand>();
+
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            32.0,
+            &mut HashMap::new(),
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        let WorkerCommand::SendCustomFrame { data, is_fd, brs, .. } =
+            rx.try_recv().expect("frame queued")
+        else {
+            panic!("expected a custom frame");
+        };
+        assert_eq!(data.len(), 8, "classic frame must match the DBC message size");
+        assert!(!is_fd);
+        assert!(!brs);
+    }
+
+    #[test]
+    fn writing_a_can_fd_dbc_signal_sends_an_fd_frame_of_declared_size() {
+        const FD_DBC: &str = r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 256 TestFd: 16 Node
+  SG_ Value : 0|16@1+ (0.1,0) [0|1000] "V" Node
+"#;
+        let dbc = DbcDatabase::from_text(FD_DBC).expect("FD DBC parses");
+        let runtime = PanelRuntimeState::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCommand>();
+
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 256,
+                signal_name: "Value".to_string(),
+            },
+            12.3,
+            &mut HashMap::new(),
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        let WorkerCommand::SendCustomFrame { data, is_fd, brs, .. } =
+            rx.try_recv().expect("frame queued")
+        else {
+            panic!("expected a custom frame");
+        };
+        assert_eq!(data.len(), 16);
+        assert!(is_fd);
+        assert!(brs);
+    }
+
+    #[test]
+    fn received_frame_seeds_shadow_so_writes_preserve_bus_sibling_signals() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Other".to_string());
+
+        // Bus frame: Speed raw 0x40 (physical 32.0), Other raw 0x64 (100.0).
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x64, 0, 0, 0, 0, 0, 0], &dbc);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerCommand>();
+        runtime.write_binding_value(
+            &DataBinding::DbcSignal {
+                channel: ChannelId(1),
+                message_id: 291,
+                signal_name: "Speed".to_string(),
+            },
+            64.0,
+            &mut HashMap::new(),
+            &[(ChannelId(1), &dbc)],
+            &tx,
+        );
+
+        let WorkerCommand::SendCustomFrame { id, is_extended, data, .. } =
+            rx.try_recv().expect("frame queued")
+        else {
+            panic!("expected a custom frame");
+        };
+        assert_eq!(data.len(), 8);
+        let decoded = dbc.decode_signal_values(id, is_extended, &data).unwrap();
+        let speed = decoded.iter().find(|s| s.name == "Speed").unwrap();
+        let other = decoded.iter().find(|s| s.name == "Other").unwrap();
+        assert_eq!(speed.numeric_value, 64.0);
+        assert_eq!(other.numeric_value, 100.0, "sibling signal must survive panel write");
     }
 }

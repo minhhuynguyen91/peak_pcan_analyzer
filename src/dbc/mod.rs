@@ -53,6 +53,7 @@ pub struct DbcDatabase {
     /// Maps (raw_can_id, is_extended) -> Message Name (e.g., "EngineStatus")
     pub message_names: HashMap<(u32, bool), String>,
     message_signals: HashMap<(u32, bool), Vec<DbcSignal>>,
+    message_sizes: HashMap<(u32, bool), usize>,
     message_order: Vec<(u32, bool)>,
     pub cycle_times_ms: HashMap<u32, f64>,
 }
@@ -113,11 +114,12 @@ impl DbcDatabase {
                         .collect(),
                 })
                 .collect();
-            messages.push(((raw_id, is_ext), msg.name().to_string(), signals));
+            messages.push(((raw_id, is_ext), msg.name().to_string(), *msg.size() as usize, signals));
         }
 
-        for (key, name, signals) in messages {
+        for (key, name, size, signals) in messages {
             self.insert_message(key, name, signals);
+            self.message_sizes.entry(key).or_insert(size);
         }
     }
 
@@ -234,6 +236,11 @@ impl DbcDatabase {
         self.message_names
             .get(&(id, is_extended))
             .map(|s| s.as_str())
+    }
+
+    /// Returns the declared payload size in bytes for `(id, is_extended)`, if known.
+    pub fn message_size(&self, id: u32, is_extended: bool) -> Option<usize> {
+        self.message_sizes.get(&(id, is_extended)).copied()
     }
 
     /// Returns the message name and editable signal definitions if `(id, is_extended)` exists in this DBC.
