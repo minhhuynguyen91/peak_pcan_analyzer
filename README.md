@@ -6,6 +6,18 @@ Built with `eframe`/`egui`, `tokio`, RustPython, and `autors-blf`.
 
 ## Features
 
+### Main dashboard and workspace
+
+- Responsive card-based top toolbar grouped into **Mode**, **Trace File**, **Session & View**, **Measurement**, **Channel A**, and **Channel B** cards.
+- Channel cards show an active-channel border highlight and expose enablement, protocol, and bit-rate controls in one place.
+- Two centered launcher rows organize tools into **Channels**, **Views**, and **HMI Panels** on the first row, then **Tools**, **Diagnostics**, and **Actions** on the second.
+- The **HMI Panels** card provides panel selection, an explicit **Open** action, and access to the shared **Env Vars** editor.
+- **Views** groups the **+ Graph**, **Bus Stats**, and **Console** actions, while **Actions** groups combined trace export and guarded clear-all.
+- Quick **TX 1 (0x101)** / **TX 2 (0x102)** test-frame triggers live in the Measurement card, and offline mode clearly disables hardware TX.
+- Scrollable central workspace with a unified light/dark theme and shared card styling.
+- Status bar uses a color-coded Running / Offline Log / Stopped pill, live RX/TX channel counters, elapsed timer, and streaming status.
+- Default window size is 1280×820 with a minimum of 1040×640.
+
 ### Live capture and analysis
 
 - Independently configure Channel A and Channel B for CAN/CAN FD or LIN.
@@ -168,7 +180,7 @@ See [CONTROL_API.md](docs/CONTROL_API.md) for endpoints and examples.
 3. For LIN, bundle or install `PLinApi.dll` and the PEAK LIN driver.
 4. Run `pcan_pro_fd_analysis.exe`.
 5. Enable Channel A and/or Channel B, select CAN/CAN FD or LIN, then click **Start**.
-6. Open channel traces or tools from the **Trace channels** and **Tools** launcher.
+6. Open channel traces, views, HMI panels, and tools from the card-based launcher rows.
 
 The Windows packaging script includes `PCANBasic.dll` and `PLinApi.dll` from `lib/x64/` when present.
 

@@ -49,7 +49,7 @@ pub(super) fn render_popup_toolbar(
                 filter.sidebar_open = true;
             }
         }
-        if ui.selectable_label(filter_active, "⧩ Filter").clicked() {
+        if ui.selectable_label(filter_active, "Filter").clicked() {
             if filter_active {
                 filter.sidebar_open = false;
             } else {
