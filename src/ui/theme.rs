@@ -128,6 +128,13 @@ impl AppColors {
 }
 
 pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    let theme_id = egui::Id::new("applied_theme_dark_mode");
+    let already_applied = ctx.data(|d| d.get_temp::<bool>(theme_id)) == Some(dark_mode);
+    if already_applied {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(theme_id, dark_mode));
+
     if dark_mode {
         let mut visuals = Visuals::dark();
 

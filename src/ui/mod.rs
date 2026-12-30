@@ -261,7 +261,7 @@ impl eframe::App for PcanProFdApp {
         let is_running = self.stats.is_running.load(Ordering::Relaxed);
 
         if is_running {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         toolbar::render_toolbar(self, ctx, is_running);

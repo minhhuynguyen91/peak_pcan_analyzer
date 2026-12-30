@@ -13,7 +13,7 @@ use super::{PcanProFdApp, Toast, TraceUiState};
 use crate::filter::SidebarView;
 use crate::state::{ChannelProtocol, SharedStats};
 
-const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 const POPUP_DEFAULT_SIZE: [f32; 2] = [860.0, 540.0];
 
 // ============================================================================

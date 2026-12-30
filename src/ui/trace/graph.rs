@@ -24,7 +24,7 @@ struct ScaledSeries<'a> {
     style: PlotStyle,
 }
 
-const MAX_GRAPH_POINTS: usize = 100_000;
+const MAX_GRAPH_POINTS: usize = 4_000;
 const MARKER_GRAB_RADIUS_PX: f32 = 8.0;
 const Y_AXIS_STRIP_WIDTH: f32 = 58.0;
 const Y_PAD_FRAC: f64 = 0.05; // 5% top/bottom margin so peaks & enum labels don't clip
@@ -250,16 +250,20 @@ fn render_graph_contents(
     let graph = &mut graph_windows[window_index];
     let catalog_can1 = dbc_can1.signal_catalog();
     let catalog_can2 = dbc_can2.signal_catalog();
-    let mut series = if graph.paused {
-        graph
-            .paused_series
-            .clone()
-            .unwrap_or_else(|| collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2))
-    } else {
-        collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2)
-    };
+    if !graph.paused || graph.paused_series.is_none() {
+        ensure_graph_series_cached(
+            stats,
+            &graph.signals,
+            &mut graph.collected_signals,
+            &mut graph.collected_series,
+            &mut graph.collected_frame_count,
+            &mut graph.collected_last_timestamp,
+            dbc_can1,
+            dbc_can2,
+        );
+    }
     if graph.paused && graph.paused_series.is_none() {
-        graph.paused_series = Some(series.clone());
+        graph.paused_series = Some(graph.collected_series.clone().unwrap_or_default());
     }
 
     let drag_state_id = egui::Id::new(("graph_marker_drag", id));
@@ -389,11 +393,75 @@ fn render_graph_contents(
     if pause_clicked {
         if graph.paused {
             set_graph_paused(graph, false, &[]);
-            series = collect_graph_series(stats, &graph.signals, &mut graph.collected_signals, &mut graph.collected_series, &mut graph.collected_frame_count, &mut graph.collected_last_timestamp, dbc_can1, dbc_can2);
+            ensure_graph_series_cached(
+                stats,
+                &graph.signals,
+                &mut graph.collected_signals,
+                &mut graph.collected_series,
+                &mut graph.collected_frame_count,
+                &mut graph.collected_last_timestamp,
+                dbc_can1,
+                dbc_can2,
+            );
         } else {
-            set_graph_paused(graph, true, &series);
+            let current = graph.collected_series.as_deref().unwrap_or(&[]).to_vec();
+            set_graph_paused(graph, true, &current);
         }
     }
+
+    struct SignalSidebarSummary {
+        color: Color32,
+        latest_value: String,
+        t1_text: Option<String>,
+        t2_text: Option<String>,
+        dy_text: Option<String>,
+    }
+
+    let signal_summaries: Vec<SignalSidebarSummary> = {
+        let series_slice: &[GraphSeries] = if graph.paused {
+            graph.paused_series.as_deref().unwrap_or(&[])
+        } else {
+            graph.collected_series.as_deref().unwrap_or(&[])
+        };
+        graph
+            .signals
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| {
+                let s = series_slice.get(index)?;
+                let time_bounds = series_time_bounds(&s.points);
+                let y1 = time_bounds.and_then(|(t0, _)| {
+                    graph.time_markers[0].and_then(|t| sample_value_at_time(&s.points, t + t0))
+                });
+                let y2 = time_bounds.and_then(|(t0, _)| {
+                    graph.time_markers[1].and_then(|t| sample_value_at_time(&s.points, t + t0))
+                });
+                let (t1_text, t2_text, dy_text) = match (y1, y2) {
+                    (Some(v1), Some(v2)) => (
+                        Some(format_signal_sample(v1, &s.value_labels)),
+                        Some(format_signal_sample(v2, &s.value_labels)),
+                        Some(format!("{:+.3}", v2 - v1)),
+                    ),
+                    (Some(v1), None) => (
+                        Some(format_signal_sample(v1, &s.value_labels)),
+                        None,
+                        None,
+                    ),
+                    _ => (None, None, None),
+                };
+                Some(SignalSidebarSummary {
+                    color: s.color,
+                    latest_value: s
+                        .latest_value
+                        .clone()
+                        .unwrap_or_else(|| "No data".to_string()),
+                    t1_text,
+                    t2_text,
+                    dy_text,
+                })
+            })
+            .collect()
+    };
 
     egui::SidePanel::left(format!("graph_signals_{id}"))
         .resizable(true)
@@ -421,9 +489,9 @@ fn render_graph_contents(
             let mut remove_index = None;
             for (index, signal) in graph.signals.iter_mut().enumerate() {
                 let label = graph_signal_label(signal);
-                let item = series.get(index);
-                let value = item
-                    .and_then(|s| s.latest_value.as_deref())
+                let summary = signal_summaries.get(index);
+                let value = summary
+                    .map(|s| s.latest_value.as_str())
                     .unwrap_or("No data");
 
                 ui.vertical(|ui| {
@@ -434,7 +502,7 @@ fn render_graph_contents(
                         {
                             remove_index = Some(index);
                         }
-                        if let Some(s) = item {
+                        if let Some(s) = summary {
                             ui.colored_label(s.color, "●");
                         }
                         egui::ComboBox::from_id_salt(("signal_style", id, index))
@@ -450,20 +518,9 @@ fn render_graph_contents(
                         ui.label(value);
                     });
 
-                    if let Some(s) = item {
-                        let time_bounds = series_time_bounds(&s.points);
-                        let y1 = time_bounds.and_then(|(t0, _)| {
-                            graph.time_markers[0].and_then(|t| sample_value_at_time(&s.points, t + t0))
-                        });
-                        let y2 = time_bounds.and_then(|(t0, _)| {
-                            graph.time_markers[1].and_then(|t| sample_value_at_time(&s.points, t + t0))
-                        });
-
-                        match (y1, y2) {
-                            (Some(v1), Some(v2)) => {
-                                let s1 = format_signal_sample(v1, &s.value_labels);
-                                let s2 = format_signal_sample(v2, &s.value_labels);
-                                let dy = v2 - v1;
+                    if let Some(s) = summary {
+                        match (&s.t1_text, &s.t2_text, &s.dy_text) {
+                            (Some(s1), Some(s2), Some(dy)) => {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_space(24.0);
                                     ui.label(
@@ -479,15 +536,14 @@ fn render_graph_contents(
                                             .color(COLOR_T2),
                                     );
                                     ui.label(
-                                        RichText::new(format!("ΔY: {dy:+.3}"))
+                                        RichText::new(format!("ΔY: {dy}"))
                                             .small()
                                             .strong()
                                             .monospace(),
                                     );
                                 });
                             }
-                            (Some(v1), None) => {
-                                let s1 = format_signal_sample(v1, &s.value_labels);
+                            (Some(s1), None, _) => {
                                 ui.horizontal(|ui| {
                                     ui.add_space(24.0);
                                     ui.label(
@@ -633,7 +689,12 @@ fn render_graph_contents(
             ui.add_space(2.0);
         }
 
-        let scaled = build_scaled_series(&series, &graph.signals, &catalog_can1, &catalog_can2);
+        let series_slice: &[GraphSeries] = if graph.paused {
+            graph.paused_series.as_deref().unwrap_or(&[])
+        } else {
+            graph.collected_series.as_deref().unwrap_or(&[])
+        };
+        let scaled = build_scaled_series(series_slice, &graph.signals, &catalog_can1, &catalog_can2);
 
         // Split axes like Vector CANoe: discrete/enum signals on the right, numeric signals on the left
         let mut left_axes: Vec<usize> = Vec::new();
@@ -1472,7 +1533,7 @@ fn render_signal_catalog(
 }
 
 
-fn collect_graph_series(
+fn ensure_graph_series_cached(
     stats: &SharedStats,
     signals: &[GraphSignalSelection],
     cached_signals: &mut Vec<GraphSignalSelection>,
@@ -1481,9 +1542,9 @@ fn collect_graph_series(
     collected_last_timestamp: &mut f64,
     dbc_can1: &DbcDatabase,
     dbc_can2: &DbcDatabase,
-) -> Vec<GraphSeries> {
+) {
     let Ok(frames) = stats.trace_frames.lock() else {
-        return Vec::new();
+        return;
     };
     let next_seq = frames.next_seq_id() as usize;
     let last_ts = frames.back().map(|f| f.timestamp_sec).unwrap_or(0.0);
@@ -1508,12 +1569,12 @@ fn collect_graph_series(
         *frame_count = next_seq;
         *collected_last_timestamp = last_ts;
         *cached_signals = signals.to_vec();
-        *cache = Some(series.clone());
-        return series;
+        *cache = Some(series);
+        return;
     }
 
     if next_seq == *frame_count {
-        return cache.as_ref().unwrap().clone();
+        return;
     }
 
     let cache = cache.as_mut().unwrap();
@@ -1529,7 +1590,30 @@ fn collect_graph_series(
     }
     *frame_count = next_seq;
     *collected_last_timestamp = last_ts;
-    cache.clone()
+}
+
+#[cfg(test)]
+fn collect_graph_series(
+    stats: &SharedStats,
+    signals: &[GraphSignalSelection],
+    cached_signals: &mut Vec<GraphSignalSelection>,
+    cache: &mut Option<Vec<GraphSeries>>,
+    frame_count: &mut usize,
+    collected_last_timestamp: &mut f64,
+    dbc_can1: &DbcDatabase,
+    dbc_can2: &DbcDatabase,
+) -> Vec<GraphSeries> {
+    ensure_graph_series_cached(
+        stats,
+        signals,
+        cached_signals,
+        cache,
+        frame_count,
+        collected_last_timestamp,
+        dbc_can1,
+        dbc_can2,
+    );
+    cache.clone().unwrap_or_default()
 }
 
 /// Build one `GraphSeries` per selected signal, with DBC value labels filled in.
