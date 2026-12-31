@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc;
 
-use super::{FaultPanelUiState, FaultStore, PreviewPayload, TxTarget};
+use super::{FaultPanelUiState, FaultStore, FaultTargetOption, PreviewPayload};
 use crate::state::{SharedStats, WorkerCommand};
 use crate::ui::theme::AppColors;
 
@@ -18,7 +18,7 @@ const AMBER: Color32 = Color32::from_rgb(255, 183, 77);
 pub(super) fn render_rules_table(
     ui: &mut egui::Ui,
     ui_state: &mut FaultPanelUiState,
-    targets: &[TxTarget],
+    targets: &[FaultTargetOption],
     store: &mut FaultStore,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,

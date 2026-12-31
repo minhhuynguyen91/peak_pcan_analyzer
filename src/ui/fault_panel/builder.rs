@@ -1,13 +1,20 @@
 use eframe::egui::{self, Color32, RichText};
 
 use super::{
-    FaultDraft, FaultPanelUiState, FaultStore, TargetChoice, TxTarget, BIT_MASK_OPTIONS,
-    KIND_OPTIONS, MAX_COLLISION_SHOTS,
+    add_target_to_tx_gen, channel_label, filter_targets, FaultDraft, FaultPanelUiState, FaultStore,
+    FaultTargetOption, TargetChoice, TargetSource, BIT_MASK_OPTIONS, KIND_OPTIONS,
+    MAX_COLLISION_SHOTS,
 };
+use crate::state::SharedStats;
 use crate::ui::theme::AppColors;
 
-fn on_kind_changed(draft: &mut FaultDraft) {
+fn on_kind_changed(draft: &mut FaultDraft, resolved: Option<&FaultTargetOption>) {
     match draft.kind_index {
+        0..=2 => {
+            if let Some(target) = resolved {
+                draft.apply_detected_offsets(target);
+            }
+        }
         3 => {
             let max_len = if draft.is_fd { 64 } else { 8 };
             draft.forced_dlc = draft.forced_dlc.clamp(1, max_len);
@@ -26,6 +33,7 @@ fn on_kind_changed(draft: &mut FaultDraft) {
 fn hex_byte_picker(
     ui: &mut egui::Ui,
     data: &[u8],
+    byte_signals: &[Vec<String>],
     selected: usize,
     dark_mode: bool,
     on_pick: &mut dyn FnMut(usize),
@@ -39,7 +47,7 @@ fn hex_byte_picker(
         );
         if data.is_empty() {
             ui.label(
-                RichText::new("(no TX Generator frame selected — pick a target above)")
+                RichText::new("(no frame selected — pick a TX Gen or DBC target above)")
                     .small()
                     .italics()
                     .color(AppColors::text_muted(dark_mode)),
@@ -60,13 +68,14 @@ fn hex_byte_picker(
             let button = egui::Button::new(label)
                 .fill(fill)
                 .corner_radius(egui::CornerRadius::same(3));
-            if ui
-                .add(button)
-                .on_hover_text(format!(
-                    "Byte {index} = 0x{byte:02X} ({byte}) — click to target"
-                ))
-                .clicked()
-            {
+            let hover = match byte_signals.get(index) {
+                Some(sigs) if !sigs.is_empty() => format!(
+                    "Byte {index} = 0x{byte:02X} ({byte}) — click to target\nSignals: {}",
+                    sigs.join(", ")
+                ),
+                _ => format!("Byte {index} = 0x{byte:02X} ({byte}) — click to target"),
+            };
+            if ui.add(button).on_hover_text(hover).clicked() {
                 on_pick(index);
             }
         }
@@ -76,8 +85,9 @@ fn hex_byte_picker(
 pub(super) fn render_builder(
     ui: &mut egui::Ui,
     ui_state: &mut FaultPanelUiState,
-    targets: &[TxTarget],
+    targets: &[FaultTargetOption],
     store: &mut FaultStore,
+    stats: &SharedStats,
     dark_mode: bool,
 ) {
     let FaultPanelUiState {
@@ -93,41 +103,184 @@ pub(super) fn render_builder(
     );
     ui.add_space(4.0);
 
-    // ── Target selector (populated from the CAN Interactive Generator) ──────
+    // Clear the search auto-focus latch whenever the Target popup closes so the
+    // search box grabs keyboard focus the next time the dropdown opens.
+    let search_autofocus_id = egui::Id::new("fault_target_search_autofocus");
+    let target_combo_id = ui.make_persistent_id("fault_target_combo");
+    if !egui::ComboBox::is_open(ui.ctx(), target_combo_id) {
+        ui.memory_mut(|memory| memory.data.remove::<bool>(search_autofocus_id));
+    }
+
+    // ── Channel selector: drives the channel-scoped Target list below ──────
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Channel:");
+        let mut next_channel = draft.channel;
+        ui.selectable_value(&mut next_channel, 1, "Ch A");
+        ui.selectable_value(&mut next_channel, 2, "Ch B");
+        if next_channel != draft.channel {
+            draft.set_channel(next_channel);
+            draft.error.clear();
+        }
+    });
+
+    // ── Target selector (channel-scoped TX Generator + DBC / ARXML) ────────
     ui.horizontal_wrapped(|ui| {
         ui.label("Target:");
-        let selected_text = draft
-            .resolved_target(targets)
-            .map(|target| target.label.clone())
-            .unwrap_or_else(|| format!("Manual · {}", draft.can_id_input));
+        let selected_text = draft.target_button_label(targets);
         egui::ComboBox::from_id_salt("fault_target_combo")
             .selected_text(selected_text)
-            .width(260.0)
+            .width(290.0)
+            .height(340.0)
             .show_ui(ui, |ui| {
-                for target in targets {
-                    let is_selected = draft.target
-                        == TargetChoice::TxEntry {
-                            channel: target.channel,
-                            entry_index: target.entry_index,
-                        };
-                    if ui.selectable_label(is_selected, &target.label).clicked() {
-                        draft.sync_from_target(target);
+                let search_id = ui.make_persistent_id("fault_target_search");
+                let autofocus_done = ui.memory(|memory| {
+                    memory
+                        .data
+                        .get_temp::<bool>(search_autofocus_id)
+                        .unwrap_or(false)
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("🔍").small());
+                    let search_response = ui.add(
+                        egui::TextEdit::singleline(&mut draft.target_search)
+                            .id(search_id)
+                            .hint_text("Search message name or 0xID...")
+                            .desired_width(200.0),
+                    );
+                    if !autofocus_done {
+                        search_response.request_focus();
+                        ui.memory_mut(|memory| memory.data.insert_temp(search_autofocus_id, true));
                     }
-                }
+                    if !draft.target_search.is_empty()
+                        && ui.small_button("×").on_hover_text("Clear search").clicked()
+                    {
+                        draft.target_search.clear();
+                        search_response.request_focus();
+                    }
+                });
                 ui.separator();
+
+                // Manual hex ID stays pinned at the top of the list.
                 if ui
                     .selectable_label(draft.target == TargetChoice::Manual, "Manual hex ID…")
                     .clicked()
                 {
                     draft.target = TargetChoice::Manual;
                 }
+
+                let channel_char = channel_label(draft.channel);
+                let filtered = filter_targets(targets, draft.channel, &draft.target_search);
+                let tx_targets: Vec<&FaultTargetOption> = filtered
+                    .iter()
+                    .copied()
+                    .filter(|t| matches!(t.source, TargetSource::TxGenerator { .. }))
+                    .collect();
+                let dbc_targets: Vec<&FaultTargetOption> = filtered
+                    .iter()
+                    .copied()
+                    .filter(|t| matches!(t.source, TargetSource::DbcDatabase { .. }))
+                    .collect();
+                if !tx_targets.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("TX GENERATOR (Ch {channel_char})"))
+                            .small()
+                            .strong()
+                            .color(AppColors::text_muted(dark_mode)),
+                    );
+                    for target in &tx_targets {
+                        let TargetSource::TxGenerator { tx_index } = target.source else {
+                            continue;
+                        };
+                        let is_selected = draft.target
+                            == TargetChoice::TxEntry {
+                                channel: target.channel,
+                                entry_index: tx_index,
+                            };
+                        if ui.selectable_label(is_selected, &target.label).clicked() {
+                            draft.name.clear();
+                            draft.sync_from_target(target);
+                        }
+                    }
+                }
+
+                if !dbc_targets.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "DBC DATABASE (Ch {channel_char}) ({})",
+                            dbc_targets.len()
+                        ))
+                        .small()
+                        .strong()
+                        .color(AppColors::text_muted(dark_mode)),
+                    );
+                    for target in &dbc_targets {
+                        let is_selected = draft.target
+                            == TargetChoice::DbcMessage {
+                                channel: target.channel,
+                                can_id: target.can_id,
+                                is_extended: target.is_extended,
+                            };
+                        if ui.selectable_label(is_selected, &target.label).clicked() {
+                            draft.name.clear();
+                            draft.sync_from_target(target);
+                        }
+                    }
+                }
+
+                if tx_targets.is_empty() && dbc_targets.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("No matching messages on Ch {channel_char}"))
+                            .small()
+                            .italics()
+                            .color(AppColors::text_muted(dark_mode)),
+                    );
+                }
             });
     });
+
+    // Quick-action banner when targeting a DBC message not yet in TX Generator.
+    if let Some(target) = draft.resolved_target(targets) {
+        let in_tx_gen = targets.iter().any(|t| {
+            matches!(t.source, TargetSource::TxGenerator { .. })
+                && t.channel == target.channel
+                && t.can_id == target.can_id
+                && t.is_extended == target.is_extended
+        });
+        if !in_tx_gen {
+            let target_clone = target.clone();
+            egui::Frame::group(ui.style())
+                .fill(AppColors::bg_elevated(dark_mode))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Message not in TX Generator yet — faults apply when this ID is transmitted.",
+                            )
+                            .small()
+                            .color(AppColors::text_muted(dark_mode)),
+                        );
+                        if ui
+                            .small_button("+ Add to TX Gen")
+                            .on_hover_text(
+                                "Insert this DBC message into the CAN Interactive Generator with its default payload",
+                            )
+                            .clicked()
+                        {
+                            if let Some(new_idx) = add_target_to_tx_gen(&target_clone, stats) {
+                                draft.target = TargetChoice::TxEntry {
+                                    channel: target_clone.channel,
+                                    entry_index: new_idx,
+                                };
+                            }
+                        }
+                    });
+                });
+        }
+    }
     ui.horizontal_wrapped(|ui| {
-        ui.label("Channel:");
-        ui.selectable_value(&mut draft.channel, 1, "Ch A");
-        ui.selectable_value(&mut draft.channel, 2, "Ch B");
-        ui.separator();
         ui.label("ID:");
         if ui
             .add(
@@ -171,19 +324,23 @@ pub(super) fn render_builder(
                         .selectable_value(&mut draft.kind_index, index, *label)
                         .changed()
                     {
-                        on_kind_changed(draft);
+                        let resolved = draft.resolved_target(targets);
+                        on_kind_changed(draft, resolved);
                     }
                 }
             });
     });
     ui.add_space(4.0);
 
-    let frame_data: Vec<u8> = draft
-        .resolved_target(targets)
-        .map(|target| target.data.clone())
-        .unwrap_or_default();
+    let resolved = draft.resolved_target(targets);
+    let frame_data: Vec<u8> = resolved
+        .map(|target| target.sample_payload.clone())
+        .unwrap_or_else(|| draft.preview_payload.clone());
+    let byte_signals: &[Vec<String>] = resolved
+        .map(|target| target.byte_signals.as_slice())
+        .unwrap_or(&[]);
     let max_len: usize = if draft.is_fd { 64 } else { 8 };
-    render_kind_form(ui, draft, &frame_data, max_len, dark_mode);
+    render_kind_form(ui, draft, &frame_data, byte_signals, max_len, dark_mode);
 
     ui.separator();
     render_duration_form(ui, draft, dark_mode);
@@ -229,6 +386,7 @@ fn render_kind_form(
     ui: &mut egui::Ui,
     draft: &mut FaultDraft,
     frame_data: &[u8],
+    byte_signals: &[Vec<String>],
     max_len: usize,
     dark_mode: bool,
 ) {
@@ -253,7 +411,7 @@ fn render_kind_form(
                 }
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, selected, dark_mode, &mut |index| {
+            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
                 draft.byte_index = index
             });
         }
@@ -264,7 +422,7 @@ fn render_kind_form(
                 render_bit_mask_combo(ui, draft);
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, selected, dark_mode, &mut |index| {
+            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
                 draft.byte_index = index
             });
             ui.label(
@@ -286,7 +444,7 @@ fn render_kind_form(
                 ui.add(egui::DragValue::new(&mut draft.counter_step).range(1..=max_step));
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, selected, dark_mode, &mut |index| {
+            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
                 draft.byte_index = index
             });
             ui.label(
@@ -322,7 +480,7 @@ fn render_kind_form(
                 );
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, selected, dark_mode, &mut |index| {
+            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
                 draft.byte_index = index
             });
         }

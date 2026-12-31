@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +58,33 @@ pub struct EditableDbcSignal {
     pub value_descriptions: Vec<(f64, String)>,
 }
 
+/// Signal metadata used by the Fault Injector and DBC inspection helpers.
+#[derive(Clone, Debug)]
+pub struct DbcMessageSignal {
+    pub name: String,
+    pub start_bit: u64,
+    pub bit_length: u64,
+    pub factor: f64,
+    pub offset: f64,
+    pub min: f64,
+    pub max: f64,
+    pub init_raw_value: Option<f64>,
+    pub is_big_endian: bool,
+    pub is_signed: bool,
+}
+
+/// Message metadata used by the Fault Injector to populate DBC targets.
+#[derive(Clone, Debug)]
+pub struct DbcMessage {
+    pub id: u32,
+    pub is_extended: bool,
+    pub is_fd: bool,
+    pub dlc: usize,
+    pub name: String,
+    pub cycle_time_ms: Option<u64>,
+    pub signals: Vec<DbcMessageSignal>,
+}
+
 pub struct DbcDatabase {
     pub loaded_file_name: Option<String>,
     pub loaded_file_path: Option<PathBuf>,
@@ -66,6 +93,8 @@ pub struct DbcDatabase {
     pub message_names: HashMap<(u32, bool), String>,
     message_signals: HashMap<(u32, bool), Vec<DbcSignal>>,
     message_sizes: HashMap<(u32, bool), usize>,
+    fd_messages: HashSet<(u32, bool)>,
+    sig_start_values: HashMap<(u32, bool, String), f64>,
     message_order: Vec<(u32, bool)>,
     pub cycle_times_ms: HashMap<u32, f64>,
     /// Unique identity bumped whenever message/signal definitions change.
@@ -82,6 +111,8 @@ impl Default for DbcDatabase {
             message_names: HashMap::new(),
             message_signals: HashMap::new(),
             message_sizes: HashMap::new(),
+            fd_messages: HashSet::new(),
+            sig_start_values: HashMap::new(),
             message_order: Vec::new(),
             cycle_times_ms: HashMap::new(),
             generation: NEXT_DBC_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -127,6 +158,9 @@ impl DbcDatabase {
 
     fn load_dbc(&mut self, dbc: Dbc, content: &str) {
         self.cycle_times_ms.extend(extract_dbc_cycle_times(content));
+        self.fd_messages.extend(Self::extract_dbc_fd_messages(content));
+        self.sig_start_values
+            .extend(Self::extract_dbc_sig_start_values(content));
         let mut messages = Vec::new();
         for msg in dbc.messages() {
             let (raw_id, is_ext) = match *msg.id() {
@@ -248,6 +282,82 @@ impl DbcDatabase {
         }
     }
 
+    fn parse_dbc_message_key(token: &str) -> Option<(u32, bool)> {
+        let raw = Self::parse_dbc_id(token)?;
+        let is_ext = (raw & 0x8000_0000) != 0 || raw > 0x7FF;
+        Some((raw & 0x1FFF_FFFF, is_ext))
+    }
+
+    fn extract_dbc_fd_messages(content: &str) -> HashSet<(u32, bool)> {
+        let mut fd = HashSet::new();
+        for line in content.lines() {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() != Some("BA_") {
+                continue;
+            }
+            let Some(name) = tokens.next() else {
+                continue;
+            };
+            if name.trim_matches('"') != "VFrameFormat" {
+                continue;
+            }
+            if tokens.next() != Some("BO_") {
+                continue;
+            }
+            let Some(id_token) = tokens.next() else {
+                continue;
+            };
+            let Some(val_token) = tokens.next() else {
+                continue;
+            };
+            let val_clean = val_token.trim_end_matches(';').trim_matches('"');
+            let is_fd = matches!(val_clean, "14" | "15" | "StandardCAN_FD" | "ExtendedCAN_FD");
+            if is_fd {
+                if let Some(key) = Self::parse_dbc_message_key(id_token) {
+                    fd.insert(key);
+                }
+            }
+        }
+        fd
+    }
+
+    fn extract_dbc_sig_start_values(content: &str) -> HashMap<(u32, bool, String), f64> {
+        let mut start_values = HashMap::new();
+        for line in content.lines() {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() != Some("BA_") {
+                continue;
+            }
+            let Some(name) = tokens.next() else {
+                continue;
+            };
+            if name.trim_matches('"') != "GenSigStartValue" {
+                continue;
+            }
+            if tokens.next() != Some("SG_") {
+                continue;
+            }
+            let Some(id_token) = tokens.next() else {
+                continue;
+            };
+            let Some(sig_token) = tokens.next() else {
+                continue;
+            };
+            let Some(val_token) = tokens.next() else {
+                continue;
+            };
+            let val_clean = val_token.trim_end_matches(';');
+            let Some((id, is_ext)) = Self::parse_dbc_message_key(id_token) else {
+                continue;
+            };
+            let Some(value) = Self::parse_dbc_number(val_clean) else {
+                continue;
+            };
+            start_values.insert((id, is_ext, sig_token.to_string()), value);
+        }
+        start_values
+    }
+
     fn parse_dbc_number(token: &str) -> Option<f64> {
         if let Some(hex) = token
             .strip_prefix("0x")
@@ -277,6 +387,59 @@ impl DbcDatabase {
     /// Returns the declared payload size in bytes for `(id, is_extended)`, if known.
     pub fn message_size(&self, id: u32, is_extended: bool) -> Option<usize> {
         self.message_sizes.get(&(id, is_extended)).copied()
+    }
+
+    /// Returns all loaded messages in DBC order with signal metadata for inspection.
+    pub fn messages(&self) -> Vec<DbcMessage> {
+        self.message_order
+            .iter()
+            .filter_map(|key| {
+                let name = self.message_names.get(key)?.clone();
+                let dlc = self.message_sizes.get(key).copied().unwrap_or(8);
+                let is_fd = dlc > 8 || self.fd_messages.contains(key);
+                let cycle_time_ms = self
+                    .cycle_times_ms
+                    .get(&key.0)
+                    .map(|ms| (*ms).round().max(1.0) as u64);
+                let signals = self
+                    .message_signals
+                    .get(key)
+                    .map(|sigs| {
+                        sigs.iter()
+                            .map(|sig| {
+                                let def = &sig.definition;
+                                let sig_name = def.name().clone();
+                                let init_raw_value = self
+                                    .sig_start_values
+                                    .get(&(key.0, key.1, sig_name.clone()))
+                                    .copied();
+                                DbcMessageSignal {
+                                    name: sig_name,
+                                    start_bit: def.start_bit,
+                                    bit_length: def.size,
+                                    factor: def.factor,
+                                    offset: def.offset,
+                                    min: def.min,
+                                    max: def.max,
+                                    init_raw_value,
+                                    is_big_endian: matches!(def.byte_order(), ByteOrder::BigEndian),
+                                    is_signed: matches!(def.value_type(), ValueType::Signed),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(DbcMessage {
+                    id: key.0,
+                    is_extended: key.1,
+                    is_fd,
+                    dlc,
+                    name,
+                    cycle_time_ms,
+                    signals,
+                })
+            })
+            .collect()
     }
 
     /// Returns the message name and editable signal definitions if `(id, is_extended)` exists in this DBC.

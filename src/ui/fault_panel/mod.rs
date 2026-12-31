@@ -20,12 +20,13 @@ use tokio::sync::mpsc;
 
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
-use crate::dbc::DbcDatabase;
+use crate::dbc::{pack_signal_bits, DbcDatabase, DbcMessage, DbcMessageSignal};
 use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats, WorkerCommand};
 use crate::tx_generator::fault::{
     apply_fault_rules, channel_label, format_hex_bytes, FaultAction, FaultKind, FaultRule,
     FaultStore, InjectionDuration, OutboundCanFrame,
 };
+use crate::tx_generator::TxMessageEntry;
 
 /// Selectable fault kinds, in the same order as the builder applies them.
 pub(super) const KIND_OPTIONS: [&str; 7] = [
@@ -49,23 +50,53 @@ pub(super) const BIT_MASK_OPTIONS: [(u8, &str); 3] = [
 /// driving both transceivers into permanent Bus-Off.
 pub(super) const MAX_COLLISION_SHOTS: u32 = 10;
 
-/// Snapshot of one CAN Interactive Generator frame used by the target picker,
-/// the clickable byte selector and the live preview.
+/// Origin of a selectable target in the Fault Injector Rule Builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetSource {
+    TxGenerator { tx_index: usize },
+    DbcDatabase { db_name: String },
+}
+
+/// Unified target entry from either the CAN Interactive Generator or a loaded
+/// DBC / ARXML database.
 #[derive(Clone, Debug)]
-pub struct TxTarget {
+pub struct FaultTargetOption {
+    pub source: TargetSource,
     pub channel: u8,
-    pub entry_index: usize,
-    pub id: u32,
+    pub can_id: u32,
     pub is_extended: bool,
     pub is_fd: bool,
-    pub data: Vec<u8>,
+    pub dlc: u8,
+    pub message_name: String,
     pub label: String,
-    pub dbc_name: Option<String>,
+    pub sample_payload: Vec<u8>,
+    pub detected_crc_byte: Option<usize>,
+    pub detected_counter: Option<(usize, u8)>,
+    pub byte_signals: Vec<Vec<String>>,
+    pub cycle_time_ms: Option<u64>,
+}
+
+/// Result of scanning a DBC/ARXML message's signals for CRC, rolling counter,
+/// per-byte signal names, and default payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedDbcSignals {
+    pub detected_crc_byte: Option<usize>,
+    pub detected_counter: Option<(usize, u8)>,
+    pub sample_payload: Vec<u8>,
+    pub byte_signals: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetChoice {
-    TxEntry { channel: u8, entry_index: usize },
+    TxEntry {
+        channel: u8,
+        entry_index: usize,
+    },
+    DbcMessage {
+        channel: u8,
+        can_id: u32,
+        is_extended: bool,
+    },
     Manual,
 }
 
@@ -88,6 +119,8 @@ pub struct FaultDraft {
     pub duration_index: usize,
     pub shot_count: u32,
     pub duration_ms: u64,
+    pub preview_payload: Vec<u8>,
+    pub target_search: String,
     pub error: String,
 }
 
@@ -112,6 +145,8 @@ impl Default for FaultDraft {
             duration_index: 1,
             shot_count: 3,
             duration_ms: 500,
+            preview_payload: Vec::new(),
+            target_search: String::new(),
             error: String::new(),
         }
     }
@@ -201,32 +236,118 @@ impl FaultDraft {
             .unwrap_or(0x0F)
     }
 
+    pub(super) fn set_bit_mask(&mut self, mask: u8) {
+        self.bit_mask_index = match mask {
+            0xF0 => 1,
+            0xFF => 2,
+            _ if mask > 0x0F && mask != 0xFF => 1,
+            _ => 0,
+        };
+    }
+
     pub(super) fn is_collision_kind(&self) -> bool {
         self.kind_index == 6
     }
 
-    pub(super) fn sync_from_target(&mut self, target: &TxTarget) {
-        self.target = TargetChoice::TxEntry {
-            channel: target.channel,
-            entry_index: target.entry_index,
+    /// Switches the active channel and keeps the Rule Builder consistent:
+    /// clears the target search and resets a previously selected target that
+    /// belongs to the other channel back to Manual, so the Target label can
+    /// never show a stale `Ch B · …` prefix while Ch A is selected.
+    pub(super) fn set_channel(&mut self, channel: u8) {
+        let channel = if channel == 2 { 2 } else { 1 };
+        if self.channel == channel {
+            return;
+        }
+        self.channel = channel;
+        self.target_search.clear();
+        let target_channel = match &self.target {
+            TargetChoice::TxEntry { channel, .. }
+            | TargetChoice::DbcMessage { channel, .. } => Some(*channel),
+            TargetChoice::Manual => None,
+        };
+        if target_channel.is_some_and(|previous| previous != channel) {
+            self.target = TargetChoice::Manual;
+        }
+        // The sample payload came from a target on the previous channel; drop
+        // it so the preview strip never shows stale bytes from the other bus.
+        self.preview_payload.clear();
+        if self.is_collision_kind() {
+            self.disturb_channel = if channel == 1 { 2 } else { 1 };
+        }
+    }
+
+    /// Channel-scoped label shown on the Target picker button, e.g.
+    /// `0x599 (CHM_Status)` or `Manual · 0x599`.
+    pub(super) fn target_button_label(&self, targets: &[FaultTargetOption]) -> String {
+        match self.resolved_target(targets) {
+            Some(target) if target.channel == self.channel => {
+                let id_text = format_can_id(target.can_id, target.is_extended);
+                if target.message_name.is_empty() {
+                    id_text
+                } else {
+                    format!("{id_text} ({})", target.message_name)
+                }
+            }
+            _ => format!("Manual · {}", self.can_id_input),
+        }
+    }
+
+    pub(super) fn apply_detected_offsets(&mut self, target: &FaultTargetOption) {
+        match self.kind_index {
+            0 => {
+                if let Some(crc_byte) = target.detected_crc_byte {
+                    self.byte_index = crc_byte;
+                }
+            }
+            1 | 2 => {
+                if let Some((cnt_byte, mask)) = target.detected_counter {
+                    self.byte_index = cnt_byte;
+                    self.set_bit_mask(mask);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn sync_from_target(&mut self, target: &FaultTargetOption) {
+        self.target = match &target.source {
+            TargetSource::TxGenerator { tx_index } => TargetChoice::TxEntry {
+                channel: target.channel,
+                entry_index: *tx_index,
+            },
+            TargetSource::DbcDatabase { .. } => TargetChoice::DbcMessage {
+                channel: target.channel,
+                can_id: target.can_id,
+                is_extended: target.is_extended,
+            },
         };
         self.channel = target.channel;
-        self.can_id_input = format_can_id(target.id, target.is_extended);
+        self.can_id_input = format_can_id(target.can_id, target.is_extended);
         self.is_extended = target.is_extended;
         self.is_fd = target.is_fd;
         self.disturb_channel = if target.channel == 1 { 2 } else { 1 };
-        let max_index = if target.data.is_empty() {
+        self.preview_payload = target.sample_payload.clone();
+        let max_index = if target.sample_payload.is_empty() {
             if target.is_fd { 63 } else { 7 }
         } else {
-            target.data.len().saturating_sub(1)
+            target.sample_payload.len().saturating_sub(1)
         };
         if self.byte_index > max_index {
             self.byte_index = max_index;
         }
+        self.apply_detected_offsets(target);
+        if self.byte_index > max_index {
+            self.byte_index = max_index;
+        }
         if self.name.trim().is_empty() {
-            self.name = match &target.dbc_name {
-                Some(name) => format!("{} ({name})", KIND_OPTIONS[self.kind_index.min(6)]),
-                None => format!("{} {}", KIND_OPTIONS[self.kind_index.min(6)], target.label),
+            self.name = if !target.message_name.is_empty() {
+                format!(
+                    "{} ({})",
+                    KIND_OPTIONS[self.kind_index.min(6)],
+                    target.message_name
+                )
+            } else {
+                format!("{} {}", KIND_OPTIONS[self.kind_index.min(6)], target.label)
             };
         }
     }
@@ -234,22 +355,22 @@ impl FaultDraft {
     pub(super) fn apply_target_request(
         &mut self,
         request: &FaultTargetRequest,
-        targets: &[TxTarget],
+        targets: &[FaultTargetOption],
     ) {
         self.name.clear();
         self.error.clear();
         if let Some(entry_index) = request.entry_index {
-            if let Some(target) = targets
-                .iter()
-                .find(|t| t.channel == request.channel && t.entry_index == entry_index)
-            {
+            if let Some(target) = targets.iter().find(|t| {
+                t.channel == request.channel
+                    && matches!(t.source, TargetSource::TxGenerator { tx_index } if tx_index == entry_index)
+            }) {
                 self.sync_from_target(target);
                 return;
             }
         }
         if let Some(target) = targets.iter().find(|t| {
             t.channel == request.channel
-                && t.id == request.id
+                && t.can_id == request.id
                 && t.is_extended == request.is_extended
         }) {
             self.sync_from_target(target);
@@ -260,6 +381,7 @@ impl FaultDraft {
         self.can_id_input = format_can_id(request.id, request.is_extended);
         self.is_extended = request.is_extended;
         self.is_fd = request.is_fd;
+        self.preview_payload.clear();
         self.disturb_channel = if request.channel == 1 { 2 } else { 1 };
         let max_index = if request.is_fd { 63 } else { 7 };
         if self.byte_index > max_index {
@@ -267,18 +389,37 @@ impl FaultDraft {
         }
     }
 
-    pub(super) fn resolved_target<'a>(&self, targets: &'a [TxTarget]) -> Option<&'a TxTarget> {
+    pub(super) fn resolved_target<'a>(
+        &self,
+        targets: &'a [FaultTargetOption],
+    ) -> Option<&'a FaultTargetOption> {
         match &self.target {
             TargetChoice::TxEntry {
                 channel,
                 entry_index,
-            } => targets
-                .iter()
-                .find(|t| t.channel == *channel && t.entry_index == *entry_index),
+            } => targets.iter().find(|t| {
+                // A target from the other channel is never considered resolved.
+                *channel == self.channel
+                    && t.channel == *channel
+                    && matches!(t.source, TargetSource::TxGenerator { tx_index } if tx_index == *entry_index)
+            }),
+            TargetChoice::DbcMessage {
+                channel,
+                can_id,
+                is_extended,
+            } => targets.iter().find(|t| {
+                *channel == self.channel
+                    && t.channel == *channel
+                    && t.can_id == *can_id
+                    && t.is_extended == *is_extended
+                    && matches!(t.source, TargetSource::DbcDatabase { .. })
+            }),
             TargetChoice::Manual => {
                 let id = parse_can_id_input(&self.can_id_input).ok()?;
                 targets.iter().find(|t| {
-                    t.channel == self.channel && t.id == id && t.is_extended == self.is_extended
+                    t.channel == self.channel
+                        && t.can_id == id
+                        && t.is_extended == self.is_extended
                 })
             }
         }
@@ -327,7 +468,11 @@ impl FaultDraft {
         }
     }
 
-    pub(super) fn build_rule(&self, id: u64, targets: &[TxTarget]) -> Result<FaultRule, String> {
+    pub(super) fn build_rule(
+        &self,
+        id: u64,
+        targets: &[FaultTargetOption],
+    ) -> Result<FaultRule, String> {
         let can_id = parse_can_id_input(&self.can_id_input)?;
         let mut kind = self.build_kind()?;
         let (max_len, frame) = match self.resolved_target(targets) {
@@ -335,10 +480,10 @@ impl FaultDraft {
                 if target.is_fd { 64usize } else { 8usize },
                 OutboundCanFrame::new(
                     target.channel,
-                    target.id,
+                    target.can_id,
                     target.is_extended,
                     target.is_fd,
-                    target.data.clone(),
+                    target.sample_payload.clone(),
                 ),
             ),
             None => (
@@ -348,7 +493,7 @@ impl FaultDraft {
                     can_id,
                     self.is_extended,
                     self.is_fd,
-                    Vec::new(),
+                    self.preview_payload.clone(),
                 ),
             ),
         };
@@ -403,60 +548,382 @@ impl FaultDraft {
     }
 }
 
-/// Snapshots the CAN Interactive Generator frames for the target picker.
+fn fd_padded_len(dlc_bytes: usize, is_fd: bool) -> usize {
+    if !is_fd {
+        return dlc_bytes.min(8);
+    }
+    match dlc_bytes {
+        0..=8 => dlc_bytes,
+        9..=12 => 12,
+        13..=16 => 16,
+        17..=20 => 20,
+        21..=24 => 24,
+        25..=32 => 32,
+        33..=48 => 48,
+        _ => 64,
+    }
+}
+
+fn len_to_dlc(len: usize, is_fd: bool) -> u8 {
+    if !is_fd {
+        return len.min(8) as u8;
+    }
+    match len {
+        0..=8 => len as u8,
+        9..=12 => 9,
+        13..=16 => 10,
+        17..=20 => 11,
+        21..=24 => 12,
+        25..=32 => 13,
+        33..=48 => 14,
+        _ => 15,
+    }
+}
+
+fn raw_to_u64(raw: i64, size: u64) -> u64 {
+    if size >= 64 {
+        raw as u64
+    } else if size == 0 {
+        0
+    } else {
+        (raw as u64) & ((1u64 << size) - 1)
+    }
+}
+
+fn signal_bit_positions(sig: &DbcMessageSignal, payload_len: usize) -> Vec<(usize, u8)> {
+    let total_bits = (payload_len as u64) * 8;
+    let mut positions = Vec::with_capacity(sig.bit_length.min(64) as usize);
+    if !sig.is_big_endian {
+        for bit_offset in 0..sig.bit_length {
+            let bit_pos = sig.start_bit + bit_offset;
+            if bit_pos >= total_bits {
+                break;
+            }
+            positions.push(((bit_pos / 8) as usize, (bit_pos % 8) as u8));
+        }
+    } else {
+        let mut bit_pos = sig.start_bit;
+        for _ in 0..sig.bit_length {
+            if bit_pos >= total_bits {
+                break;
+            }
+            positions.push(((bit_pos / 8) as usize, (bit_pos % 8) as u8));
+            bit_pos = if bit_pos % 8 == 0 {
+                bit_pos + 15
+            } else {
+                bit_pos - 1
+            };
+        }
+    }
+    positions
+}
+
+fn is_crc_signal_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("crc") || lower.contains("checksum") || lower.ends_with("_cs")
+}
+
+fn is_counter_signal_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("alive")
+        || lower.contains("counter")
+        || lower.contains("arc")
+        || lower.contains("sqc")
+        || lower.contains("rolling")
+        || lower.ends_with("_bz")
+        || lower.starts_with("bz_")
+}
+
+/// Inspects a DBC/ARXML message's signals to auto-detect CRC and rolling
+/// counter byte/mask offsets, build a per-byte signal map, and synthesize a
+/// realistic default payload.
+pub(crate) fn inspect_dbc_message_signals(msg: &DbcMessage) -> InspectedDbcSignals {
+    let payload_len = fd_padded_len(msg.dlc, msg.is_fd);
+    let mut sample_payload = vec![0u8; payload_len];
+    let mut byte_signals: Vec<Vec<String>> = vec![Vec::new(); payload_len];
+    let mut detected_crc_byte: Option<usize> = None;
+    let mut detected_counter: Option<(usize, u8)> = None;
+
+    for sig in &msg.signals {
+        let positions = signal_bit_positions(sig, payload_len);
+        for &(byte_idx, _) in &positions {
+            if !byte_signals[byte_idx].contains(&sig.name) {
+                byte_signals[byte_idx].push(sig.name.clone());
+            }
+        }
+
+        let primary_byte = (sig.start_bit / 8) as usize;
+        if primary_byte < payload_len {
+            if detected_crc_byte.is_none() && is_crc_signal_name(&sig.name) {
+                detected_crc_byte = Some(primary_byte);
+            }
+            if detected_counter.is_none() && is_counter_signal_name(&sig.name) {
+                let mut mask = 0u8;
+                for &(byte_idx, bit_in_byte) in &positions {
+                    if byte_idx == primary_byte {
+                        mask |= 1u8 << bit_in_byte;
+                    }
+                }
+                if mask == 0 {
+                    mask = 0xFF;
+                }
+                detected_counter = Some((primary_byte, mask));
+            }
+        }
+
+        let raw_u64 = if let Some(init_raw) = sig.init_raw_value {
+            raw_to_u64(init_raw.round() as i64, sig.bit_length)
+        } else if sig.min == 0.0 && sig.max == 0.0 {
+            0
+        } else {
+            let phys = if 0.0 < sig.min {
+                sig.min
+            } else if 0.0 > sig.max {
+                sig.max
+            } else {
+                0.0
+            };
+            let raw_i64 = if sig.factor.abs() > f64::EPSILON {
+                ((phys - sig.offset) / sig.factor).round() as i64
+            } else {
+                0
+            };
+            raw_to_u64(raw_i64, sig.bit_length)
+        };
+
+        pack_signal_bits(
+            &mut sample_payload,
+            sig.start_bit,
+            sig.bit_length,
+            sig.is_big_endian,
+            raw_u64,
+        );
+    }
+
+    InspectedDbcSignals {
+        detected_crc_byte,
+        detected_counter,
+        sample_payload,
+        byte_signals,
+    }
+}
+
+/// Snapshots the CAN Interactive Generator frames and loaded DBC/ARXML
+/// databases for the target picker.
 pub fn collect_targets(
     stats: &SharedStats,
     trace_ui: &std::sync::Mutex<TraceUiState>,
-) -> Vec<TxTarget> {
+) -> Vec<FaultTargetOption> {
     let Ok(tx_list) = stats.tx_list.lock() else {
         return Vec::new();
     };
     let ui_guard = trace_ui.lock().ok();
     let mut targets = Vec::new();
+
     for (channel, entries) in [
         (1u8, &tx_list.can1_entries),
         (2u8, &tx_list.can2_entries),
     ] {
+        let dbc_opt = ui_guard.as_ref().map(|guard| {
+            if channel == 1 {
+                &guard.dbc_can1
+            } else {
+                &guard.dbc_can2
+            }
+        });
+        let dbc_msgs: Vec<DbcMessage> = dbc_opt.map(|db| db.messages()).unwrap_or_default();
+
         for (entry_index, entry) in entries.iter().enumerate() {
-            let dbc_name = ui_guard.as_ref().and_then(|guard| {
-                let dbc: &DbcDatabase = if channel == 1 {
-                    &guard.dbc_can1
-                } else {
-                    &guard.dbc_can2
-                };
-                dbc.lookup_name(entry.id, entry.is_extended).map(str::to_string)
-            });
+            let matched_dbc = dbc_msgs
+                .iter()
+                .find(|m| m.id == entry.id && m.is_extended == entry.is_extended);
+            let message_name = matched_dbc
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| entry.comment.clone());
+            let inspected = matched_dbc.map(inspect_dbc_message_signals);
             let id_text = format_can_id(entry.id, entry.is_extended);
-            let label = match &dbc_name {
-                Some(name) => format!("Ch {} · {} ({name})", channel_label(channel), id_text),
-                None => format!("Ch {} · {}", channel_label(channel), id_text),
+            let label = if !message_name.is_empty() {
+                format!("Ch {} · {} ({message_name})", channel_label(channel), id_text)
+            } else {
+                format!("Ch {} · {}", channel_label(channel), id_text)
             };
-            targets.push(TxTarget {
+            let sample_payload = entry.payload_for_tx();
+            targets.push(FaultTargetOption {
+                source: TargetSource::TxGenerator {
+                    tx_index: entry_index,
+                },
                 channel,
-                entry_index,
-                id: entry.id,
+                can_id: entry.id,
                 is_extended: entry.is_extended,
                 is_fd: entry.is_fd,
-                data: entry.payload_for_tx(),
+                dlc: entry.dlc,
+                message_name,
                 label,
-                dbc_name,
+                sample_payload,
+                detected_crc_byte: inspected.as_ref().and_then(|i| i.detected_crc_byte),
+                detected_counter: inspected.as_ref().and_then(|i| i.detected_counter),
+                byte_signals: inspected.map(|i| i.byte_signals).unwrap_or_default(),
+                cycle_time_ms: Some(entry.cycle_ms),
             });
         }
     }
+
+    if let Some(guard) = ui_guard.as_ref() {
+        for (channel, dbc, arxml) in [
+            (1u8, &guard.dbc_can1, &guard.arxml_can1),
+            (2u8, &guard.dbc_can2, &guard.arxml_can2),
+        ] {
+            let db_name = dbc
+                .loaded_file_name
+                .clone()
+                .unwrap_or_else(|| format!("DBC Ch {}", channel_label(channel)));
+            for msg in dbc.messages() {
+                let inspected = inspect_dbc_message_signals(&msg);
+                let byte_len = inspected.sample_payload.len();
+                let id_text = format_can_id(msg.id, msg.is_extended);
+                targets.push(FaultTargetOption {
+                    source: TargetSource::DbcDatabase {
+                        db_name: db_name.clone(),
+                    },
+                    channel,
+                    can_id: msg.id,
+                    is_extended: msg.is_extended,
+                    is_fd: msg.is_fd,
+                    dlc: len_to_dlc(byte_len, msg.is_fd),
+                    message_name: msg.name.clone(),
+                    label: format!("[{id_text}] {} ({byte_len}B)", msg.name),
+                    sample_payload: inspected.sample_payload,
+                    detected_crc_byte: inspected.detected_crc_byte,
+                    detected_counter: inspected.detected_counter,
+                    byte_signals: inspected.byte_signals,
+                    cycle_time_ms: msg.cycle_time_ms,
+                });
+            }
+
+            let arxml_name = arxml
+                .loaded_file_name
+                .clone()
+                .unwrap_or_else(|| format!("ARXML Ch {}", channel_label(channel)));
+            for msg in arxml.messages() {
+                // Skip if a DBC already provided the exact same ID on this channel.
+                if dbc.lookup_name(msg.id, msg.is_extended).is_some() {
+                    continue;
+                }
+                let inspected = inspect_dbc_message_signals(&msg);
+                let byte_len = inspected.sample_payload.len();
+                let id_text = format_can_id(msg.id, msg.is_extended);
+                targets.push(FaultTargetOption {
+                    source: TargetSource::DbcDatabase {
+                        db_name: arxml_name.clone(),
+                    },
+                    channel,
+                    can_id: msg.id,
+                    is_extended: msg.is_extended,
+                    is_fd: msg.is_fd,
+                    dlc: len_to_dlc(byte_len, msg.is_fd),
+                    message_name: msg.name.clone(),
+                    label: format!("[{id_text}] {} ({byte_len}B)", msg.name),
+                    sample_payload: inspected.sample_payload,
+                    detected_crc_byte: inspected.detected_crc_byte,
+                    detected_counter: inspected.detected_counter,
+                    byte_signals: inspected.byte_signals,
+                    cycle_time_ms: msg.cycle_time_ms,
+                });
+            }
+        }
+    }
+
     targets
 }
-pub(super) fn build_preview(rule: &FaultRule, targets: &[TxTarget]) -> Option<PreviewPayload> {
+
+/// Filters Rule Builder targets for the active channel:
+/// * strictly `target.channel == active_channel` (never leaks the other channel)
+/// * optional case-insensitive search over message name, label, and hex or
+///   decimal CAN ID (an optional `0x` prefix is accepted, e.g. `0x599`, `599`)
+/// * sorting: TX Generator frames first (in configured order), then DBC/ARXML
+///   messages ordered by ascending CAN ID
+pub(super) fn filter_targets<'a>(
+    targets: &'a [FaultTargetOption],
+    active_channel: u8,
+    query: &str,
+) -> Vec<&'a FaultTargetOption> {
+    let trimmed = query.trim().to_ascii_lowercase();
+    let id_hex_query = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(&trimmed);
+
+    let matches_query = |target: &FaultTargetOption| -> bool {
+        if trimmed.is_empty() {
+            return true;
+        }
+        let name_match = !target.message_name.is_empty()
+            && target.message_name.to_ascii_lowercase().contains(&trimmed);
+        let label_match = target.label.to_ascii_lowercase().contains(&trimmed);
+        let id_match = !id_hex_query.is_empty()
+            && (format!("{:x}", target.can_id).contains(id_hex_query)
+                || target.can_id.to_string().contains(&trimmed));
+        name_match || label_match || id_match
+    };
+
+    let mut filtered: Vec<&FaultTargetOption> = targets
+        .iter()
+        .filter(|target| target.channel == active_channel && matches_query(target))
+        .collect();
+
+    // Stable sort: TX Generator frames keep their configured order first, then
+    // DBC/ARXML messages are ordered by CAN ID ascending.
+    filtered.sort_by_key(|target| match target.source {
+        TargetSource::TxGenerator { .. } => (0u8, 0u32),
+        TargetSource::DbcDatabase { .. } => (1u8, target.can_id),
+    });
+    filtered
+}
+
+/// Inserts a DBC/ARXML target into the CAN Interactive Generator for its channel
+/// and returns the new `entry_index`.
+pub(super) fn add_target_to_tx_gen(
+    target: &FaultTargetOption,
+    stats: &SharedStats,
+) -> Option<usize> {
+    let mut tx_list = stats.tx_list.lock().ok()?;
+    let entries = tx_list.entries_mut(target.channel);
+    if let Some(existing) = entries
+        .iter()
+        .position(|e| e.id == target.can_id && e.is_extended == target.is_extended)
+    {
+        return Some(existing);
+    }
+    let mut entry = TxMessageEntry::new(target.channel, entries.len());
+    entry.id = target.can_id;
+    entry.id_input = format_can_id(target.can_id, target.is_extended);
+    entry.is_extended = target.is_extended;
+    entry.is_fd = target.is_fd;
+    entry.dlc = target.dlc;
+    entry.data = target.sample_payload.clone();
+    entry.normalize_data_input();
+    entry.cycle_ms = target.cycle_time_ms.unwrap_or(100);
+    entry.cyclic_active = false;
+    entry.comment = target.message_name.clone();
+    entries.push(entry);
+    Some(entries.len() - 1)
+}
+
+pub(super) fn build_preview(
+    rule: &FaultRule,
+    targets: &[FaultTargetOption],
+) -> Option<PreviewPayload> {
     let target = targets.iter().find(|t| {
         t.channel == rule.channel
-            && t.id == rule.target_can_id
+            && t.can_id == rule.target_can_id
             && t.is_extended == rule.is_extended
     })?;
     let mut frame = OutboundCanFrame::new(
         target.channel,
-        target.id,
+        target.can_id,
         target.is_extended,
         target.is_fd,
-        target.data.clone(),
+        target.sample_payload.clone(),
     )
     .with_brs(target.is_fd);
     let clean = frame.data.clone();
@@ -478,7 +945,7 @@ pub(super) fn build_preview(rule: &FaultRule, targets: &[TxTarget]) -> Option<Pr
 
 pub(super) fn current_preview(
     ui_state: &FaultPanelUiState,
-    targets: &[TxTarget],
+    targets: &[FaultTargetOption],
     store: &FaultStore,
 ) -> Option<PreviewPayload> {
     if let Some(id) = ui_state.selected_rule {
@@ -494,7 +961,7 @@ pub(super) fn current_preview(
 /// immediately without arming the rule.
 pub(super) fn trigger_rule_now(
     rule_id: u64,
-    targets: &[TxTarget],
+    targets: &[FaultTargetOption],
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     store: &mut FaultStore,
@@ -504,7 +971,7 @@ pub(super) fn trigger_rule_now(
     };
     let Some(target) = targets.iter().find(|t| {
         t.channel == rule.channel
-            && t.id == rule.target_can_id
+            && t.can_id == rule.target_can_id
             && t.is_extended == rule.is_extended
     }) else {
         stats.push_console_log(ConsoleLogEntry {
@@ -512,7 +979,7 @@ pub(super) fn trigger_rule_now(
             kind: ConsoleLogKind::FaultInjection,
             source: "[FAULT] Trigger Now".to_string(),
             message: format!(
-                "Trigger Now skipped: target {} is not in the CAN Interactive Generator.",
+                "Trigger Now skipped: target {} is not in the CAN Interactive Generator or loaded DBC.",
                 rule.target_label()
             ),
         });
@@ -520,10 +987,10 @@ pub(super) fn trigger_rule_now(
     };
     let mut frame = OutboundCanFrame::new(
         target.channel,
-        target.id,
+        target.can_id,
         target.is_extended,
         target.is_fd,
-        target.data.clone(),
+        target.sample_payload.clone(),
     )
     .with_brs(target.is_fd);
     let original_hex = frame.data_hex();
@@ -649,6 +1116,7 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 &mut ui_state,
                                 &targets,
                                 &mut store,
+                                &stats,
                                 dark_mode,
                             );
                             table::render_rules_table(
@@ -744,17 +1212,138 @@ fn render_master_bar(
 mod tests {
     use super::*;
 
-    fn sample_target() -> TxTarget {
-        TxTarget {
+    fn sample_target() -> FaultTargetOption {
+        FaultTargetOption {
+            source: TargetSource::TxGenerator { tx_index: 0 },
             channel: 1,
-            entry_index: 0,
-            id: 0x123,
+            can_id: 0x123,
             is_extended: false,
             is_fd: false,
-            data: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xC0],
+            dlc: 8,
+            message_name: "EngineData".to_string(),
             label: "Ch A · 0x123".to_string(),
-            dbc_name: Some("EngineData".to_string()),
+            sample_payload: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xC0],
+            detected_crc_byte: Some(7),
+            detected_counter: Some((6, 0x0F)),
+            byte_signals: Vec::new(),
+            cycle_time_ms: Some(100),
         }
+    }
+
+    #[test]
+    fn inspect_dbc_message_signals_detects_crc_and_arc_and_builds_payload() {
+        let msg = DbcMessage {
+            id: 0x1A7CC015,
+            is_extended: true,
+            is_fd: false,
+            dlc: 8,
+            name: "NfcExt01_Status_NVM".to_string(),
+            cycle_time_ms: Some(100),
+            signals: vec![
+                DbcMessageSignal {
+                    name: "NfcExt01_ARC".to_string(),
+                    start_bit: 48,
+                    bit_length: 4,
+                    factor: 1.0,
+                    offset: 0.0,
+                    min: 0.0,
+                    max: 15.0,
+                    init_raw_value: None,
+                    is_big_endian: false,
+                    is_signed: false,
+                },
+                DbcMessageSignal {
+                    name: "NfcExt01_CRC".to_string(),
+                    start_bit: 56,
+                    bit_length: 8,
+                    factor: 1.0,
+                    offset: 0.0,
+                    min: 0.0,
+                    max: 255.0,
+                    init_raw_value: None,
+                    is_big_endian: false,
+                    is_signed: false,
+                },
+            ],
+        };
+
+        let inspected = inspect_dbc_message_signals(&msg);
+        assert_eq!(inspected.detected_crc_byte, Some(7));
+        assert_eq!(inspected.detected_counter, Some((6, 0x0F)));
+        assert_eq!(inspected.sample_payload.len(), 8);
+        assert_eq!(inspected.byte_signals[6], vec!["NfcExt01_ARC".to_string()]);
+        assert_eq!(inspected.byte_signals[7], vec!["NfcExt01_CRC".to_string()]);
+    }
+
+    #[test]
+    fn selecting_dbc_target_populates_preview_payload_and_live_diff() {
+        let msg = DbcMessage {
+            id: 0x1A7CC015,
+            is_extended: true,
+            is_fd: true,
+            dlc: 12,
+            name: "NfcExt01_Status_NVM".to_string(),
+            cycle_time_ms: Some(50),
+            signals: vec![
+                DbcMessageSignal {
+                    name: "NfcExt01_ARC".to_string(),
+                    start_bit: 48,
+                    bit_length: 4,
+                    factor: 1.0,
+                    offset: 0.0,
+                    min: 0.0,
+                    max: 15.0,
+                    init_raw_value: None,
+                    is_big_endian: false,
+                    is_signed: false,
+                },
+                DbcMessageSignal {
+                    name: "NfcExt01_CRC".to_string(),
+                    start_bit: 88,
+                    bit_length: 8,
+                    factor: 1.0,
+                    offset: 0.0,
+                    min: 0.0,
+                    max: 255.0,
+                    init_raw_value: Some(0xAA as f64),
+                    is_big_endian: false,
+                    is_signed: false,
+                },
+            ],
+        };
+        let inspected = inspect_dbc_message_signals(&msg);
+        let dbc_target = FaultTargetOption {
+            source: TargetSource::DbcDatabase {
+                db_name: "GM_DK_CAN_CHM_NFC.dbc".to_string(),
+            },
+            channel: 2,
+            can_id: msg.id,
+            is_extended: msg.is_extended,
+            is_fd: msg.is_fd,
+            dlc: len_to_dlc(inspected.sample_payload.len(), msg.is_fd),
+            message_name: msg.name.clone(),
+            label: "[0x1A7CC015] NfcExt01_Status_NVM (12B)".to_string(),
+            sample_payload: inspected.sample_payload,
+            detected_crc_byte: inspected.detected_crc_byte,
+            detected_counter: inspected.detected_counter,
+            byte_signals: inspected.byte_signals,
+            cycle_time_ms: msg.cycle_time_ms,
+        };
+        let targets = vec![dbc_target];
+
+        let mut draft = FaultDraft::default();
+        draft.sync_from_target(&targets[0]);
+        assert_eq!(draft.channel, 2);
+        assert!(draft.is_extended);
+        assert!(draft.is_fd);
+        assert_eq!(draft.byte_index, 11);
+        assert_eq!(draft.preview_payload.len(), 12);
+        assert_eq!(draft.preview_payload[11], 0xAA);
+
+        let rule = draft.build_rule(10, &targets).unwrap();
+        let preview = build_preview(&rule, &targets).unwrap();
+        assert_eq!(preview.clean.len(), 12);
+        assert_eq!(preview.corrupted[11], 0xAA ^ 0xFF);
     }
 
     #[test]
@@ -816,6 +1405,172 @@ mod tests {
         let preview = build_preview(&rule, &targets).unwrap();
         assert_eq!(preview.action_tag, "DROP");
         assert!(preview.dropped);
+    }
+
+    fn target_option(
+        channel: u8,
+        can_id: u32,
+        message_name: &str,
+        source: TargetSource,
+    ) -> FaultTargetOption {
+        let id_text = format_can_id(can_id, false);
+        FaultTargetOption {
+            source,
+            channel,
+            can_id,
+            is_extended: false,
+            is_fd: false,
+            dlc: 8,
+            message_name: message_name.to_string(),
+            label: format!("Ch {} · {id_text} ({message_name})", channel_label(channel)),
+            sample_payload: vec![0u8; 8],
+            detected_crc_byte: None,
+            detected_counter: None,
+            byte_signals: Vec::new(),
+            cycle_time_ms: None,
+        }
+    }
+
+    fn two_channel_targets() -> Vec<FaultTargetOption> {
+        vec![
+            target_option(
+                1,
+                0x100,
+                "EngineStatus",
+                TargetSource::TxGenerator { tx_index: 0 },
+            ),
+            target_option(
+                2,
+                0x599,
+                "CHM_Status",
+                TargetSource::DbcDatabase {
+                    db_name: "GM_CHM.dbc".to_string(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn filter_targets_is_strictly_channel_scoped() {
+        let targets = two_channel_targets();
+
+        let ch_a = filter_targets(&targets, 1, "");
+        assert_eq!(ch_a.len(), 1);
+        assert_eq!(ch_a[0].can_id, 0x100);
+        assert_eq!(ch_a[0].message_name, "EngineStatus");
+        assert!(ch_a.iter().all(|t| t.channel == 1));
+        assert!(ch_a.iter().all(|t| t.can_id != 0x599));
+
+        let ch_b = filter_targets(&targets, 2, "");
+        assert_eq!(ch_b.len(), 1);
+        assert_eq!(ch_b[0].can_id, 0x599);
+        assert_eq!(ch_b[0].message_name, "CHM_Status");
+        assert!(ch_b.iter().all(|t| t.channel == 2));
+    }
+
+    #[test]
+    fn filter_targets_matches_message_name_and_hex_or_decimal_id() {
+        let targets = two_channel_targets();
+        for query in [
+            "chm",
+            "CHM",
+            "  chm_status ",
+            "0x599",
+            "0X599",
+            "599",
+            "1433", // 0x599 in decimal
+        ] {
+            let hits = filter_targets(&targets, 2, query);
+            assert_eq!(
+                hits.iter().map(|t| t.can_id).collect::<Vec<_>>(),
+                vec![0x599],
+                "query {query:?} should match 0x599 CHM_Status on Ch B"
+            );
+        }
+        // Search never leaks across channels.
+        assert!(filter_targets(&targets, 1, "chm").is_empty());
+        assert!(filter_targets(&targets, 2, "enginestatus").is_empty());
+        // Non-matching query yields an empty list (drives the empty-state label).
+        assert!(filter_targets(&targets, 2, "zzz-no-such-message").is_empty());
+    }
+    #[test]
+    fn filter_targets_orders_tx_first_then_dbc_by_ascending_id() {
+        let targets = vec![
+            target_option(
+                1,
+                0x300,
+                "DbcHigh",
+                TargetSource::DbcDatabase {
+                    db_name: "a.dbc".to_string(),
+                },
+            ),
+            target_option(
+                1,
+                0x100,
+                "DbcLow",
+                TargetSource::DbcDatabase {
+                    db_name: "a.dbc".to_string(),
+                },
+            ),
+            target_option(
+                1,
+                0x200,
+                "TxFrame",
+                TargetSource::TxGenerator { tx_index: 0 },
+            ),
+            target_option(
+                2,
+                0x050,
+                "OtherChannel",
+                TargetSource::DbcDatabase {
+                    db_name: "a.dbc".to_string(),
+                },
+            ),
+        ];
+        let ordered: Vec<u32> = filter_targets(&targets, 1, "")
+            .iter()
+            .map(|t| t.can_id)
+            .collect();
+        assert_eq!(ordered, vec![0x200, 0x100, 0x300]);
+    }
+
+    #[test]
+    fn channel_switch_resets_other_channel_target_to_manual() {
+        let targets = two_channel_targets();
+        let mut draft = FaultDraft::default();
+        draft.target_search = "chm".to_string();
+        draft.sync_from_target(&targets[1]);
+        draft.name = "My CHM rule".to_string();
+        assert_eq!(draft.channel, 2);
+        assert_eq!(
+            draft.target,
+            TargetChoice::DbcMessage {
+                channel: 2,
+                can_id: 0x599,
+                is_extended: false,
+            }
+        );
+        assert_eq!(draft.target_button_label(&targets), "0x599 (CHM_Status)");
+
+        // Switching to Ch A must reset the Ch B target and clear the search.
+        draft.set_channel(1);
+        assert_eq!(draft.channel, 1);
+        assert_eq!(draft.target, TargetChoice::Manual);
+        assert!(draft.target_search.is_empty());
+        assert_eq!(draft.can_id_input, "0x599");
+        assert!(draft.resolved_target(&targets).is_none());
+        let label = draft.target_button_label(&targets);
+        assert_eq!(label, "Manual · 0x599");
+        assert!(!label.contains("Ch B"));
+        assert!(filter_targets(&targets, draft.channel, &draft.target_search)
+            .iter()
+            .all(|t| t.channel == 1));
+
+        // Selecting a Ch A target afterwards resolves normally.
+        draft.sync_from_target(&targets[0]);
+        assert_eq!(draft.target_button_label(&targets), "0x100 (EngineStatus)");
+        // The rule name the user typed is preserved across the channel switch.
+        assert_eq!(draft.name, "My CHM rule");
     }
 }
 

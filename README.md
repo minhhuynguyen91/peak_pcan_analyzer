@@ -94,6 +94,7 @@ See [`docs/PANEL_DESIGNER.md`](docs/PANEL_DESIGNER.md) for the full guide, widge
 
 * Dedicated **Fault Injector** popup launched from the **Tools** card (with an active-fault badge) or from the CAN Interactive Generator toolbar.
 * Non-destructive rules applied to the outbound clone right before transmission — configured TX messages are never overwritten.
+* Channel-scoped target picker: lists TX Generator frames and loaded DBC/ARXML messages for the active channel only, with a search box filtering by message name or hex/decimal CAN ID (e.g. `CHM`, `0x599`, `599`). Switching channels clears the search and resets a target from the other channel to `Manual`.
 * Protocol/E2E faults: CRC corruption (`XOR` presets or custom mask), frozen/skipped alive counter (nibble or full byte), DLC mismatch, custom bit-flip masks, and frame drop / mute (simulated timeout).
 * Physical-layer disturbance: dual-channel bit collision using Channel B with an inverted payload and a safety-capped burst (`1..=10` shots). Rules are auto-disarmed with a console warning if the disturb channel is not initialized in CAN mode.
 * Per-rule arm/disarm toggles, `Continuous` / `Next N Frames` / `Timed Burst` durations, burst/shot and hit counters, `Trigger Now`, duplicate and delete actions, plus a live clean-vs-corrupted hex diff preview with clickable byte selection.
