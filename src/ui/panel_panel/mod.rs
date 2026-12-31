@@ -2,15 +2,16 @@ pub mod inspector;
 pub mod widgets;
 
 use crate::dbc::DbcDatabase;
-use crate::panel::runtime::{PanelValueSnapshot};
+use crate::panel::runtime::PanelValueSnapshot;
 use crate::panel::{
-    ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType, Orientation,
-    PanelDefinition, PanelExportFile, PanelRuntimeState, PanelWidget, PanelWindowState, WidgetKind,
+    ChannelId, DataBinding, EnvVar, EnvVarBound, EnvVarMetadata, EnvVarStore, EnvVarType,
+    Orientation, PanelDefinition, PanelExportFile, PanelRuntimeState, PanelWidget,
+    PanelWindowState, WidgetKind,
 };
 use crate::state::WorkerCommand;
 use crate::ui::theme;
 use eframe::egui;
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Fixed width of the Design Mode widget palette side panel.
@@ -210,8 +211,8 @@ fn default_widget_spec(name: &str) -> ([f32; 2], WidgetKind) {
         "Slider" => (
             [140.0, 36.0],
             WidgetKind::Slider {
-                min: 0.0,
-                max: 100.0,
+                min: None,
+                max: None,
                 orientation: Orientation::Horizontal,
                 label: "Slider".to_string(),
             },
@@ -231,7 +232,18 @@ fn default_widget_spec(name: &str) -> ([f32; 2], WidgetKind) {
                 font_size: 14.0,
             },
         ),
-        "Gauge" => ([140.0, 140.0], WidgetKind::gauge(0.0, 100.0, "", "Gauge")),
+        "Gauge" => (
+            [140.0, 140.0],
+            WidgetKind::Gauge {
+                min: None,
+                max: None,
+                warn_threshold: None,
+                danger_threshold: None,
+                major_ticks: 5,
+                unit: String::new(),
+                label: "Gauge".to_string(),
+            },
+        ),
         "Progress Bar" => (
             [140.0, 32.0],
             WidgetKind::progress_bar(0.0, 100.0, "Progress"),
@@ -303,6 +315,7 @@ fn render_panel_canvas(
     ctx: &egui::Context,
     panel: &mut PanelDefinition,
     runtime: &PanelRuntimeState,
+    stats: &crate::state::SharedStats,
     snapshot: &PanelValueSnapshot,
     env_vars: &mut EnvVarStore,
     dbc_a: &DbcDatabase,
@@ -318,10 +331,10 @@ fn render_panel_canvas(
     let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
     let dbc_pairs: [(ChannelId, &DbcDatabase); 2] = [(ChannelId(1), dbc_a), (ChannelId(2), dbc_b)];
 
-egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .id_salt(("panel_canvas_scroll", panel.id))
-                .show(ui, |ui| {
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .id_salt(("panel_canvas_scroll", panel.id))
+        .show(ui, |ui| {
             let (canvas_rect, canvas_response) =
                 ui.allocate_exact_size(virtual_size, egui::Sense::click_and_drag());
             let painter = ui.painter_at(canvas_rect);
@@ -382,8 +395,8 @@ egui::ScrollArea::both()
                     let new_text = ui
                         .allocate_new_ui(
                             egui::UiBuilder::new()
-                                                    .max_rect(widget_rect)
-                                                    .id_salt(("panel_widget_ui", w.id)),
+                                .max_rect(widget_rect)
+                                .id_salt(("panel_widget_ui", w.id)),
                             |ui| {
                                 crate::ui::panel_panel::widgets::render_text_widget(
                                     ui,
@@ -404,17 +417,35 @@ egui::ScrollArea::both()
                     }
                 } else {
                     let current_val = snapshot.numeric(w.id);
+                    let env_range = if let DataBinding::EnvVar { name } = &w.binding {
+                        env_vars.get(name).map(|var| {
+                            let min = match &var.min_value {
+                                Some(crate::panel::EnvVarBound::Float(value)) => Some(*value),
+                                Some(crate::panel::EnvVarBound::Int(value)) => Some(*value as f64),
+                                None => None,
+                            };
+                            let max = match &var.max_value {
+                                Some(crate::panel::EnvVarBound::Float(value)) => Some(*value),
+                                Some(crate::panel::EnvVarBound::Int(value)) => Some(*value as f64),
+                                None => None,
+                            };
+                            (min, max)
+                        })
+                    } else {
+                        None
+                    };
                     let new_val = ui
                         .allocate_new_ui(
                             egui::UiBuilder::new()
-                                                    .max_rect(widget_rect)
-                                                    .id_salt(("panel_widget_ui", w.id)),
+                                .max_rect(widget_rect)
+                                .id_salt(("panel_widget_ui", w.id)),
                             |ui| {
                                 crate::ui::panel_panel::widgets::render_widget(
                                     ui,
                                     widget_rect,
                                     w,
                                     current_val,
+                                    env_range,
                                     dark_mode,
                                     design_mode,
                                 )
@@ -435,21 +466,14 @@ egui::ScrollArea::both()
                         painter.rect_stroke(
                             widget_rect,
                             0.0,
-                            egui::Stroke::new(
-                                2.0_f32,
-                                egui::Color32::from_rgb(0, 180, 255),
-                            ),
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0, 180, 255)),
                             egui::StrokeKind::Outside,
                         );
                         let handle = egui::Rect::from_min_size(
                             widget_rect.max - egui::vec2(8.0, 8.0),
                             egui::vec2(8.0, 8.0),
                         );
-                        painter.rect_filled(
-                            handle,
-                            0.0,
-                            egui::Color32::from_rgb(0, 180, 255),
-                        );
+                        painter.rect_filled(handle, 0.0, egui::Color32::from_rgb(0, 180, 255));
                         let hr = ui.interact(
                             handle,
                             ui.id().with(("resize", w.id)),
@@ -466,16 +490,12 @@ egui::ScrollArea::both()
                         if hr.dragged() {
                             transient.resize_accumulated_delta += hr.drag_delta();
                             if let Some(origin) = transient.resize_origin_size {
-                                let raw_w =
-                                    origin[0] + transient.resize_accumulated_delta.x;
-                                let raw_h =
-                                    origin[1] + transient.resize_accumulated_delta.y;
+                                let raw_w = origin[0] + transient.resize_accumulated_delta.x;
+                                let raw_h = origin[1] + transient.resize_accumulated_delta.y;
                                 w.size[0] =
-                                    snap_value(raw_w, grid_size, transient.snap_to_grid)
-                                        .max(24.0);
+                                    snap_value(raw_w, grid_size, transient.snap_to_grid).max(24.0);
                                 w.size[1] =
-                                    snap_value(raw_h, grid_size, transient.snap_to_grid)
-                                        .max(24.0);
+                                    snap_value(raw_h, grid_size, transient.snap_to_grid).max(24.0);
                             }
                         }
                         if hr.drag_stopped() {
@@ -507,16 +527,12 @@ egui::ScrollArea::both()
                             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                             transient.drag_accumulated_delta += resp.drag_delta();
                             if let Some(origin) = transient.drag_origin_pos {
-                                let raw_x =
-                                    origin[0] + transient.drag_accumulated_delta.x;
-                                let raw_y =
-                                    origin[1] + transient.drag_accumulated_delta.y;
+                                let raw_x = origin[0] + transient.drag_accumulated_delta.x;
+                                let raw_y = origin[1] + transient.drag_accumulated_delta.y;
                                 w.pos[0] =
-                                    snap_value(raw_x, grid_size, transient.snap_to_grid)
-                                        .max(0.0);
+                                    snap_value(raw_x, grid_size, transient.snap_to_grid).max(0.0);
                                 w.pos[1] =
-                                    snap_value(raw_y, grid_size, transient.snap_to_grid)
-                                        .max(0.0);
+                                    snap_value(raw_y, grid_size, transient.snap_to_grid).max(0.0);
                             }
                         }
                         if resp.drag_stopped() {
@@ -555,9 +571,7 @@ egui::ScrollArea::both()
                     };
                     let arrow_mods = i.modifiers;
 
-                    if let Some(w) =
-                        panel.widgets.iter_mut().find(|w| w.id == sel_id)
-                    {
+                    if let Some(w) = panel.widgets.iter_mut().find(|w| w.id == sel_id) {
                         if i.consume_key(arrow_mods, egui::Key::ArrowLeft) {
                             if cmd {
                                 w.size[0] = (w.size[0] - step).max(24.0);
@@ -607,17 +621,9 @@ egui::ScrollArea::both()
                 } else if deselect_requested {
                     transient.selected_widget = None;
                 } else if duplicate_requested {
-                    if let Some(src) =
-                        panel.widgets.iter().find(|w| w.id == sel_id).cloned()
-                    {
+                    if let Some(src) = panel.widgets.iter().find(|w| w.id == sel_id).cloned() {
                         let offset = grid_size.max(16.0);
-                        let new_id = panel
-                            .widgets
-                            .iter()
-                            .map(|w| w.id)
-                            .max()
-                            .unwrap_or(0)
-                            + 1;
+                        let new_id = panel.widgets.iter().map(|w| w.id).max().unwrap_or(0) + 1;
                         let mut dup = src;
                         dup.id = new_id;
                         dup.pos[0] += offset;
@@ -630,18 +636,31 @@ egui::ScrollArea::both()
 
             if !pending_writes.is_empty() {
                 for (binding, val) in pending_writes.drain(..) {
-                    runtime.write_binding_value(
+                    let changed = runtime.write_binding_value(
                         &binding,
                         val,
                         &mut *env_vars,
                         &dbc_pairs,
                         cmd_tx,
                     );
+                    if changed {
+                        if let DataBinding::EnvVar { name } = binding {
+                            if let Err(error) = stats.notify_env_var_changed(&name) {
+                                stats.set_error(Some(error));
+                            }
+                        }
+                    }
                 }
             }
 
             for (binding, text) in pending_text_writes.drain(..) {
-                runtime.write_binding_text(&binding, text, &mut *env_vars);
+                if runtime.write_binding_text(&binding, text, &mut *env_vars) {
+                    if let DataBinding::EnvVar { name } = binding {
+                        if let Err(error) = stats.notify_env_var_changed(&name) {
+                            stats.set_error(Some(error));
+                        }
+                    }
+                }
             }
         });
 }
@@ -764,68 +783,66 @@ pub fn show_panel_popup(
             let mut design_mode = win_guard.design_mode && !is_running;
 
             // 1. Per-panel toolbar: prominent two-state mode switcher.
-            egui::TopBottomPanel::top(egui::Id::new(("panel_toolbar", panel_id)))
-                .show(popup_ctx, |ui| {
+            egui::TopBottomPanel::top(egui::Id::new(("panel_toolbar", panel_id))).show(
+                popup_ctx,
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(!design_mode, "Preview Mode")
-                        .clicked()
-                    {
-                        design_mode = false;
-                    }
-                    ui.add_enabled_ui(!is_running, |ui| {
-                        if ui.selectable_label(design_mode, "Design Mode").clicked() {
-                            design_mode = true;
+                        if ui.selectable_label(!design_mode, "Preview Mode").clicked() {
+                            design_mode = false;
                         }
-                    });
+                        ui.add_enabled_ui(!is_running, |ui| {
+                            if ui.selectable_label(design_mode, "Design Mode").clicked() {
+                                design_mode = true;
+                            }
+                        });
 
-                    if design_mode {
-                        ui.separator();
-                        ui.label("Title:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut panel_guard.title)
-                                .desired_width(140.0),
-                        );
-                        ui.separator();
-                        ui.label("Grid:");
-                        let mut grid = panel_guard.grid_size;
-                        ui.add(egui::DragValue::new(&mut grid).range(4.0..=64.0));
-                        panel_guard.grid_size = grid;
-                        ui.toggle_value(&mut transient_guard.snap_to_grid, "Snap");
-                        ui.separator();
-                        if ui.button("Export Panel").clicked() {
-                            let default_name = format!("{}.panel.json", panel_guard.title);
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Panel JSON", &["panel.json", "json"])
-                                .set_file_name(&default_name)
-                                .save_file()
-                            {
-                                let export =
-                                    PanelExportFile::from_panel(&*panel_guard, &*env_guard);
-                                if let Ok(json) = serde_json::to_string_pretty(&export) {
-                                    let _ = std::fs::write(path, json);
+                        if design_mode {
+                            ui.separator();
+                            ui.label("Title:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut panel_guard.title)
+                                    .desired_width(140.0),
+                            );
+                            ui.separator();
+                            ui.label("Grid:");
+                            let mut grid = panel_guard.grid_size;
+                            ui.add(egui::DragValue::new(&mut grid).range(4.0..=64.0));
+                            panel_guard.grid_size = grid;
+                            ui.toggle_value(&mut transient_guard.snap_to_grid, "Snap");
+                            ui.separator();
+                            if ui.button("Export Panel").clicked() {
+                                let default_name = format!("{}.panel.json", panel_guard.title);
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Panel JSON", &["panel.json", "json"])
+                                    .set_file_name(&default_name)
+                                    .save_file()
+                                {
+                                    let export =
+                                        PanelExportFile::from_panel(&*panel_guard, &*env_guard);
+                                    if let Ok(json) = serde_json::to_string_pretty(&export) {
+                                        let _ = std::fs::write(path, json);
+                                    }
                                 }
                             }
-                        }
-                        if ui.button("Env Vars").clicked() {
-                            transient_guard.show_env_vars =
-                                !transient_guard.show_env_vars;
-                        }
-                        if transient_guard.confirm_delete {
-                            ui.label("Delete panel?");
-                            if ui.button("Yes").clicked() {
-                                transient_guard.delete_requested = true;
-                                transient_guard.confirm_delete = false;
+                            if ui.button("Env Vars").clicked() {
+                                transient_guard.show_env_vars = !transient_guard.show_env_vars;
                             }
-                            if ui.button("No").clicked() {
-                                transient_guard.confirm_delete = false;
+                            if transient_guard.confirm_delete {
+                                ui.label("Delete panel?");
+                                if ui.button("Yes").clicked() {
+                                    transient_guard.delete_requested = true;
+                                    transient_guard.confirm_delete = false;
+                                }
+                                if ui.button("No").clicked() {
+                                    transient_guard.confirm_delete = false;
+                                }
+                            } else if ui.button("Delete Panel").clicked() {
+                                transient_guard.confirm_delete = true;
                             }
-                        } else if ui.button("Delete Panel").clicked() {
-                            transient_guard.confirm_delete = true;
                         }
-                    }
                     });
-                });
+                },
+            );
 
             // 2. Body: fixed-width palette and inspector side panels in Design
             //    Mode; the canvas fills the remaining window width in both
@@ -853,8 +870,7 @@ pub fn show_panel_popup(
                                                 )
                                                 .clicked()
                                             {
-                                                let (size, kind) =
-                                                    default_widget_spec(widget_name);
+                                                let (size, kind) = default_widget_spec(widget_name);
                                                 let new_id = panel_guard
                                                     .widgets
                                                     .iter()
@@ -920,6 +936,7 @@ pub fn show_panel_popup(
                     popup_ctx,
                     &mut *panel_guard,
                     runtime,
+                    &stats,
                     &snapshot,
                     &mut *env_guard,
                     dbc_a,
@@ -970,11 +987,7 @@ pub fn render_panel_popups(
 
     let mut to_delete: Vec<u64> = Vec::new();
     for id in open_ids {
-        let Some(idx) = app
-            .panels
-            .iter()
-            .position(|p| p.lock().unwrap().id == id)
-        else {
+        let Some(idx) = app.panels.iter().position(|p| p.lock().unwrap().id == id) else {
             continue;
         };
         let panel = app.panels[idx].clone();
@@ -1007,33 +1020,51 @@ pub fn render_panel_popups(
     }
 }
 
-fn render_env_vars_window(
-    app: &mut crate::ui::PcanProFdApp,
-    ctx: &egui::Context,
-) {
+fn render_env_vars_window(app: &mut crate::ui::PcanProFdApp, ctx: &egui::Context) {
     let mut open = app.show_env_vars_window;
     let env_vars = app.stats.env_vars.clone();
     let new_name = &mut app.new_env_var_name;
     let new_type = &mut app.new_env_var_type;
     let new_value = &mut app.new_env_var_value;
+    let new_min = &mut app.new_env_var_min;
+    let new_max = &mut app.new_env_var_max;
+    let reset_on_restart = &mut app.new_env_var_reset_on_restart;
+    let error = &mut app.new_env_var_error;
+    let stats = Arc::clone(&app.stats);
     egui::Window::new("Environment Variables")
         .open(&mut open)
-        .default_width(380.0)
+        .default_width(760.0)
         .show(ctx, |ui| {
-            render_env_vars_editor(ui, &env_vars, new_name, new_type, new_value);
+            render_env_vars_editor(
+                ui,
+                &stats,
+                &env_vars,
+                new_name,
+                new_type,
+                new_value,
+                new_min,
+                new_max,
+                reset_on_restart,
+                error,
+            );
         });
     app.show_env_vars_window = open;
 }
 
 fn render_env_vars_editor(
     ui: &mut egui::Ui,
+    stats: &Arc<crate::state::SharedStats>,
     env_vars: &std::sync::Arc<std::sync::Mutex<EnvVarStore>>,
     new_name: &mut String,
     new_type: &mut usize,
     new_value: &mut String,
+    new_min: &mut String,
+    new_max: &mut String,
+    reset_on_restart: &mut bool,
+    error: &mut String,
 ) {
     ui.horizontal(|ui| {
-        ui.label("Name:");
+        ui.label("Name");
         ui.add(egui::TextEdit::singleline(new_name).desired_width(100.0));
         egui::ComboBox::from_id_salt("new_env_var_type")
             .selected_text(match *new_type {
@@ -1048,55 +1079,166 @@ fn render_env_vars_editor(
                 ui.selectable_value(new_type, 2, "Bool");
                 ui.selectable_value(new_type, 3, "String");
             });
-        ui.add(egui::TextEdit::singleline(new_value).desired_width(70.0));
+        ui.label("Initial");
+        ui.add(egui::TextEdit::singleline(new_value).desired_width(75.0));
+    });
+    ui.horizontal(|ui| {
+        let numeric = *new_type <= 1;
+        ui.add_enabled_ui(numeric, |ui| {
+            ui.label("Min");
+            ui.add(egui::TextEdit::singleline(new_min).desired_width(70.0));
+            ui.label("Max");
+            ui.add(egui::TextEdit::singleline(new_max).desired_width(70.0));
+        });
+        ui.checkbox(reset_on_restart, "Reset on Restart");
         if ui.button("+ Add").clicked() {
-            let trimmed = new_name.trim().to_string();
-            if !trimmed.is_empty() {
-                let val = match *new_type {
-                    0 => EnvVarType::Float(new_value.trim().parse::<f64>().unwrap_or(0.0)),
-                    1 => EnvVarType::Int(new_value.trim().parse::<i64>().unwrap_or(0)),
-                    2 => EnvVarType::Bool(matches!(
-                        new_value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )),
-                    _ => EnvVarType::String(new_value.clone()),
+            let name = new_name.trim().to_string();
+            let parsed = match *new_type {
+                0 => new_value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .map(EnvVarType::Float),
+                1 => new_value.trim().parse::<i64>().ok().map(EnvVarType::Int),
+                2 => Some(EnvVarType::Bool(matches!(
+                    new_value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ))),
+                _ => Some(EnvVarType::String(new_value.clone())),
+            };
+            if name.is_empty() {
+                *error = "Name cannot be empty.".to_string();
+            } else if let Some(initial) = parsed {
+                let (min, max, valid_bounds) = match &initial {
+                    EnvVarType::Float(value) => {
+                        let min = parse_optional_bound(new_min);
+                        let max = parse_optional_bound(new_max);
+                        let valid = min.is_ok()
+                            && max.is_ok()
+                            && min
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| *v)
+                                .is_none_or(|v| v <= *value)
+                            && max
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| *v)
+                                .is_none_or(|v| *value <= v);
+                        (
+                            min.ok().flatten().map(EnvVarBound::Float),
+                            max.ok().flatten().map(EnvVarBound::Float),
+                            valid,
+                        )
+                    }
+                    EnvVarType::Int(value) => {
+                        let min = parse_optional_int_bound(new_min);
+                        let max = parse_optional_int_bound(new_max);
+                        let valid = min.is_ok()
+                            && max.is_ok()
+                            && min
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| *v)
+                                .is_none_or(|v| v <= *value)
+                            && max
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| *v)
+                                .is_none_or(|v| *value <= v);
+                        (
+                            min.ok().flatten().map(EnvVarBound::Int),
+                            max.ok().flatten().map(EnvVarBound::Int),
+                            valid,
+                        )
+                    }
+                    _ => (None, None, true),
                 };
-                let mut guard = env_vars.lock().unwrap();
-                guard.insert(
-                    trimmed,
-                    EnvVar {
-                        value: val.clone(),
-                        metadata: EnvVarMetadata {
-                            initial: val,
-                            ..Default::default()
-                        },
-                    },
-                );
-                new_name.clear();
+                if !valid_bounds {
+                    *error = "Bounds must satisfy Min <= Initial <= Max and be valid numbers."
+                        .to_string();
+                } else {
+                    let mut var = EnvVar::new(initial.clone());
+                    var.min_value = min;
+                    var.max_value = max;
+                    var.reset_on_restart = *reset_on_restart;
+                    var.metadata.min = var.min_value.as_ref().map_or(0.0, |v| match v {
+                        EnvVarBound::Float(v) => *v,
+                        EnvVarBound::Int(v) => *v as f64,
+                    });
+                    var.metadata.max = var.max_value.as_ref().map_or(0.0, |v| match v {
+                        EnvVarBound::Float(v) => *v,
+                        EnvVarBound::Int(v) => *v as f64,
+                    });
+                    match env_vars.lock() {
+                        Ok(mut guard) => {
+                            guard.insert(name.clone(), var);
+                        }
+                        Err(_) => {
+                            *error = "Env Var store lock is poisoned.".to_string();
+                            return;
+                        }
+                    }
+                    if let Err(notification_error) = stats.notify_env_var_changed(&name) {
+                        stats.set_error(Some(notification_error));
+                    }
+                    new_name.clear();
+                    new_min.clear();
+                    new_max.clear();
+                    *error = String::new();
+                }
+            } else {
+                *error =
+                    "Initial value must be a valid number for Float or Int variables.".to_string();
             }
         }
     });
+    if !error.is_empty() {
+        ui.colored_label(egui::Color32::LIGHT_RED, error.as_str());
+    }
     ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Name");
+        ui.strong("Current");
+        ui.strong("Initial");
+        ui.strong("Min");
+        ui.strong("Max");
+        ui.strong("Reset");
+        if ui.button("Reset All to Initial").clicked() {
+            stats.reset_all_env_vars_to_initial();
+        }
+    });
 
-    let mut guard = env_vars.lock().unwrap();
+    let Ok(mut guard) = env_vars.lock() else {
+        ui.colored_label(egui::Color32::LIGHT_RED, "Env Var store lock is poisoned.");
+        return;
+    };
     let mut keys: Vec<String> = guard.keys().cloned().collect();
     keys.sort();
     let mut to_delete: Option<String> = None;
+    let mut changed_names = Vec::new();
 
     egui::ScrollArea::vertical()
         .id_salt("panel_env_vars_scroll")
-        .max_height(260.0)
+        .max_height(420.0)
         .show(ui, |ui| {
             for key in keys {
                 if let Some(ev) = guard.get_mut(&key) {
+                    let previous_value = ev.value.clone();
+                    let previous_initial = ev.initial_value.clone();
+                    let previous_min = ev.min_value.clone();
+                    let previous_max = ev.max_value.clone();
+                    let mut current_numeric_changed = false;
                     ui.horizontal(|ui| {
                         ui.label(&key);
                         match &mut ev.value {
                             EnvVarType::Float(v) => {
-                                ui.add(egui::DragValue::new(v).speed(0.1));
+                                current_numeric_changed =
+                                    ui.add(egui::DragValue::new(v).speed(0.1)).changed();
                             }
                             EnvVarType::Int(v) => {
-                                ui.add(egui::DragValue::new(v));
+                                current_numeric_changed = ui.add(egui::DragValue::new(v)).changed();
                             }
                             EnvVarType::Bool(v) => {
                                 ui.checkbox(v, "");
@@ -1105,16 +1247,166 @@ fn render_env_vars_editor(
                                 ui.add(egui::TextEdit::singleline(s).desired_width(120.0));
                             }
                         }
+                        match &mut ev.initial_value {
+                            EnvVarType::Float(value) => {
+                                ui.add(egui::DragValue::new(value).speed(0.1));
+                            }
+                            EnvVarType::Int(value) => {
+                                ui.add(egui::DragValue::new(value));
+                            }
+                            EnvVarType::Bool(value) => {
+                                ui.checkbox(value, "");
+                            }
+                            EnvVarType::String(value) => {
+                                ui.add(egui::TextEdit::singleline(value).desired_width(100.0));
+                            }
+                        }
+                        let is_float = matches!(&ev.value, EnvVarType::Float(_));
+                        let is_int = matches!(&ev.value, EnvVarType::Int(_));
+                        if is_float || is_int {
+                            let initial = match &ev.initial_value {
+                                EnvVarType::Float(value) => *value,
+                                EnvVarType::Int(value) => *value as f64,
+                                _ => 0.0,
+                            };
+                            let mut min_enabled = ev.min_value.is_some();
+                            ui.checkbox(&mut min_enabled, "");
+                            if min_enabled {
+                                let mut value = ev.min_value.as_ref().map_or(0.0, |v| match v {
+                                    EnvVarBound::Float(v) => *v,
+                                    EnvVarBound::Int(v) => *v as f64,
+                                });
+                                if ui
+                                    .add(egui::DragValue::new(&mut value).speed(0.1))
+                                    .changed()
+                                {
+                                    ev.min_value = Some(if is_float {
+                                        EnvVarBound::Float(value)
+                                    } else {
+                                        EnvVarBound::Int(value as i64)
+                                    });
+                                } else if ev.min_value.is_none() {
+                                    ev.min_value = Some(if is_float {
+                                        EnvVarBound::Float(initial)
+                                    } else {
+                                        EnvVarBound::Int(initial as i64)
+                                    });
+                                }
+                            } else {
+                                ev.min_value = None;
+                                ui.add_enabled(false, egui::Label::new(""));
+                            }
+                            let mut max_enabled = ev.max_value.is_some();
+                            ui.checkbox(&mut max_enabled, "");
+                            if max_enabled {
+                                let mut value = ev.max_value.as_ref().map_or(0.0, |v| match v {
+                                    EnvVarBound::Float(v) => *v,
+                                    EnvVarBound::Int(v) => *v as f64,
+                                });
+                                if ui
+                                    .add(egui::DragValue::new(&mut value).speed(0.1))
+                                    .changed()
+                                {
+                                    ev.max_value = Some(if is_float {
+                                        EnvVarBound::Float(value)
+                                    } else {
+                                        EnvVarBound::Int(value as i64)
+                                    });
+                                } else if ev.max_value.is_none() {
+                                    ev.max_value = Some(if is_float {
+                                        EnvVarBound::Float(initial)
+                                    } else {
+                                        EnvVarBound::Int(initial as i64)
+                                    });
+                                }
+                            } else {
+                                ev.max_value = None;
+                                ui.add_enabled(false, egui::Label::new(""));
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Label::new(""));
+                            ui.add_enabled(false, egui::Label::new(""));
+                        }
+                        ui.checkbox(&mut ev.reset_on_restart, "");
+                        if ui.button("Reset").clicked() && ev.value != ev.initial_value {
+                            ev.value = ev.initial_value.clone();
+                        }
                         if ui.button("Delete").clicked() {
-                            to_delete = Some(key);
+                            to_delete = Some(key.clone());
                         }
                     });
+                    if current_numeric_changed {
+                        let numeric_value = match &ev.value {
+                            EnvVarType::Float(value) => Some(*value),
+                            EnvVarType::Int(value) => Some(*value as f64),
+                            _ => None,
+                        };
+                        if let Some(value) = numeric_value {
+                            ev.set_numeric_value(value);
+                        }
+                    }
+                    let valid_range = ev.has_valid_bounds();
+                    if !valid_range {
+                        ev.initial_value = previous_initial;
+                        ev.min_value = previous_min;
+                        ev.max_value = previous_max;
+                        *error = format!("{key}: bounds must satisfy Min <= Initial <= Max.");
+                    } else {
+                        let current = match &ev.value {
+                            EnvVarType::Float(value) => Some(*value),
+                            EnvVarType::Int(value) => Some(*value as f64),
+                            _ => None,
+                        };
+                        if let Some(current) = current {
+                            ev.set_numeric_value(current);
+                        }
+                        ev.metadata.initial = ev.initial_value.clone();
+                        ev.metadata.min = ev.min_value.as_ref().map_or(0.0, |v| match v {
+                            EnvVarBound::Float(v) => *v,
+                            EnvVarBound::Int(v) => *v as f64,
+                        });
+                        ev.metadata.max = ev.max_value.as_ref().map_or(0.0, |v| match v {
+                            EnvVarBound::Float(v) => *v,
+                            EnvVarBound::Int(v) => *v as f64,
+                        });
+                    }
+                    if ev.value != previous_value {
+                        changed_names.push(key);
+                    }
                 }
             }
         });
 
     if let Some(k) = to_delete {
         guard.remove(&k);
+    }
+    drop(guard);
+    for name in changed_names {
+        if let Err(error) = stats.notify_env_var_changed(&name) {
+            stats.set_error(Some(error));
+        }
+    }
+}
+
+fn parse_optional_bound(value: &str) -> Result<Option<f64>, ()> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or(())
+    }
+}
+
+fn parse_optional_int_bound(value: &str) -> Result<Option<i64>, ()> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        value.trim().parse::<i64>().map(Some).map_err(|_| ())
     }
 }
 

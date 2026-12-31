@@ -54,6 +54,7 @@ pub(super) fn register_bus_module(
     vm: &VirtualMachine,
     scope: &vm::scope::Scope,
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    env_var_callbacks: &Rc<RefCell<Vec<(String, PyObjectRef)>>>,
     cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
     stats: &Arc<SharedStats>,
     stop_flag: &Arc<AtomicBool>,
@@ -93,6 +94,28 @@ pub(super) fn register_bus_module(
 
     let bus_module = vm.new_module("bus", vm.ctx.new_dict(), None);
     bus_module.set_attr("on_message", on_message, vm)?;
+
+    let env_var_registry = Rc::clone(env_var_callbacks);
+    let on_env_var = vm.new_function(
+        "on_env_var",
+        move |name: String, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+            let registry = Rc::clone(&env_var_registry);
+            let decorator = vm.new_function(
+                "register_env_var_handler",
+                move |callback: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                    if !callback.is_callable() {
+                        return Err(vm.new_type_error(
+                            "on_env_var decorator requires a callable".to_string(),
+                        ));
+                    }
+                    registry.borrow_mut().push((name.clone(), callback.clone()));
+                    Ok(callback)
+                },
+            );
+            Ok(decorator.into())
+        },
+    );
+    bus_module.set_attr("on_env_var", on_env_var, vm)?;
 
     let wait_stats = Arc::clone(stats);
     let wait_cancel = Arc::clone(stop_flag);
@@ -147,11 +170,13 @@ pub(super) fn register_bus_module(
                 let cyclic_registry = Rc::clone(&cyclic_registry);
                 let decorator = vm.new_function(
                     "register_cyclic_tx",
-                    move |callback: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<PyObjectRef> {
+                    move |callback: PyObjectRef,
+                          vm: &VirtualMachine|
+                          -> vm::PyResult<PyObjectRef> {
                         if !callback.is_callable() {
-                            return Err(vm.new_type_error(format!(
-                                "{name} decorator requires a callable"
-                            )));
+                            return Err(
+                                vm.new_type_error(format!("{name} decorator requires a callable"))
+                            );
                         }
                         cyclic_registry.borrow_mut().push(CyclicTxTask {
                             channel,
@@ -201,6 +226,7 @@ class _CANMessage:
 pub(super) fn run_message_listener_loop(
     vm: &VirtualMachine,
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
+    env_var_callbacks: &Rc<RefCell<Vec<(String, PyObjectRef)>>>,
     cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
     message_class: &PyObjectRef,
     main_loop: Option<&PyObjectRef>,
@@ -212,8 +238,9 @@ pub(super) fn run_message_listener_loop(
     import_path_hint: &str,
 ) -> String {
     let handler_count = callbacks.borrow().len();
+    let env_var_handler_count = env_var_callbacks.borrow().len();
     let cyclic_count = cyclic_tasks.borrow().len();
-    if handler_count == 0 && cyclic_count == 0 {
+    if handler_count == 0 && env_var_handler_count == 0 && cyclic_count == 0 {
         return "Finished successfully".to_string();
     }
 
@@ -229,17 +256,33 @@ pub(super) fn run_message_listener_loop(
         None
     };
 
+    let env_var_subscription = if env_var_handler_count > 0 {
+        let (env_var_tx, env_var_rx) = std_mpsc::channel();
+        match stats.subscribe_script_env_vars(env_var_tx) {
+            Ok(subscription_id) => Some((env_var_rx, subscription_id)),
+            Err(error) => return format!("Env Var subscription failed: {error}"),
+        }
+    } else {
+        None
+    };
+
     if let Ok(mut current_status) = status.lock() {
-        *current_status = match (handler_count, cyclic_count) {
-            (0, c) => format!("Running cyclic TX ({c} task(s))"),
-            (h, 0) => format!("Listening for CAN messages ({h} handler(s))"),
-            (h, c) => format!("Listening ({h} handler(s)) & cyclic TX ({c} task(s))"),
+        let listening = match (handler_count, env_var_handler_count) {
+            (0, 0) => String::new(),
+            (0, env) => format!("Listening for Env Var changes ({env} handler(s))"),
+            (can, 0) => format!("Listening for CAN messages ({can} handler(s))"),
+            (can, env) => format!("Listening ({can} CAN + {env} Env Var handler(s))"),
+        };
+        *current_status = match (listening.is_empty(), cyclic_count) {
+            (true, cyclic) => format!("Running cyclic TX ({cyclic} task(s))"),
+            (false, 0) => listening,
+            (false, cyclic) => format!("{listening} & cyclic TX ({cyclic} task(s))"),
         };
     }
 
     let mut listener_status = "Stopped by user".to_string();
     while !stop_flag.load(Ordering::Relaxed) {
-        let tick_timeout = next_cyclic_wait(&cyclic_tasks.borrow());
+        let tick_timeout = next_cyclic_wait(&cyclic_tasks.borrow()).min(Duration::from_millis(50));
 
         if let Some((message_rx, _, dropped_frames)) = &subscription {
             match message_rx.recv_timeout(tick_timeout) {
@@ -298,6 +341,47 @@ pub(super) fn run_message_listener_loop(
             break;
         }
 
+        if let Some((env_var_rx, _)) = &env_var_subscription {
+            for name in env_var_rx.try_iter() {
+                let handlers: Vec<PyObjectRef> = env_var_callbacks
+                    .borrow()
+                    .iter()
+                    .filter(|(registered_name, _)| registered_name == &name)
+                    .map(|(_, callback)| callback.clone())
+                    .collect();
+                if handlers.is_empty() {
+                    continue;
+                }
+                let value = {
+                    let Ok(env_vars) = stats.env_vars.lock() else {
+                        listener_status = "Env Var store lock is poisoned".to_string();
+                        break;
+                    };
+                    let Some(var) = env_vars.get(&name) else {
+                        continue;
+                    };
+                    match super::env_var_to_pyobj(vm, &var.value) {
+                        Ok(value) => value,
+                        Err(exc) => {
+                            listener_status = format_python_error(vm, &exc, import_path_hint);
+                            continue;
+                        }
+                    }
+                };
+                let py_name: PyObjectRef = vm.ctx.new_str(name.as_str()).into();
+                for callback in handlers {
+                    callback_active.store(true, Ordering::Relaxed);
+                    let result = callback.call((py_name.clone(), value.clone()), vm);
+                    callback_active.store(false, Ordering::Relaxed);
+                    if let Err(exc) = result {
+                        if let Ok(mut current_status) = status.lock() {
+                            *current_status = format_python_error(vm, &exc, import_path_hint);
+                        }
+                    }
+                }
+            }
+        }
+
         run_due_cyclic_tasks(
             vm,
             &mut cyclic_tasks.borrow_mut(),
@@ -318,6 +402,11 @@ pub(super) fn run_message_listener_loop(
     if let Some((_, subscription_id, _)) = subscription {
         if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
             return format!("Message subscription cleanup failed: {error}");
+        }
+        if let Some((_, subscription_id)) = env_var_subscription {
+            if let Err(error) = stats.unsubscribe_script_env_vars(subscription_id) {
+                return format!("Env Var subscription cleanup failed: {error}");
+            }
         }
     }
     listener_status
@@ -362,10 +451,7 @@ fn optional_channel_arg(
     }
 }
 
-pub(super) fn parse_wait_timeout_ms(
-    timeout_ms: PyObjectRef,
-    vm: &VirtualMachine,
-) -> Option<f64> {
+pub(super) fn parse_wait_timeout_ms(timeout_ms: PyObjectRef, vm: &VirtualMachine) -> Option<f64> {
     let ms = if let Ok(value) = timeout_ms.clone().try_into_value::<f64>(vm) {
         value
     } else {
@@ -506,14 +592,19 @@ fn parse_cyclic_args(
             return Err(vm.new_type_error("channel specified more than once".to_string()))
         }
         (Some(v), None) | (None, Some(v)) => v.clone(),
-        (None, None) => return Err(vm.new_type_error("missing required argument 'channel'".to_string())),
+        (None, None) => {
+            return Err(vm.new_type_error("missing required argument 'channel'".to_string()))
+        }
     };
     let channel: u8 = channel_obj.try_into_value(vm)?;
     if channel != 1 && channel != 2 {
         return Err(vm.new_value_error("channel must be 1 or 2".to_string()));
     }
 
-    let kw_id = args.kwargs.get("message_id").or_else(|| args.kwargs.get("id"));
+    let kw_id = args
+        .kwargs
+        .get("message_id")
+        .or_else(|| args.kwargs.get("id"));
     if args.kwargs.contains_key("message_id") && args.kwargs.contains_key("id") {
         return Err(vm.new_type_error("message_id specified more than once".to_string()));
     }
@@ -536,7 +627,9 @@ fn parse_cyclic_args(
             return Err(vm.new_type_error("data specified more than once".to_string()))
         }
         (Some(v), None) | (None, Some(v)) => v.clone(),
-        (None, None) => return Err(vm.new_type_error("missing required argument 'data'".to_string())),
+        (None, None) => {
+            return Err(vm.new_type_error("missing required argument 'data'".to_string()))
+        }
     };
     let data_list: vm::builtins::PyListRef = data_obj.try_into_value(vm)?;
     let data = extract_byte_list(&data_list, vm)?;
@@ -573,7 +666,12 @@ fn parse_cyclic_args(
         return Err(vm.new_value_error("interval_ms must be greater than 0".to_string()));
     }
 
-    Ok((channel, id, data, Duration::from_secs_f64(interval_ms / 1000.0)))
+    Ok((
+        channel,
+        id,
+        data,
+        Duration::from_secs_f64(interval_ms / 1000.0),
+    ))
 }
 
 fn next_cyclic_wait(tasks: &[CyclicTxTask]) -> Duration {

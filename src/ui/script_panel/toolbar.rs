@@ -18,18 +18,19 @@ pub(super) fn render_toolbar(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let can_run = hw_running && !active_running;
-            let run_btn = egui::Button::new(
-                RichText::new("▶ Run Script")
-                    .strong()
-                    .color(if can_run { Color32::WHITE } else { Color32::GRAY }),
-            )
-            .fill(if can_run {
-                AppColors::start_green(dark_mode)
-            } else if dark_mode {
-                Color32::from_rgb(45, 55, 48)
-            } else {
-                Color32::from_rgb(208, 211, 217)
-            });
+            let run_btn =
+                egui::Button::new(RichText::new("▶ Run Script").strong().color(if can_run {
+                    Color32::WHITE
+                } else {
+                    Color32::GRAY
+                }))
+                .fill(if can_run {
+                    AppColors::start_green(dark_mode)
+                } else if dark_mode {
+                    Color32::from_rgb(45, 55, 48)
+                } else {
+                    Color32::from_rgb(208, 211, 217)
+                });
 
             if ui
                 .add_enabled(can_run, run_btn)
@@ -313,6 +314,19 @@ pub(super) fn render_help_window(script: &mut ScriptController, ctx: &egui::Cont
                         ui.heading("4. Environment & Libraries");
                         ui.label("• Standard Library: Includes `json`, `struct`, `time`, and `math`. Prefer `sleep_ms()` over `time.sleep()` so scripts can be interrupted.");
                         ui.label("• Custom Modules: Place shared `.py` files in `./scripts/libs` or the same folder as your script.");
+                        ui.label("• Env Vars: `get_env(name)` reads a value and `set_env(name, value)` updates it. Float/Int writes are clamped to the variable's optional Min/Max bounds.");
+                        ui.label("• `@bus.on_env_var(name)` reacts to changes (including Reset on Restart); the handler receives `(name, value)` and runs before `main_loop()`.");
+                        ui.label("• Env Vars with Reset on Restart enabled return to their configured Initial value when a measurement or virtual simulation starts.");
+                        render_code_block(
+                            ui,
+                            "set_env(\"target_speed\", 42.5)\n\
+                             print(get_env(\"target_speed\"))\n\n\
+                             @bus.on_env_var(\"target_speed\")\n\
+                             def target_speed_changed(name, value):\n    \
+                                 print(name, \"changed to\", value)\n\n\
+                             def main_loop():\n    \
+                                 pass",
+                        );
                         ui.label(
                             egui::RichText::new("• Limitation: C-extension packages (e.g., numpy, cantools) are not supported.")
                                 .italics()
@@ -359,12 +373,13 @@ fn render_code_block(ui: &mut egui::Ui, code: &str) {
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(code).monospace())
-                        .selectable(true),
-                );
+                ui.add(egui::Label::new(egui::RichText::new(code).monospace()).selectable(true));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui.small_button("📋 Copy").on_hover_text("Copy snippet").clicked() {
+                    if ui
+                        .small_button("📋 Copy")
+                        .on_hover_text("Copy snippet")
+                        .clicked()
+                    {
                         ui.ctx().copy_text(code.to_owned());
                     }
                 });

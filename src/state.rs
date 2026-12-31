@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{SyncSender, TrySendError},
+    mpsc::{Sender, SyncSender, TrySendError},
     Arc, Mutex, OnceLock,
 };
 use std::time::Instant;
@@ -51,8 +51,10 @@ pub enum SecurityProviderType {
 }
 
 impl SecurityProviderType {
-    pub const VARIANTS: [SecurityProviderType; 2] =
-        [SecurityProviderType::VectorDll, SecurityProviderType::PythonScript];
+    pub const VARIANTS: [SecurityProviderType; 2] = [
+        SecurityProviderType::VectorDll,
+        SecurityProviderType::PythonScript,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -307,6 +309,11 @@ struct ScriptMessageSubscriber {
     id: u64,
     sender: SyncSender<CanMessage>,
     dropped_frames: Arc<AtomicU64>,
+}
+
+struct ScriptEnvVarSubscriber {
+    id: u64,
+    sender: Sender<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -841,12 +848,15 @@ pub struct SharedStats {
     pub console_logs: Mutex<Vec<ConsoleLogEntry>>,
     script_message_subscribers: Mutex<Vec<ScriptMessageSubscriber>>,
     next_script_message_subscriber_id: AtomicU64,
+    script_env_var_subscribers: Mutex<Vec<ScriptEnvVarSubscriber>>,
+    next_script_env_var_subscriber_id: AtomicU64,
     pub measurement_start: Mutex<Option<Instant>>,
     pub tx_list: Mutex<ChannelTxList>,
     pub lin_list: Mutex<ChannelLinList>,
     pub lin_modes: Mutex<[LinMode; 2]>,
     pub lin_active_tables: Mutex<[String; 2]>,
-    pub lin_signal_overrides: Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
+    pub lin_signal_overrides:
+        Mutex<std::collections::HashMap<u8, std::collections::HashMap<String, f64>>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub bus_stats: Mutex<crate::stats::BusStatsManager>,
     pub panel_runtime: PanelRuntimeState,
@@ -866,6 +876,61 @@ pub struct SharedStats {
 }
 
 impl SharedStats {
+    pub fn notify_env_var_changed(&self, name: &str) -> Result<(), String> {
+        let mut subscribers = self
+            .script_env_var_subscribers
+            .lock()
+            .map_err(|_| "Script Env Var subscriber lock is poisoned".to_string())?;
+        subscribers.retain(|subscriber| subscriber.sender.send(name.to_string()).is_ok());
+        drop(subscribers);
+        self.notify_view_data_changed();
+        Ok(())
+    }
+
+    pub fn reset_env_vars_on_restart(&self) {
+        let changed_names = match self.env_vars.lock() {
+            Ok(mut env_vars) => env_vars
+                .iter_mut()
+                .filter_map(|(name, var)| var.reset_if_enabled().then(|| name.clone()))
+                .collect::<Vec<_>>(),
+            Err(_) => {
+                self.set_error(Some("Env Var store lock is poisoned".to_string()));
+                return;
+            }
+        };
+        for name in changed_names {
+            if let Err(error) = self.notify_env_var_changed(&name) {
+                self.set_error(Some(error));
+            }
+        }
+    }
+
+    pub fn reset_all_env_vars_to_initial(&self) {
+        let changed_names = match self.env_vars.lock() {
+            Ok(mut env_vars) => env_vars
+                .iter_mut()
+                .filter_map(|(name, var)| {
+                    let changed = var.value != var.initial_value;
+                    if changed {
+                        var.value = var.initial_value.clone();
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => {
+                self.set_error(Some("Env Var store lock is poisoned".to_string()));
+                return;
+            }
+        };
+        for name in changed_names {
+            if let Err(error) = self.notify_env_var_changed(&name) {
+                self.set_error(Some(error));
+            }
+        }
+    }
+
     /// Registers the egui context once so background threads can request a
     /// coalesced repaint when live data changes.
     pub fn register_repaint_context(&self, ctx: egui::Context) {
@@ -915,7 +980,9 @@ impl SharedStats {
         } else {
             return Ok(());
         };
-        let mut dbc = guard.lock().map_err(|_| "DBC state lock is poisoned".to_string())?;
+        let mut dbc = guard
+            .lock()
+            .map_err(|_| "DBC state lock is poisoned".to_string())?;
         dbc.add_from_path(path)
             .map(|_| ())
             .map_err(|e| format!("Failed to load DBC into channel {channel}: {e}"))
@@ -954,12 +1021,7 @@ impl SharedStats {
             let message = frame
                 .error_detail
                 .as_ref()
-                .map(|err| {
-                    format!(
-                        "ECC: {}, {}, Position: {}",
-                        err.ecc, err.code, err.position
-                    )
-                })
+                .map(|err| format!("ECC: {}, {}, Position: {}", err.ecc, err.code, err.position))
                 .unwrap_or_else(|| "CAN Bus Error".to_string());
             self.push_console_log(ConsoleLogEntry {
                 timestamp_sec: frame.timestamp_sec,
@@ -1095,6 +1157,27 @@ impl SharedStats {
         Ok((id, dropped_frames))
     }
 
+    pub fn subscribe_script_env_vars(&self, sender: Sender<String>) -> Result<u64, String> {
+        let id = self
+            .next_script_env_var_subscriber_id
+            .fetch_add(1, Ordering::Relaxed);
+        let mut subscribers = self
+            .script_env_var_subscribers
+            .lock()
+            .map_err(|_| "Script Env Var subscriber lock is poisoned".to_string())?;
+        subscribers.push(ScriptEnvVarSubscriber { id, sender });
+        Ok(id)
+    }
+
+    pub fn unsubscribe_script_env_vars(&self, id: u64) -> Result<(), String> {
+        let mut subscribers = self
+            .script_env_var_subscribers
+            .lock()
+            .map_err(|_| "Script Env Var subscriber lock is poisoned".to_string())?;
+        subscribers.retain(|subscriber| subscriber.id != id);
+        Ok(())
+    }
+
     pub fn unsubscribe_script_messages(&self, id: u64) -> Result<(), String> {
         let mut subscribers = self
             .script_message_subscribers
@@ -1134,6 +1217,34 @@ impl SharedStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_resets_enabled_env_vars_and_notifies_only_changed_values() {
+        let stats = SharedStats::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        stats.subscribe_script_env_vars(sender).unwrap();
+        let mut reset = crate::panel::EnvVar::new(crate::panel::EnvVarType::Int(1));
+        reset.value = crate::panel::EnvVarType::Int(3);
+        let mut retained = crate::panel::EnvVar::new(crate::panel::EnvVarType::Int(4));
+        retained.value = crate::panel::EnvVarType::Int(8);
+        retained.reset_on_restart = false;
+        let mut unchanged = crate::panel::EnvVar::new(crate::panel::EnvVarType::Bool(true));
+        unchanged.value = crate::panel::EnvVarType::Bool(true);
+        {
+            let mut env_vars = stats.env_vars.lock().unwrap();
+            env_vars.insert("reset".to_string(), reset);
+            env_vars.insert("retained".to_string(), retained);
+            env_vars.insert("unchanged".to_string(), unchanged);
+        }
+
+        stats.reset_env_vars_on_restart();
+
+        let env_vars = stats.env_vars.lock().unwrap();
+        assert_eq!(env_vars["reset"].value, crate::panel::EnvVarType::Int(1));
+        assert_eq!(env_vars["retained"].value, crate::panel::EnvVarType::Int(8));
+        assert_eq!(receiver.try_recv().unwrap(), "reset");
+        assert!(receiver.try_recv().is_err());
+    }
 
     fn sample_service(request_hex: &str) -> UdsServiceEntry {
         UdsServiceEntry {
@@ -1377,11 +1488,9 @@ BO_ 291 TestMessage: 8 Node
 "#;
         let stats = SharedStats::default();
         *stats.dbc_can1.lock().unwrap() = DbcDatabase::from_text(DBC).unwrap();
-        stats.panel_runtime.bind_dbc_signal(
-            crate::panel::ChannelId(1),
-            291,
-            "Speed".to_string(),
-        );
+        stats
+            .panel_runtime
+            .bind_dbc_signal(crate::panel::ChannelId(1), 291, "Speed".to_string());
         let revision_before = stats.panel_runtime.revision();
         stats.clear_view_dirty();
 
@@ -1494,7 +1603,12 @@ BO_ 291 TestMessage: 8 Node
             },
         );
         assert_eq!(
-            channel.dtc_state.cdd_dtc_entries.get(&0x012313).unwrap().description,
+            channel
+                .dtc_state
+                .cdd_dtc_entries
+                .get(&0x012313)
+                .unwrap()
+                .description,
             "Oxygen sensor circuit open"
         );
         channel.dtc_state.cdd_dtc_entries.clear();

@@ -19,10 +19,14 @@ use crate::export::{export_trace_frames, ExportFormat};
 use crate::state::{parse_hex_bytes, UdsAddressing, WorkerCommand};
 use crate::uds_security::{PythonProvider, SeedKeyProvider};
 
+fn default_expected_positive() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 pub(super) struct UdsRunStepRequest {
     pub payload_hex: String,
-    #[serde(default)]
+    #[serde(default = "default_expected_positive")]
     pub expected_positive: bool,
     #[serde(default)]
     pub expected_nrc: Option<u8>,

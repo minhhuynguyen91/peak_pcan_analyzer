@@ -76,7 +76,8 @@ Built with `eframe`/`egui`, `tokio`, RustPython, and `autors-blf`.
 - 16 widget types: LED, Switch, Odometer, Numeric Display, Numeric Input, Slider, Button, Text Label, Text Input, Text Output, Gauge, Progress Bar, Enum ComboBox, Hex Display, Multi-State LED, and Group Box.
 - Bind widgets to DBC signals from CAN 1/CAN 2 (with searchable signal picker) or to workspace environment variables (Float, Int, Bool, String).
 - Interactive DBC-bound widgets encode physical values into a shadow payload seeded from live frames and transmit single-shot Classic CAN or CAN FD frames sized to the DBC message while preserving sibling signals.
-- Environment Variables editor shared across panels and saved with sessions.
+- Workspace Env Vars support typed initial values, optional Float/Int bounds, clamped HMI/Python writes, and selective **Reset on Restart** behavior.
+- Environment Variables editor is shared across panels, saved with sessions, and embedded with referenced panel variables in `.panel.json` exports.
 - Export and import panels as `.panel.json` files, with referenced environment variables embedded and ID/title collision handling on import.
 - A fresh workspace includes a demo panel, and a ready-to-import example is provided in `docs/examples/demo_panel.panel.json`.
 
@@ -142,6 +143,8 @@ Built-in CAN and ISO-TP functions include:
 - `request_isotp1(tx_id, rx_id, data, timeout_ms=1000)` and matching channel/FD variants
 - `sleep_ms(ms)`
 - `@bus.on_message(id, channel=None)` and `@bus.on_message("*")`
+- `@bus.on_env_var("NAME")` for queued Env Var change events (handler receives the name and value)
+- `get_env("NAME")` / `set_env("NAME", value)` for typed shared workspace variables; numeric writes respect configured bounds
 - `@bus.wait_for_message(id, timeout_ms, channel=None)`
 
 UDS Security Access globals include `uds_security_unlock1`, `uds_security_unlock2`, `unlock_security`, and `compute_seed_key_dll`.
@@ -274,7 +277,7 @@ python docs/tests/test_e2e_headless.py
 │   ├── CONTROL_API.md           # HTTP control API reference
 │   ├── PANEL_DESIGNER.md        # Panel Designer (HMI) user guide
 │   ├── examples/                # Importable example panel (.panel.json)
-│   ├── scripts/                 # Runnable Python automation examples
+│   ├── scripts/                 # Runnable Python automation examples, including Env Vars
 │   │   └── libs/                # Security and UDS helper modules
 │   └── tests/                   # Headless API client and end-to-end suite
 ├── tests/

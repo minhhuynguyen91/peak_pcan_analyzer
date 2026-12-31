@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -383,8 +383,18 @@ impl SessionConfig {
             lin2_bitrate: app.lin2_bitrate,
             lin1_mode: app.stats.lin_modes.lock().map(|g| g[0]).unwrap_or_default(),
             lin2_mode: app.stats.lin_modes.lock().map(|g| g[1]).unwrap_or_default(),
-            lin1_active_table: app.stats.lin_active_tables.lock().map(|g| g[0].clone()).unwrap_or_default(),
-            lin2_active_table: app.stats.lin_active_tables.lock().map(|g| g[1].clone()).unwrap_or_default(),
+            lin1_active_table: app
+                .stats
+                .lin_active_tables
+                .lock()
+                .map(|g| g[0].clone())
+                .unwrap_or_default(),
+            lin2_active_table: app
+                .stats
+                .lin_active_tables
+                .lock()
+                .map(|g| g[1].clone())
+                .unwrap_or_default(),
             dbc_can1_path: ui_guard.dbc_can1.loaded_file_paths.first().cloned(),
             dbc_can2_path: ui_guard.dbc_can2.loaded_file_paths.first().cloned(),
             cdd_can1_path: diagnostics
@@ -781,8 +791,28 @@ impl SessionConfig {
         app.stats.set_max_trace_frames(max_trace_frames);
 
         // Restore persisted environment variables into the live store.
-        if let Ok(mut guard) = app.stats.env_vars.lock() {
-            *guard = self.env_vars;
+        let mut env_vars = app
+            .stats
+            .env_vars
+            .lock()
+            .map_err(|_| "Env Var store lock is poisoned".to_string())?;
+        let changed_names = env_vars
+            .keys()
+            .chain(self.env_vars.keys())
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .filter(|name| {
+                env_vars.get(name).map(|var| &var.value)
+                    != self.env_vars.get(name).map(|var| &var.value)
+            })
+            .collect::<Vec<_>>();
+        *env_vars = self.env_vars;
+        drop(env_vars);
+        for name in changed_names {
+            app.stats
+                .notify_env_var_changed(&name)
+                .map_err(|error| format!("Failed to notify Env Var change: {error}"))?;
         }
 
         // Restore panels and their per-window state. Legacy sessions may omit
@@ -1177,8 +1207,14 @@ mod tests {
         assert_eq!(loaded.uds_addressing_can2, cfg.uds_addressing_can2);
         assert_eq!(loaded.tester_present_can1, cfg.tester_present_can1);
         assert_eq!(loaded.tester_present_can2, cfg.tester_present_can2);
-        assert_eq!(loaded.custom_cdd_services_can1, cfg.custom_cdd_services_can1);
-        assert_eq!(loaded.custom_cdd_services_can2, cfg.custom_cdd_services_can2);
+        assert_eq!(
+            loaded.custom_cdd_services_can1,
+            cfg.custom_cdd_services_can1
+        );
+        assert_eq!(
+            loaded.custom_cdd_services_can2,
+            cfg.custom_cdd_services_can2
+        );
         assert_eq!(loaded.custom_pdu_can1, cfg.custom_pdu_can1);
         assert_eq!(loaded.custom_pdu_can2, cfg.custom_pdu_can2);
         assert_eq!(loaded.seed_key_dll_path_can1, cfg.seed_key_dll_path_can1);
@@ -1293,7 +1329,10 @@ mod tests {
         assert_eq!(loaded.uds_test_queue_can1, expected_queue1);
         assert_eq!(loaded.uds_test_results_can1, vec![expected_result]);
         assert_eq!(loaded.uds_test_queue_can2, expected_queue2);
-        assert_eq!(loaded.seed_key_dll_path_can1, Some(PathBuf::from("/tmp/SeedKey.dll")));
+        assert_eq!(
+            loaded.seed_key_dll_path_can1,
+            Some(PathBuf::from("/tmp/SeedKey.dll"))
+        );
         assert!(loaded.tester_present_can1.enabled);
         assert_eq!(loaded.tester_present_can1.interval_ms, 2_000);
     }
@@ -1367,7 +1406,10 @@ mod tests {
         assert_eq!(script_state.scripts[1].name, "script_1.py");
         assert_eq!(script_state.scripts[1].code, "print('unsaved script')");
         assert!(!script_state.scripts[1].enabled);
-        assert_eq!(script_state.scripts[1].last_status, "Running unsaved script");
+        assert_eq!(
+            script_state.scripts[1].last_status,
+            "Running unsaved script"
+        );
         assert!(script_state.scripts[1].is_running);
         assert!(script_state.show_help_window);
 
@@ -1399,11 +1441,9 @@ mod tests {
             assert_eq!(restored_script.scripts.len(), 2);
             assert_eq!(restored_script.active_idx, 1);
             assert_eq!(restored_script.scripts[1].code, "print('unsaved script')");
-            assert!(
-                !restored_script.scripts[1]
-                    .enabled
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            );
+            assert!(!restored_script.scripts[1]
+                .enabled
+                .load(std::sync::atomic::Ordering::Relaxed));
             assert!(!restored_script.scripts[1]
                 .is_running
                 .load(std::sync::atomic::Ordering::Relaxed));
@@ -1656,18 +1696,17 @@ mod tests {
                 design_mode: true,
             },
         ];
-        cfg.env_vars.insert(
-            "rpm".to_string(),
-            crate::panel::EnvVar {
-                value: crate::panel::EnvVarType::Int(1200),
-                metadata: crate::panel::EnvVarMetadata {
-                    min: 0.0,
-                    max: 9000.0,
-                    initial: crate::panel::EnvVarType::Int(0),
-                    unit: "rpm".to_string(),
-                },
-            },
-        );
+        let mut rpm = crate::panel::EnvVar::new(crate::panel::EnvVarType::Int(1200));
+        rpm.initial_value = crate::panel::EnvVarType::Int(0);
+        rpm.min_value = Some(crate::panel::EnvVarBound::Int(0));
+        rpm.max_value = Some(crate::panel::EnvVarBound::Int(9000));
+        rpm.metadata = crate::panel::EnvVarMetadata {
+            min: 0.0,
+            max: 9000.0,
+            initial: crate::panel::EnvVarType::Int(0),
+            unit: "rpm".to_string(),
+        };
+        cfg.env_vars.insert("rpm".to_string(), rpm);
 
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: SessionConfig = serde_json::from_str(&json).unwrap();

@@ -150,7 +150,10 @@ Source**:
     **single-shot frame** on that channel, using CAN FD framing when the
     message is larger than 8 bytes.
 - Environment variable bindings update the variable in place while preserving
-  its type (Float/Int/Bool/String).
+  its type (Float/Int/Bool/String). Numeric updates are clamped to the bound
+  variable's optional `min_value`/`max_value`.
+- Slider and Gauge Min/Max default to the bound Env Var's bounds when left in
+  **Auto** mode; explicit widget limits override those defaults.
 - Text Input / Text Output widgets use the text read/write path (`Text Output`
   shows prefix + text + suffix; `Text Input` edits the string value of an
   environment variable), while all other widgets read and write numeric
@@ -162,14 +165,46 @@ Open **Env Vars** from the main toolbar or from the Design Mode toolbar of a
 panel.
 
 - Add a variable by entering a **Name**, choosing a type (**Float**, **Int**,
-  **Bool**, **String**), and an initial value; click **+ Add**.
-- Edit values inline (`DragValue` for numbers, checkbox for Bool, text field for
-  String) and click **Delete** to remove a variable.
+  **Bool**, **String**), and an **Initial** value. Float/Int variables can also
+  have optional **Min** and **Max** bounds; the editor validates
+  `Min <= Initial <= Max`. New variables default to **Reset on Restart**.
+- Edit the current and initial values inline, configure numeric bounds and
+  **Reset on Restart**, and use **Reset** or **Reset All to Initial** to reset
+  values immediately. Click **Delete** to remove a variable.
+- Slider, Numeric Input, Switch, Button, and other interactive numeric
+  bindings clamp writes to the Env Var's bounds. Slider and Gauge limits inherit
+  the bound variable's Min/Max in Auto mode.
 - Variables are global to the workspace and shared by all panels.
 - They are persisted in saved sessions, and variables referenced by a panel are
   embedded in that panel's `.panel.json` export.
+- `initial_value`, `min_value`, `max_value`, and `reset_on_restart` are saved
+  in sessions and `.panel.json` exports. Older files are accepted; absent
+  `reset_on_restart` defaults to true, and the legacy `metadata.initial`,
+  `metadata.min`, and `metadata.max` fields are migrated.
 - The `Bool` parser accepts `1`, `true`, `yes`, `on` (case-insensitive) as
-  true; anything else is false. Invalid numeric input falls back to `0`.
+  true; anything else is false. Invalid Float/Int initial or bound input is
+  rejected by the editor.
+
+Python scripts share the same thread-safe workspace variables:
+
+```python
+set_env("target_speed", 42.5)
+print(get_env("target_speed"))
+
+@bus.on_env_var("target_speed")
+def target_speed_changed(name, value):
+    print(name, "changed to", value)
+
+def main_loop():
+    pass
+```
+
+`get_env(name)` returns a typed Python value (or `None` when missing).
+`set_env(name, value)` creates or updates a variable; numeric values are
+clamped to its configured bounds. `@bus.on_env_var(name)` queues notifications
+for `main_loop()`, including changes made by a restart reset. On run/simulation
+restart, variables with **Reset on Restart** enabled return to
+`initial_value`; unchecked variables retain their current values.
 
 ## Panel export format
 
@@ -203,6 +238,10 @@ panel.
   "referenced_env_vars": {
     "ignition": {
       "value": { "Bool": true },
+      "initial_value": { "Bool": false },
+      "min_value": null,
+      "max_value": null,
+      "reset_on_restart": true,
       "metadata": {
         "min": 0.0,
         "max": 1.0,
@@ -215,7 +254,8 @@ panel.
 ```
 
 - `referenced_env_vars` contains only the variables actually bound by widgets
-  in that panel (looked up by name at export time).
+  in that panel (looked up by name at export time), including the current and
+  initial values, typed optional bounds, and restart policy.
 - `DataBinding` and `WidgetKind` are serde externally-tagged enums; unit
   variants such as `DataBinding::None` serialize as the string `"None"`.
 - `ChannelId` serializes as its numeric value (`1` = CAN 1, `2` = CAN 2).

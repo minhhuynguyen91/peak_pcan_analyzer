@@ -96,15 +96,21 @@ impl SimulationBackend for VirtualCanBackend {
             .state
             .lock()
             .map_err(|_| "Virtual simulation state lock is poisoned".to_string())?;
+        let mut started = false;
         if !state.sim_running {
             state.sim_running = true;
             state.started_at = Some(Instant::now());
             state.tx_frames = 0;
             state.rx_frames = 0;
+            started = true;
             self.stats.reset_counters();
             self.stats
                 .is_running
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(state);
+        if started {
+            self.stats.reset_env_vars_on_restart();
         }
         Ok(())
     }

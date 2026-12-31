@@ -1,4 +1,4 @@
-use crate::dbc::{DbcDatabase, EditableDbcSignal, pack_signal_bits};
+use crate::dbc::{pack_signal_bits, DbcDatabase, EditableDbcSignal};
 use crate::panel::{
     ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType, PanelDefinition,
     PanelWidget,
@@ -86,7 +86,10 @@ impl std::fmt::Debug for PanelRuntimeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PanelRuntimeState")
             .field("dbc_signal_values", &self.dbc_signal_values.lock().unwrap())
-            .field("tx_shadow_payloads", &self.tx_shadow_payloads.lock().unwrap())
+            .field(
+                "tx_shadow_payloads",
+                &self.tx_shadow_payloads.lock().unwrap(),
+            )
             .field("revision", &self.revision.load(Ordering::Relaxed))
             .finish()
     }
@@ -98,11 +101,7 @@ impl PanelRuntimeState {
     /// - `DataBinding::EnvVar` resolves from `env_vars`.
     /// - `DataBinding::DbcSignal` resolves from the latest cached decoded
     ///   physical value (updated on frame ingestion).
-    pub fn read_binding_value(
-        &self,
-        binding: &DataBinding,
-        env_vars: &EnvVarStore,
-    ) -> Option<f64> {
+    pub fn read_binding_value(&self, binding: &DataBinding, env_vars: &EnvVarStore) -> Option<f64> {
         match binding {
             DataBinding::None => None,
             DataBinding::EnvVar { name } => env_vars.get(name).and_then(|var| match &var.value {
@@ -115,15 +114,11 @@ impl PanelRuntimeState {
                 channel,
                 message_id,
                 signal_name,
-            } => self
-                .dbc_signal_values
-                .lock()
-                .ok()
-                .and_then(|cache| {
-                    cache
-                        .get(&(*channel, *message_id))
-                        .and_then(|values| values.get(signal_name).copied())
-                }),
+            } => self.dbc_signal_values.lock().ok().and_then(|cache| {
+                cache
+                    .get(&(*channel, *message_id))
+                    .and_then(|values| values.get(signal_name).copied())
+            }),
         }
     }
 
@@ -164,21 +159,22 @@ impl PanelRuntimeState {
         binding: &DataBinding,
         text: String,
         env_vars: &mut EnvVarStore,
-    ) {
+    ) -> bool {
         if let DataBinding::EnvVar { name } = binding {
             if name.is_empty() {
-                return;
+                return false;
             }
             if let Some(var) = env_vars.get_mut(name) {
+                let previous = var.value.clone();
                 match &var.value {
                     EnvVarType::Float(_) => {
                         if let Ok(v) = text.trim().parse::<f64>() {
-                            var.value = EnvVarType::Float(v);
+                            var.set_numeric_value(v);
                         }
                     }
                     EnvVarType::Int(_) => {
                         if let Ok(v) = text.trim().parse::<i64>() {
-                            var.value = EnvVarType::Int(v);
+                            var.set_numeric_value(v as f64);
                         }
                     }
                     EnvVarType::Bool(_) => {
@@ -191,19 +187,13 @@ impl PanelRuntimeState {
                         var.value = EnvVarType::String(text);
                     }
                 }
+                return var.value != previous;
             } else {
-                env_vars.insert(
-                    name.clone(),
-                    EnvVar {
-                        value: EnvVarType::String(text.clone()),
-                        metadata: EnvVarMetadata {
-                            initial: EnvVarType::String(text),
-                            ..Default::default()
-                        },
-                    },
-                );
+                env_vars.insert(name.clone(), EnvVar::new(EnvVarType::String(text)));
+                return true;
             }
         }
+        false
     }
 
     /// Writes `value` to a `DataBinding`.
@@ -220,17 +210,16 @@ impl PanelRuntimeState {
         env_vars: &mut EnvVarStore,
         dbc_databases: &[(ChannelId, &DbcDatabase)],
         tx_sender: &mpsc::UnboundedSender<WorkerCommand>,
-    ) {
+    ) -> bool {
         match binding {
-            DataBinding::None => {}
+            DataBinding::None => false,
             DataBinding::EnvVar { name } => {
                 if let Some(var) = env_vars.get_mut(name) {
-                    var.value = match &var.value {
-                        EnvVarType::Float(_) => EnvVarType::Float(value),
-                        EnvVarType::Int(_) => EnvVarType::Int(value as i64),
-                        EnvVarType::Bool(_) => EnvVarType::Bool(value != 0.0),
-                        EnvVarType::String(_) => EnvVarType::String(value.to_string()),
-                    };
+                    let previous = var.value.clone();
+                    var.set_numeric_value(value);
+                    var.value != previous
+                } else {
+                    false
                 }
             }
             DataBinding::DbcSignal {
@@ -248,7 +237,7 @@ impl PanelRuntimeState {
                     .find(|(c, _)| *c == channel_id)
                     .map(|(_, d)| *d);
                 let Some(dbc) = dbc else {
-                    return;
+                    return false;
                 };
 
                 let mut found: Option<(EditableDbcSignal, bool)> = None;
@@ -262,7 +251,7 @@ impl PanelRuntimeState {
                 }
 
                 let Some((sig, is_extended)) = found else {
-                    return;
+                    return false;
                 };
 
                 // Encode the physical value into raw DBC bits.
@@ -283,7 +272,13 @@ impl PanelRuntimeState {
                 let payload = payloads
                     .entry((channel_id, message_id))
                     .or_insert([0u8; 64]);
-                pack_signal_bits(payload, sig.start_bit, sig.length, sig.is_big_endian, raw_u64);
+                pack_signal_bits(
+                    payload,
+                    sig.start_bit,
+                    sig.length,
+                    sig.is_big_endian,
+                    raw_u64,
+                );
                 let frame_data = payload[..message_len].to_vec();
                 drop(payloads);
 
@@ -295,6 +290,7 @@ impl PanelRuntimeState {
                     brs: is_fd,
                     data: frame_data,
                 });
+                false
             }
         }
     }
@@ -593,9 +589,7 @@ impl PanelRuntimeState {
                         let (numeric, text) = match &var.value {
                             EnvVarType::Float(v) => (*v, v.to_string()),
                             EnvVarType::Int(v) => (*v as f64, v.to_string()),
-                            EnvVarType::Bool(v) => {
-                                (if *v { 1.0 } else { 0.0 }, v.to_string())
-                            }
+                            EnvVarType::Bool(v) => (if *v { 1.0 } else { 0.0 }, v.to_string()),
                             EnvVarType::String(s) => (0.0, s.clone()),
                         };
                         (numeric, text)
@@ -659,10 +653,7 @@ BO_ 291 TestMessage: 8 Node
         let mut env_vars: EnvVarStore = HashMap::new();
         env_vars.insert(
             "rpm".to_string(),
-            crate::panel::EnvVar {
-                value: EnvVarType::Float(3000.0),
-                metadata: crate::panel::EnvVarMetadata::default(),
-            },
+            crate::panel::EnvVar::new(EnvVarType::Float(3000.0)),
         );
 
         let value = runtime.read_binding_value(
@@ -682,7 +673,10 @@ BO_ 291 TestMessage: 8 Node
         assert_eq!(int_value, None);
 
         // None binding and missing env var yield None.
-        assert_eq!(runtime.read_binding_value(&DataBinding::None, &env_vars), None);
+        assert_eq!(
+            runtime.read_binding_value(&DataBinding::None, &env_vars),
+            None
+        );
         assert_eq!(
             runtime.read_binding_value(
                 &DataBinding::EnvVar {
@@ -700,10 +694,7 @@ BO_ 291 TestMessage: 8 Node
         let mut env_vars: EnvVarStore = HashMap::new();
         env_vars.insert(
             "target".to_string(),
-            crate::panel::EnvVar {
-                value: EnvVarType::Float(0.0),
-                metadata: crate::panel::EnvVarMetadata::default(),
-            },
+            crate::panel::EnvVar::new(EnvVarType::Float(0.0)),
         );
 
         runtime.write_binding_value(
@@ -717,6 +708,37 @@ BO_ 291 TestMessage: 8 Node
         );
 
         assert_eq!(env_vars["target"].value, EnvVarType::Float(123.5));
+    }
+
+    #[test]
+    fn env_binding_writes_clamp_to_configured_bounds_and_report_changes() {
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars = HashMap::new();
+        let mut target = EnvVar::new(EnvVarType::Float(0.0));
+        target.min_value = Some(crate::panel::EnvVarBound::Float(-1.0));
+        target.max_value = Some(crate::panel::EnvVarBound::Float(2.0));
+        env_vars.insert("target".to_string(), target);
+        let tx = mpsc::unbounded_channel().0;
+
+        assert!(runtime.write_binding_value(
+            &DataBinding::EnvVar {
+                name: "target".to_string(),
+            },
+            5.0,
+            &mut env_vars,
+            &[],
+            &tx,
+        ));
+        assert_eq!(env_vars["target"].value, EnvVarType::Float(2.0));
+        assert!(!runtime.write_binding_value(
+            &DataBinding::EnvVar {
+                name: "target".to_string(),
+            },
+            5.0,
+            &mut env_vars,
+            &[],
+            &tx,
+        ));
     }
 
     #[test]
@@ -758,9 +780,7 @@ BO_ 291 TestMessage: 8 Node
             &tx,
         );
 
-        let cmd = rx
-            .try_recv()
-            .expect("a CAN frame should be dispatched");
+        let cmd = rx.try_recv().expect("a CAN frame should be dispatched");
         let WorkerCommand::SendCustomFrame {
             channel,
             id,
@@ -816,7 +836,13 @@ BO_ 291 TestMessage: 8 Node
         let first = rx.try_recv().expect("first frame");
         let _ = first;
         let second = rx.try_recv().expect("second frame");
-        let WorkerCommand::SendCustomFrame { id, is_extended, data, .. } = second else {
+        let WorkerCommand::SendCustomFrame {
+            id,
+            is_extended,
+            data,
+            ..
+        } = second
+        else {
             panic!("expected a custom frame");
         };
         let decoded = dbc.decode_signal_values(id, is_extended, &data).unwrap();
@@ -827,13 +853,7 @@ BO_ 291 TestMessage: 8 Node
     }
 
     fn env_var(value: EnvVarType) -> EnvVar {
-        EnvVar {
-            value: value.clone(),
-            metadata: EnvVarMetadata {
-                initial: value,
-                ..Default::default()
-            },
-        }
+        EnvVar::new(value)
     }
 
     #[test]
@@ -844,7 +864,10 @@ BO_ 291 TestMessage: 8 Node
         env_vars.insert("float".to_string(), env_var(EnvVarType::Float(2.5)));
         env_vars.insert("int".to_string(), env_var(EnvVarType::Int(7)));
         env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(true)));
-        env_vars.insert("string".to_string(), env_var(EnvVarType::String("hello".into())));
+        env_vars.insert(
+            "string".to_string(),
+            env_var(EnvVarType::String("hello".into())),
+        );
 
         let text = |name: &str, env: &EnvVarStore| {
             runtime.read_binding_text(
@@ -883,7 +906,10 @@ BO_ 291 TestMessage: 8 Node
         env_vars.insert("float".to_string(), env_var(EnvVarType::Float(1.0)));
         env_vars.insert("int".to_string(), env_var(EnvVarType::Int(1)));
         env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(false)));
-        env_vars.insert("string".to_string(), env_var(EnvVarType::String("old".into())));
+        env_vars.insert(
+            "string".to_string(),
+            env_var(EnvVarType::String("old".into())),
+        );
 
         runtime.write_binding_text(
             &DataBinding::EnvVar {
@@ -900,16 +926,12 @@ BO_ 291 TestMessage: 8 Node
             &mut env_vars,
         );
         runtime.write_binding_text(
-            &DataBinding::EnvVar {
-                name: "int".into(),
-            },
+            &DataBinding::EnvVar { name: "int".into() },
             "9".into(),
             &mut env_vars,
         );
         runtime.write_binding_text(
-            &DataBinding::EnvVar {
-                name: "int".into(),
-            },
+            &DataBinding::EnvVar { name: "int".into() },
             "bad".into(),
             &mut env_vars,
         );
@@ -947,7 +969,10 @@ BO_ 291 TestMessage: 8 Node
         assert_eq!(env_vars["int"].value, EnvVarType::Int(9));
         assert_eq!(env_vars["bool"].value, EnvVarType::Bool(true));
         assert_eq!(env_vars["string"].value, EnvVarType::String("new".into()));
-        assert_eq!(env_vars["fresh"].value, EnvVarType::String("created".into()));
+        assert_eq!(
+            env_vars["fresh"].value,
+            EnvVarType::String("created".into())
+        );
         assert_eq!(env_vars.len(), 5);
 
         runtime.write_binding_text(
@@ -960,9 +985,7 @@ BO_ 291 TestMessage: 8 Node
         assert_eq!(env_vars["bool"].value, EnvVarType::Bool(false));
 
         runtime.write_binding_text(
-            &DataBinding::EnvVar {
-                name: "int".into(),
-            },
+            &DataBinding::EnvVar { name: "int".into() },
             "10".into(),
             &mut env_vars,
         );
@@ -976,7 +999,10 @@ BO_ 291 TestMessage: 8 Node
         env_vars.insert("float".to_string(), env_var(EnvVarType::Float(1.0)));
         env_vars.insert("int".to_string(), env_var(EnvVarType::Int(1)));
         env_vars.insert("bool".to_string(), env_var(EnvVarType::Bool(false)));
-        env_vars.insert("string".to_string(), env_var(EnvVarType::String("old".into())));
+        env_vars.insert(
+            "string".to_string(),
+            env_var(EnvVarType::String("old".into())),
+        );
         let tx = mpsc::unbounded_channel().0;
 
         for (name, value) in [
@@ -1085,12 +1111,17 @@ BO_ 291 TestMessage: 8 Node
             &tx,
         );
 
-        let WorkerCommand::SendCustomFrame { data, is_fd, brs, .. } =
-            rx.try_recv().expect("frame queued")
+        let WorkerCommand::SendCustomFrame {
+            data, is_fd, brs, ..
+        } = rx.try_recv().expect("frame queued")
         else {
             panic!("expected a custom frame");
         };
-        assert_eq!(data.len(), 8, "classic frame must match the DBC message size");
+        assert_eq!(
+            data.len(),
+            8,
+            "classic frame must match the DBC message size"
+        );
         assert!(!is_fd);
         assert!(!brs);
     }
@@ -1121,8 +1152,9 @@ BO_ 256 TestFd: 16 Node
             &tx,
         );
 
-        let WorkerCommand::SendCustomFrame { data, is_fd, brs, .. } =
-            rx.try_recv().expect("frame queued")
+        let WorkerCommand::SendCustomFrame {
+            data, is_fd, brs, ..
+        } = rx.try_recv().expect("frame queued")
         else {
             panic!("expected a custom frame");
         };
@@ -1154,8 +1186,12 @@ BO_ 256 TestFd: 16 Node
             &tx,
         );
 
-        let WorkerCommand::SendCustomFrame { id, is_extended, data, .. } =
-            rx.try_recv().expect("frame queued")
+        let WorkerCommand::SendCustomFrame {
+            id,
+            is_extended,
+            data,
+            ..
+        } = rx.try_recv().expect("frame queued")
         else {
             panic!("expected a custom frame");
         };
@@ -1164,7 +1200,10 @@ BO_ 256 TestFd: 16 Node
         let speed = decoded.iter().find(|s| s.name == "Speed").unwrap();
         let other = decoded.iter().find(|s| s.name == "Other").unwrap();
         assert_eq!(speed.numeric_value, 64.0);
-        assert_eq!(other.numeric_value, 100.0, "sibling signal must survive panel write");
+        assert_eq!(
+            other.numeric_value, 100.0,
+            "sibling signal must survive panel write"
+        );
     }
 
     fn panel_widget(id: u64, binding: DataBinding) -> crate::panel::PanelWidget {
@@ -1293,17 +1332,11 @@ BO_ 256 TestFd: 16 Node
         let mut env_vars: EnvVarStore = HashMap::new();
         env_vars.insert(
             "rpm".to_string(),
-            crate::panel::EnvVar {
-                value: EnvVarType::Float(3000.0),
-                metadata: crate::panel::EnvVarMetadata::default(),
-            },
+            crate::panel::EnvVar::new(EnvVarType::Float(3000.0)),
         );
         env_vars.insert(
             "label".to_string(),
-            crate::panel::EnvVar {
-                value: EnvVarType::String("drive".to_string()),
-                metadata: crate::panel::EnvVarMetadata::default(),
-            },
+            crate::panel::EnvVar::new(EnvVarType::String("drive".to_string())),
         );
         let panel = panel_definition(
             1,

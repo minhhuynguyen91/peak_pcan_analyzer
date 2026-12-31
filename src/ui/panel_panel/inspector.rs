@@ -1,6 +1,22 @@
 use crate::panel::{ChannelId, DataBinding, PanelWidget, WidgetKind};
 use eframe::egui;
 
+fn optional_range_field(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>) -> bool {
+    let mut changed = false;
+    ui.label(label);
+    let mut automatic = value.is_none();
+    if ui.checkbox(&mut automatic, "Auto").changed() {
+        *value = if automatic { None } else { Some(0.0) };
+        changed = true;
+    }
+    if let Some(value) = value {
+        if ui.add(egui::DragValue::new(value).speed(0.1)).changed() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn lookup_message_signals(
     dbc: &crate::dbc::DbcDatabase,
     message_id: u32,
@@ -368,10 +384,7 @@ pub fn render_inspector(
                     }
                     ui.horizontal(|ui| {
                         ui.label("Digits");
-                        if ui
-                            .add(egui::DragValue::new(digits).range(1..=10))
-                            .changed()
-                        {
+                        if ui.add(egui::DragValue::new(digits).range(1..=10)).changed() {
                             changed = true;
                         }
                         ui.label("Decimals");
@@ -459,14 +472,8 @@ pub fn render_inspector(
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Min");
-                        if ui.add(egui::DragValue::new(min).speed(0.1)).changed() {
-                            changed = true;
-                        }
-                        ui.label("Max");
-                        if ui.add(egui::DragValue::new(max).speed(0.1)).changed() {
-                            changed = true;
-                        }
+                        changed |= optional_range_field(ui, "Min", min);
+                        changed |= optional_range_field(ui, "Max", max);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Orientation");
@@ -491,10 +498,7 @@ pub fn render_inspector(
                                 }
                                 if ui
                                     .selectable_label(
-                                        matches!(
-                                            orientation,
-                                            crate::panel::Orientation::Vertical
-                                        ),
+                                        matches!(orientation, crate::panel::Orientation::Vertical),
                                         "Vertical",
                                     )
                                     .clicked()
@@ -516,7 +520,10 @@ pub fn render_inspector(
                     }
                     ui.horizontal(|ui| {
                         ui.label("Press value");
-                        if ui.add(egui::DragValue::new(press_value).speed(0.1)).changed() {
+                        if ui
+                            .add(egui::DragValue::new(press_value).speed(0.1))
+                            .changed()
+                        {
                             changed = true;
                         }
                         ui.label("Release value");
@@ -560,14 +567,8 @@ pub fn render_inspector(
                         changed = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Min");
-                        if ui.add(egui::DragValue::new(min).speed(0.1)).changed() {
-                            changed = true;
-                        }
-                        ui.label("Max");
-                        if ui.add(egui::DragValue::new(max).speed(0.1)).changed() {
-                            changed = true;
-                        }
+                        changed |= optional_range_field(ui, "Min", min);
+                        changed |= optional_range_field(ui, "Max", max);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Warn threshold");
@@ -657,10 +658,7 @@ pub fn render_inspector(
                                 }
                                 if ui
                                     .selectable_label(
-                                        matches!(
-                                            orientation,
-                                            crate::panel::Orientation::Vertical
-                                        ),
+                                        matches!(orientation, crate::panel::Orientation::Vertical),
                                         "Vertical",
                                     )
                                     .clicked()
@@ -692,9 +690,8 @@ pub fn render_inspector(
                             changed = true;
                         }
                         if let Some(wc) = warn_color {
-                            let mut c = egui::Color32::from_rgba_unmultiplied(
-                                wc[0], wc[1], wc[2], wc[3],
-                            );
+                            let mut c =
+                                egui::Color32::from_rgba_unmultiplied(wc[0], wc[1], wc[2], wc[3]);
                             if ui.color_edit_button_srgba(&mut c).changed() {
                                 wc[0] = c.r();
                                 wc[1] = c.g();

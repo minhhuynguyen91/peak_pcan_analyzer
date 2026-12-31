@@ -10,8 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc as std_mpsc,
-    Arc, Mutex,
+    mpsc as std_mpsc, Arc, Mutex,
 };
 use std::thread;
 use std::time::Duration;
@@ -28,14 +27,14 @@ use vm::{
 use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop, MessageFilter};
 use isotp::ISOTP_DEFAULT_RX_TIMEOUT_MS;
 pub(crate) use isotp::{
-    receive_uds_payload, receive_isotp_payload, request_isotp_payload, send_uds_payload,
-    send_isotp_payload,
+    receive_isotp_payload, receive_uds_payload, request_isotp_payload, send_isotp_payload,
+    send_uds_payload,
 };
 
-use crate::panel::{EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
+use crate::panel::{EnvVar, EnvVarStore, EnvVarType};
 use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats, WorkerCommand};
 use crate::uds_security::{
-    perform_security_access, PythonProvider, KeyGenRequest, SecurityAccessOutcome, SecurityError,
+    perform_security_access, KeyGenRequest, PythonProvider, SecurityAccessOutcome, SecurityError,
     SeedKeyProvider, VectorDllProvider,
 };
 
@@ -133,6 +132,8 @@ impl ScriptEntry {
                 let scope = vm.new_scope_with_builtins();
                 let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
                     Rc::new(RefCell::new(Vec::new()));
+                let env_var_callbacks: Rc<RefCell<Vec<(String, PyObjectRef)>>> =
+                    Rc::new(RefCell::new(Vec::new()));
                 let cyclic_tasks: Rc<RefCell<Vec<bus::CyclicTxTask>>> =
                     Rc::new(RefCell::new(Vec::new()));
 
@@ -151,6 +152,7 @@ impl ScriptEntry {
                     vm,
                     &scope,
                     &callbacks,
+                    &env_var_callbacks,
                     &cyclic_tasks,
                     &stats,
                     &stop_flag,
@@ -177,6 +179,7 @@ impl ScriptEntry {
                         run_message_listener_loop(
                             vm,
                             &callbacks,
+                            &env_var_callbacks,
                             &cyclic_tasks,
                             &message_class,
                             main_loop.as_ref(),
@@ -315,18 +318,19 @@ fn register_can_globals(
         let stats = Arc::clone(stats);
         let cancel = Arc::clone(stop_flag);
         let callback_active = Arc::clone(callback_active);
-        let f = move |id: u32, signal: String, value: f64, vm: &VirtualMachine| -> vm::PyResult<()> {
-            ensure_tx_allowed(&callback_active, &cancel, vm)?;
-            let mut overrides = stats
-                .lin_signal_overrides
-                .lock()
-                .map_err(|_| vm.new_runtime_error("lock poisoned".to_string()))?;
-            overrides
-                .entry((id as u8) & 0x3F)
-                .or_default()
-                .insert(signal, value);
-            Ok(())
-        };
+        let f =
+            move |id: u32, signal: String, value: f64, vm: &VirtualMachine| -> vm::PyResult<()> {
+                ensure_tx_allowed(&callback_active, &cancel, vm)?;
+                let mut overrides = stats
+                    .lin_signal_overrides
+                    .lock()
+                    .map_err(|_| vm.new_runtime_error("lock poisoned".to_string()))?;
+                overrides
+                    .entry((id as u8) & 0x3F)
+                    .or_default()
+                    .insert(signal, value);
+                Ok(())
+            };
         scope
             .globals
             .set_item(name, vm.new_function(name, f).into(), vm)
@@ -418,8 +422,7 @@ fn register_can_globals(
               vm: &VirtualMachine|
               -> vm::PyResult<Vec<u8>> {
             ensure_tx_allowed(&callback_active, &cancel, vm)?;
-            let timeout =
-                parse_optional_timeout_ms(timeout_ms, ISOTP_DEFAULT_RX_TIMEOUT_MS, vm)?;
+            let timeout = parse_optional_timeout_ms(timeout_ms, ISOTP_DEFAULT_RX_TIMEOUT_MS, vm)?;
             let payload = extract_byte_list(&data_list, vm)?;
             request_isotp_payload(
                 &tx,
@@ -455,30 +458,43 @@ fn register_can_globals(
     // Environment variable built-ins: get_env / set_env.
     {
         let env_store = Arc::clone(&stats.env_vars);
-        let get_env = move |name: String, vm: &VirtualMachine| -> vm::PyResult<Option<PyObjectRef>> {
-            let guard = env_store
-                .lock()
-                .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
-            match guard.get(&name) {
-                Some(var) => Ok(Some(env_var_to_pyobj(vm, &var.value)?)),
-                None => Ok(None),
-            }
-        };
+        let get_env =
+            move |name: String, vm: &VirtualMachine| -> vm::PyResult<Option<PyObjectRef>> {
+                let guard = env_store
+                    .lock()
+                    .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
+                match guard.get(&name) {
+                    Some(var) => Ok(Some(env_var_to_pyobj(vm, &var.value)?)),
+                    None => Ok(None),
+                }
+            };
         scope
             .globals
             .set_item("get_env", vm.new_function("get_env", get_env).into(), vm)
             .unwrap();
 
         let env_store = Arc::clone(&stats.env_vars);
-        let set_env = move |name: String, value: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<()> {
-            let ev = env_var_type_from_pyobj(vm, &value)?;
-            let metadata = EnvVarMetadata::default();
-            let mut guard = env_store
-                .lock()
-                .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
-            guard.insert(name, EnvVar { value: ev, metadata });
-            Ok(())
-        };
+        let env_stats = Arc::clone(stats);
+        let set_env =
+            move |name: String, value: PyObjectRef, vm: &VirtualMachine| -> vm::PyResult<()> {
+                let value = env_var_type_from_pyobj(vm, &value)?;
+                let mut guard = env_store
+                    .lock()
+                    .map_err(|_| vm.new_runtime_error("env store lock is poisoned".to_string()))?;
+                let changed = if let Some(var) = guard.get_mut(&name) {
+                    var.set_value_preserving_type(value)
+                } else {
+                    guard.insert(name.clone(), EnvVar::new(value.clone()));
+                    true
+                };
+                drop(guard);
+                if changed {
+                    env_stats
+                        .notify_env_var_changed(&name)
+                        .map_err(|error| vm.new_runtime_error(error))?;
+                }
+                Ok(())
+            };
         scope
             .globals
             .set_item("set_env", vm.new_function("set_env", set_env).into(), vm)
@@ -496,17 +512,23 @@ fn env_var_type_from_pyobj(vm: &VirtualMachine, obj: &PyObjectRef) -> vm::PyResu
     let type_name = obj.class().name();
     match &*type_name {
         "bool" => Ok(EnvVarType::Bool(obj.clone().try_into_value::<bool>(vm)?)),
-        "str" => Ok(EnvVarType::String(obj.clone().try_into_value::<String>(vm)?)),
-        "int" => Ok(EnvVarType::Int(obj.clone().try_into_value::<i64>(vm)?)),
-        "float" => Ok(EnvVarType::Float(obj.clone().try_into_value::<f64>(vm)?)),
-        _ => Err(vm.new_type_error(
-            "env value must be bool, str, int, or float".to_string(),
+        "str" => Ok(EnvVarType::String(
+            obj.clone().try_into_value::<String>(vm)?,
         )),
+        "int" => Ok(EnvVarType::Int(obj.clone().try_into_value::<i64>(vm)?)),
+        "float" => {
+            let value = obj.clone().try_into_value::<f64>(vm)?;
+            if !value.is_finite() {
+                return Err(vm.new_value_error("Env Var Float values must be finite".to_string()));
+            }
+            Ok(EnvVarType::Float(value))
+        }
+        _ => Err(vm.new_type_error("env value must be bool, str, int, or float".to_string())),
     }
 }
 
 /// Convert an `EnvVarType` into a Python object.
-fn env_var_to_pyobj(vm: &VirtualMachine, val: &EnvVarType) -> vm::PyResult<PyObjectRef> {
+pub(super) fn env_var_to_pyobj(vm: &VirtualMachine, val: &EnvVarType) -> vm::PyResult<PyObjectRef> {
     Ok(match val {
         EnvVarType::Float(f) => vm.ctx.new_float(*f).into(),
         EnvVarType::Int(i) => vm.ctx.new_int(*i).into(),
@@ -593,12 +615,12 @@ fn register_locked_security_function(
     scope: &Scope,
     name: &'static str,
     func: impl Fn(
-        u32,
-        OptionalArg<PyObjectRef>,
-        OptionalArg<PyObjectRef>,
-        &VirtualMachine,
-    ) -> PyResult<Vec<u8>>
-    + 'static,
+            u32,
+            OptionalArg<PyObjectRef>,
+            OptionalArg<PyObjectRef>,
+            &VirtualMachine,
+        ) -> PyResult<Vec<u8>>
+        + 'static,
 ) {
     scope
         .globals
@@ -611,13 +633,13 @@ fn register_locked_security_function5(
     scope: &Scope,
     name: &'static str,
     func: impl Fn(
-        u8,
-        u32,
-        OptionalArg<PyObjectRef>,
-        OptionalArg<PyObjectRef>,
-        &VirtualMachine,
-    ) -> PyResult<Vec<u8>>
-    + 'static,
+            u8,
+            u32,
+            OptionalArg<PyObjectRef>,
+            OptionalArg<PyObjectRef>,
+            &VirtualMachine,
+        ) -> PyResult<Vec<u8>>
+        + 'static,
 ) {
     scope
         .globals
@@ -635,7 +657,8 @@ fn make_unlock(
     OptionalArg<PyObjectRef>,
     OptionalArg<PyObjectRef>,
     &VirtualMachine,
-) -> PyResult<Vec<u8>> + 'static {
+) -> PyResult<Vec<u8>>
+       + 'static {
     let cmd_tx = cmd_tx.clone();
     let stats = Arc::clone(stats);
     move |level: u32,
@@ -652,7 +675,16 @@ fn make_unlock(
             OptionalArg::Missing => String::new(),
             OptionalArg::Present(obj) => obj.str(vm)?.to_string(),
         };
-        run_unlock(channel, level, dll_path, variant, &cmd_tx, &stats, &script_ctrl, vm)
+        run_unlock(
+            channel,
+            level,
+            dll_path,
+            variant,
+            &cmd_tx,
+            &stats,
+            &script_ctrl,
+            vm,
+        )
     }
 }
 
@@ -666,7 +698,8 @@ fn make_unlock_channel(
     OptionalArg<PyObjectRef>,
     OptionalArg<PyObjectRef>,
     &VirtualMachine,
-) -> PyResult<Vec<u8>> + 'static {
+) -> PyResult<Vec<u8>>
+       + 'static {
     let cmd_tx = cmd_tx.clone();
     let stats = Arc::clone(stats);
     move |channel: u8,
@@ -684,7 +717,16 @@ fn make_unlock_channel(
             OptionalArg::Missing => String::new(),
             OptionalArg::Present(obj) => obj.str(vm)?.to_string(),
         };
-        run_unlock(channel, level, dll_path, variant, &cmd_tx, &stats, &script_ctrl, vm)
+        run_unlock(
+            channel,
+            level,
+            dll_path,
+            variant,
+            &cmd_tx,
+            &stats,
+            &script_ctrl,
+            vm,
+        )
     }
 }
 
@@ -712,9 +754,9 @@ fn run_unlock(
         drop(diag);
 
         let provider: Box<dyn SeedKeyProvider> = match &dll_path {
-            Some(path) => Box::new(
-                VectorDllProvider::new(PathBuf::from(path)).map_err(|e| e.to_string())?,
-            ),
+            Some(path) => {
+                Box::new(VectorDllProvider::new(PathBuf::from(path)).map_err(|e| e.to_string())?)
+            }
             None => Box::new(PythonProvider::new(Arc::clone(script_ctrl))),
         };
 
@@ -738,15 +780,7 @@ fn run_unlock(
         };
         let mut recv = |timeout: Duration| -> Result<Vec<u8>, SecurityError> {
             receive_uds_payload(
-                cmd_tx,
-                stats,
-                &cancel,
-                channel,
-                is_fd,
-                tx_id,
-                rx_id,
-                &msg_rx,
-                timeout,
+                cmd_tx, stats, &cancel, channel, is_fd, tx_id, rx_id, &msg_rx, timeout,
             )
             .map_err(|e| SecurityError::Transport(e))
         };
@@ -884,7 +918,11 @@ pub struct ScriptController {
 impl Default for ScriptController {
     fn default() -> Self {
         Self {
-            scripts: vec![ScriptEntry::new("gateway_test.py", None, DEFAULT_SCRIPT_CODE)],
+            scripts: vec![ScriptEntry::new(
+                "gateway_test.py",
+                None,
+                DEFAULT_SCRIPT_CODE,
+            )],
             active_idx: 0,
             next_untitled_idx: 1,
             show_window: false,
@@ -911,7 +949,8 @@ impl ScriptController {
     pub fn add_new_script(&mut self) -> usize {
         let name = format!("script_{}.py", self.next_untitled_idx);
         self.next_untitled_idx += 1;
-        self.scripts.push(ScriptEntry::new(name, None, "# New CAN Python Script\n"));
+        self.scripts
+            .push(ScriptEntry::new(name, None, "# New CAN Python Script\n"));
         self.active_idx = self.scripts.len() - 1;
         self.active_idx
     }
@@ -1001,7 +1040,11 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
 "#,
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Finished successfully");
     }
@@ -1026,7 +1069,11 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
 
         let script = ScriptEntry::new("main.py", Some(script_path.clone()), code);
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
         wait_for_status(&script, "Finished successfully");
 
         fs::remove_dir_all(directory).unwrap();
@@ -1040,7 +1087,11 @@ assert can_utils.unpack_u32(b"\x12\x34\x56\x78", "big") == 0x12345678
             "import unavailable_helper\n",
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Import help:");
         let status = script.last_status.lock().unwrap().clone();
@@ -1067,7 +1118,11 @@ def handle_message(message):
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Listening for CAN messages");
         stats
@@ -1110,7 +1165,11 @@ def handle_any_message(message):
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Listening for CAN messages");
         stats
@@ -1187,7 +1246,11 @@ assert on_wait == 1
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         let publisher_stats = Arc::clone(&stats);
         let stop_pub = Arc::new(AtomicBool::new(false));
@@ -1230,7 +1293,11 @@ assert on_invalid_id == -1
 "#,
         );
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::new(SharedStats::default()), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Finished successfully");
     }
@@ -1247,7 +1314,11 @@ print("line two")
         );
         let stats = Arc::new(SharedStats::default());
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        script.start(cmd_tx, Arc::clone(&stats), Arc::new(std::sync::Mutex::new(ScriptController::default())));
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
 
         wait_for_status(&script, "Finished successfully");
         let logs = stats.console_logs.lock().unwrap();
@@ -1314,8 +1385,14 @@ def tx_fd():
         }
 
         assert!(classic_frames.len() >= 2);
-        assert_eq!(classic_frames[0], (1, 0x123, false, false, vec![0x02, 0x02]));
-        assert_eq!(classic_frames[1], (1, 0x123, false, false, vec![0x03, 0x02]));
+        assert_eq!(
+            classic_frames[0],
+            (1, 0x123, false, false, vec![0x02, 0x02])
+        );
+        assert_eq!(
+            classic_frames[1],
+            (1, 0x123, false, false, vec![0x03, 0x02])
+        );
 
         assert!(!fd_frames.is_empty());
         assert_eq!(fd_frames[0], (2, 0x18DAF110, true, true, vec![0xAA; 12]));
@@ -1385,5 +1462,84 @@ assert get_env("Missing") is None
         );
         assert_eq!(guard["Temp"].value, EnvVarType::Float(42.5));
         assert!(!guard.contains_key("Missing"));
+    }
+
+    #[test]
+    fn env_var_decorator_receives_changes_and_python_writes_are_clamped() {
+        let stats = Arc::new(SharedStats::default());
+        let mut bounded = EnvVar::new(EnvVarType::Int(1));
+        bounded.min_value = Some(crate::panel::EnvVarBound::Int(0));
+        bounded.max_value = Some(crate::panel::EnvVarBound::Int(5));
+        stats
+            .env_vars
+            .lock()
+            .unwrap()
+            .insert("bounded".to_string(), bounded);
+        stats
+            .env_vars
+            .lock()
+            .unwrap()
+            .insert("trigger".to_string(), EnvVar::new(EnvVarType::Int(0)));
+
+        let script = ScriptEntry::new(
+            "env_listener.py",
+            None,
+            r#"
+set_env("bounded", 99)
+assert get_env("bounded") == 5
+
+@bus.on_env_var("trigger")
+def on_trigger(name, value):
+    set_env("observed", value)
+
+def main_loop():
+    pass
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let listening_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < listening_deadline {
+            if script
+                .last_status
+                .lock()
+                .is_ok_and(|status| status.contains("Listening"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            script.last_status.lock().unwrap().contains("Listening"),
+            "Env Var listener did not start"
+        );
+
+        {
+            let mut env_vars = stats.env_vars.lock().unwrap();
+            env_vars.get_mut("trigger").unwrap().value = EnvVarType::Int(7);
+        }
+        stats.notify_env_var_changed("trigger").unwrap();
+
+        let event_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < event_deadline {
+            if stats.env_vars.lock().unwrap().contains_key("observed") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        script.stop();
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < stop_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let env_vars = stats.env_vars.lock().unwrap();
+        assert_eq!(env_vars["bounded"].value, EnvVarType::Int(5));
+        assert_eq!(env_vars["observed"].value, EnvVarType::Int(7));
     }
 }

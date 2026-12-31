@@ -3,20 +3,15 @@ use axum::Json;
 use serde::Deserialize;
 
 use super::{ApiError, ControlApiState};
-use crate::panel::{EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
+use crate::panel::{EnvVar, EnvVarStore, EnvVarType};
 
 #[derive(Deserialize)]
 pub(super) struct SetEnvRequest {
     pub(super) value: serde_json::Value,
 }
 
-pub(super) async fn get_env(
-    State(state): State<ControlApiState>,
-) -> Json<EnvVarStore> {
-    let guard = state
-        .env_vars
-        .lock()
-        .expect("env store lock is poisoned");
+pub(super) async fn get_env(State(state): State<ControlApiState>) -> Json<EnvVarStore> {
+    let guard = state.env_vars.lock().expect("env store lock is poisoned");
     Json(guard.clone())
 }
 
@@ -26,16 +21,26 @@ pub(super) async fn set_env(
     Json(payload): Json<SetEnvRequest>,
 ) -> Result<Json<EnvVar>, ApiError> {
     let value = json_value_to_env_var(&payload.value)?;
-    let metadata = EnvVarMetadata::default();
-    let var = EnvVar {
-        value,
-        metadata,
-    };
     let mut guard = state
         .env_vars
         .lock()
         .map_err(|_| ApiError::internal("env store lock is poisoned"))?;
-    guard.insert(name.clone(), var.clone());
+    let (var, changed) = if let Some(var) = guard.get_mut(&name) {
+        let changed = var.set_value_preserving_type(value);
+        (var.clone(), changed)
+    } else {
+        let var = EnvVar::new(value);
+        guard.insert(name.clone(), var.clone());
+        (var, true)
+    };
+    drop(guard);
+    if changed {
+        state
+            .backend
+            .stats()
+            .notify_env_var_changed(&name)
+            .map_err(ApiError::internal)?;
+    }
     Ok(Json(var))
 }
 

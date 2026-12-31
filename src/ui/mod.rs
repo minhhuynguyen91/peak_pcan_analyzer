@@ -23,12 +23,16 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
-use crate::panel::{DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind};
+use crate::panel::{
+    DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind,
+};
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 use panel_panel::{render_panel_popups, PanelEditorTransientState};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum PlotStyle {
     #[default]
     Linear,
@@ -88,8 +92,7 @@ pub(crate) struct GraphWindowState {
     /// full rebuild so enum labels refresh.
     pub collected_dbc_generation: (u64, u64),
     /// Cached message -> selected series index built when `signals` change.
-    pub collected_message_groups:
-        Option<HashMap<(u8, u32, bool), MessageSignalGroup>>,
+    pub collected_message_groups: Option<HashMap<(u8, u32, bool), MessageSignalGroup>>,
     /// Cached scaled points/axes for the current series version.
     pub scaled_cache: Option<GraphScaledCache>,
 }
@@ -293,13 +296,14 @@ mod tests {
         }
 
         app.close_panel(design_id);
-        assert!(!app
-            .panel_windows
-            .get(&design_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_open);
+        assert!(
+            !app.panel_windows
+                .get(&design_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_open
+        );
 
         app.remove_panel(preview_id);
         assert_eq!(app.panels.len(), 2);
@@ -338,10 +342,7 @@ mod tests {
             },
             &HashMap::from([(
                 "mode".to_string(),
-                crate::panel::EnvVar {
-                    value: crate::panel::EnvVarType::String("auto".to_string()),
-                    metadata: crate::panel::EnvVarMetadata::default(),
-                },
+                crate::panel::EnvVar::new(crate::panel::EnvVarType::String("auto".to_string())),
             )]),
         );
         let envelope_path = temp_panel_path("envelope");
@@ -391,13 +392,14 @@ mod tests {
         assert_eq!(legacy_id, 3);
         assert_eq!(app.active_panel_idx, 2);
         assert_eq!(app.panels[2].lock().unwrap().title, "Legacy");
-        assert!(app
-            .panel_windows
-            .get(&legacy_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_open);
+        assert!(
+            app.panel_windows
+                .get(&legacy_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_open
+        );
 
         let invalid_path = temp_panel_path("invalid");
         std::fs::write(&invalid_path, "{ not json").unwrap();
@@ -443,6 +445,10 @@ pub struct PcanProFdApp {
     pub(crate) new_env_var_name: String,
     pub(crate) new_env_var_type: usize,
     pub(crate) new_env_var_value: String,
+    pub(crate) new_env_var_min: String,
+    pub(crate) new_env_var_max: String,
+    pub(crate) new_env_var_reset_on_restart: bool,
+    pub(crate) new_env_var_error: String,
 }
 
 impl PcanProFdApp {
@@ -535,6 +541,10 @@ impl PcanProFdApp {
             new_env_var_name: String::new(),
             new_env_var_type: 0,
             new_env_var_value: "0".to_string(),
+            new_env_var_min: String::new(),
+            new_env_var_max: String::new(),
+            new_env_var_reset_on_restart: true,
+            new_env_var_error: String::new(),
         }
     }
 
@@ -569,8 +579,7 @@ impl PcanProFdApp {
     /// Remove a panel and its window state, keeping `active_panel_idx` valid.
     pub fn remove_panel(&mut self, panel_id: u64) {
         self.stats.panel_runtime.release_panel_bindings(panel_id);
-        self.panels
-            .retain(|p| p.lock().unwrap().id != panel_id);
+        self.panels.retain(|p| p.lock().unwrap().id != panel_id);
         self.panel_windows.remove(&panel_id);
         self.panel_editor_transient.remove(&panel_id);
         if self.active_panel_idx >= self.panels.len() {
@@ -582,19 +591,32 @@ impl PcanProFdApp {
     /// opening it in Run Mode (`is_open = true, design_mode = false`).
     pub fn import_panel_from_path(&mut self, path: &std::path::Path) -> Option<u64> {
         let contents = std::fs::read_to_string(path).ok()?;
-        let export: PanelExportFile = serde_json::from_str(&contents).or_else(|_| {
-            serde_json::from_str::<PanelDefinition>(&contents).map(|panel| PanelExportFile {
-                format_version: 1,
-                panel,
-                referenced_env_vars: Default::default(),
+        let export: PanelExportFile = serde_json::from_str(&contents)
+            .or_else(|_| {
+                serde_json::from_str::<PanelDefinition>(&contents).map(|panel| PanelExportFile {
+                    format_version: 1,
+                    panel,
+                    referenced_env_vars: Default::default(),
+                })
             })
-        })
-        .ok()?;
+            .ok()?;
         let env_vars = self.stats.env_vars.clone();
         let Ok(mut env_guard) = env_vars.lock() else {
             return None;
         };
+        let imported_env_names = export
+            .referenced_env_vars
+            .keys()
+            .filter(|name| !env_guard.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
         let new_id = export.into_workspace(&mut self.panels, &mut env_guard);
+        drop(env_guard);
+        for name in imported_env_names {
+            if let Err(error) = self.stats.notify_env_var_changed(&name) {
+                self.stats.set_error(Some(error));
+            }
+        }
         self.active_panel_idx = self
             .panels
             .iter()
@@ -680,7 +702,8 @@ impl eframe::App for PcanProFdApp {
                 msg_names.entry(key).or_insert(value);
             }
             let mut bus_stats = self.stats.bus_stats.lock().unwrap();
-            self.bus_stats_window.show(ctx, &mut bus_stats, &msg_names, self.dark_mode);
+            self.bus_stats_window
+                .show(ctx, &mut bus_stats, &msg_names, self.dark_mode);
         }
     }
 }

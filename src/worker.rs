@@ -657,6 +657,7 @@ send_fd_frame(
                     }
 
                     if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
+                        stats.reset_env_vars_on_restart();
                         stats.is_running.store(true, Ordering::Relaxed);
                     } else {
                         lin_manager = None;
@@ -1198,6 +1199,7 @@ mod unix_automotive {
                     match get_adapter() {
                         Ok(adapter) => {
                             stats.reset_counters();
+                            stats.reset_env_vars_on_restart();
                             stats.is_running.store(true, Ordering::Relaxed);
                             active_channels = [can1_enabled, can2_enabled];
                             tester_present_schedules = [None, None];

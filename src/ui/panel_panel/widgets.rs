@@ -42,6 +42,7 @@ pub fn render_widget(
     rect: Rect,
     widget: &PanelWidget,
     current_val: f64,
+    env_range: Option<(Option<f64>, Option<f64>)>,
     dark_mode: bool,
     edit_mode: bool,
 ) -> Option<f64> {
@@ -125,18 +126,26 @@ pub fn render_widget(
             max,
             orientation,
             label,
-        } => render_slider(
-            ui,
-            rect,
-            current_val,
-            *min,
-            *max,
-            *orientation,
-            label,
-            base_id,
-            dark_mode,
-            edit_mode,
-        ),
+        } => {
+            let min = (*min)
+                .or_else(|| env_range.and_then(|(min, _)| min))
+                .unwrap_or(0.0);
+            let max = (*max)
+                .or_else(|| env_range.and_then(|(_, max)| max))
+                .unwrap_or(100.0);
+            render_slider(
+                ui,
+                rect,
+                current_val,
+                min,
+                max,
+                *orientation,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+            )
+        }
         WidgetKind::Button {
             press_value,
             release_value,
@@ -165,7 +174,13 @@ pub fn render_widget(
             label,
         } => {
             let painter = ui.painter();
-            render_gauge(painter, rect, current_val, *min, *max, *warn_threshold, *danger_threshold, *major_ticks, unit, label, dark_mode);
+            let min = (*min)
+                .or_else(|| env_range.and_then(|(min, _)| min))
+                .unwrap_or(0.0);
+            let max = (*max)
+                .or_else(|| env_range.and_then(|(_, max)| max))
+                .unwrap_or(100.0);
+            render_gauge(painter, rect, current_val, min, max, *warn_threshold, *danger_threshold, *major_ticks, unit, label, dark_mode);
             None
         }
         WidgetKind::ProgressBar {

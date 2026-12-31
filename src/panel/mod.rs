@@ -30,7 +30,11 @@ impl PanelExportFile {
                 }
             }
         }
-        Self { format_version: 1, panel: panel.clone(), referenced_env_vars }
+        Self {
+            format_version: 1,
+            panel: panel.clone(),
+            referenced_env_vars,
+        }
     }
 
     pub fn into_workspace(
@@ -49,7 +53,12 @@ impl PanelExportFile {
             .iter()
             .flat_map(|p| {
                 let guard = p.lock().unwrap();
-                guard.widgets.iter().map(|w| w.id).collect::<Vec<_>>().into_iter()
+                guard
+                    .widgets
+                    .iter()
+                    .map(|w| w.id)
+                    .collect::<Vec<_>>()
+                    .into_iter()
             })
             .max()
             .unwrap_or(0)
@@ -74,7 +83,6 @@ impl PanelExportFile {
         new_id
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -152,8 +160,8 @@ mod tests {
                 size: [120.0, 30.0],
                 binding: DataBinding::None,
                 kind: WidgetKind::Slider {
-                    min: 0.0,
-                    max: 100.0,
+                    min: None,
+                    max: None,
                     orientation: Orientation::Horizontal,
                     label: "Slider".to_string(),
                 },
@@ -185,8 +193,8 @@ mod tests {
                 size: [140.0, 140.0],
                 binding: DataBinding::None,
                 kind: WidgetKind::Gauge {
-                    min: 0.0,
-                    max: 100.0,
+                    min: None,
+                    max: None,
                     warn_threshold: Some(70.0),
                     danger_threshold: Some(90.0),
                     major_ticks: 5,
@@ -217,7 +225,16 @@ mod tests {
                 size: [160.0, 36.0],
                 binding: DataBinding::None,
                 kind: WidgetKind::EnumComboBox {
-                    options: vec![EnumOption { value: 0, label: "Off".to_string() }, EnumOption { value: 1, label: "On".to_string() }],
+                    options: vec![
+                        EnumOption {
+                            value: 0,
+                            label: "Off".to_string(),
+                        },
+                        EnumOption {
+                            value: 1,
+                            label: "On".to_string(),
+                        },
+                    ],
                     label: "Mode".to_string(),
                     send_on_change: true,
                 },
@@ -240,7 +257,11 @@ mod tests {
                 size: [60.0, 60.0],
                 binding: DataBinding::None,
                 kind: WidgetKind::MultiStateLed {
-                    states: vec![LedStateRule { value: 0, color: [0, 255, 0, 255], label: "OK".to_string() }],
+                    states: vec![LedStateRule {
+                        value: 0,
+                        color: [0, 255, 0, 255],
+                        label: "OK".to_string(),
+                    }],
                     default_color: [128, 128, 128, 255],
                     label: "State".to_string(),
                 },
@@ -303,13 +324,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         fn env_var(value: EnvVarType) -> EnvVar {
-            EnvVar {
-                value: value.clone(),
-                metadata: EnvVarMetadata {
-                    initial: value,
-                    ..Default::default()
-                },
-            }
+            EnvVar::new(value)
         }
 
         fn widget(id: u64, binding: DataBinding) -> PanelWidget {
@@ -448,10 +463,8 @@ mod tests {
                 grid_size: 16.0,
                 widgets: vec![widget(20, DataBinding::None)],
             };
-            let mut existing_panels = vec![
-                Arc::new(Mutex::new(first)),
-                Arc::new(Mutex::new(second)),
-            ];
+            let mut existing_panels =
+                vec![Arc::new(Mutex::new(first)), Arc::new(Mutex::new(second))];
             let mut existing_env = EnvVarStore::new();
             let exported = PanelDefinition {
                 id: 50,
@@ -559,10 +572,316 @@ pub struct EnvVarMetadata {
 }
 
 /// A single environment variable with its current value and metadata.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EnvVar {
     pub value: EnvVarType,
     pub metadata: EnvVarMetadata,
+    #[serde(default)]
+    pub initial_value: EnvVarType,
+    #[serde(default)]
+    pub min_value: Option<EnvVarBound>,
+    #[serde(default)]
+    pub max_value: Option<EnvVarBound>,
+    #[serde(default = "default_reset_on_restart")]
+    pub reset_on_restart: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum EnvVarBound {
+    Float(f64),
+    Int(i64),
+}
+
+#[derive(Deserialize)]
+struct EnvVarSerde {
+    value: EnvVarType,
+    #[serde(default)]
+    metadata: Option<EnvVarMetadata>,
+    #[serde(default)]
+    initial_value: Option<EnvVarType>,
+    #[serde(default)]
+    min_value: Option<EnvVarBound>,
+    #[serde(default)]
+    max_value: Option<EnvVarBound>,
+    #[serde(default = "default_reset_on_restart")]
+    reset_on_restart: bool,
+}
+
+impl<'de> Deserialize<'de> for EnvVar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = EnvVarSerde::deserialize(deserializer)?;
+        let metadata = raw.metadata.unwrap_or_default();
+        let initial_value = raw.initial_value.unwrap_or_else(|| {
+            if env_var_types_match(&raw.value, &metadata.initial) {
+                metadata.initial.clone()
+            } else {
+                raw.value.clone()
+            }
+        });
+        let (legacy_min, legacy_max) = match &raw.value {
+            EnvVarType::Float(_) if metadata.min != 0.0 || metadata.max != 0.0 => (
+                Some(EnvVarBound::Float(metadata.min)),
+                Some(EnvVarBound::Float(metadata.max)),
+            ),
+            EnvVarType::Int(_) if metadata.min != 0.0 || metadata.max != 0.0 => (
+                Some(EnvVarBound::Int(metadata.min as i64)),
+                Some(EnvVarBound::Int(metadata.max as i64)),
+            ),
+            _ => (None, None),
+        };
+        Ok(Self {
+            value: raw.value,
+            metadata,
+            initial_value,
+            min_value: raw.min_value.or(legacy_min),
+            max_value: raw.max_value.or(legacy_max),
+            reset_on_restart: raw.reset_on_restart,
+        })
+    }
+}
+
+fn env_var_types_match(left: &EnvVarType, right: &EnvVarType) -> bool {
+    matches!(
+        (left, right),
+        (EnvVarType::Float(_), EnvVarType::Float(_))
+            | (EnvVarType::Int(_), EnvVarType::Int(_))
+            | (EnvVarType::Bool(_), EnvVarType::Bool(_))
+            | (EnvVarType::String(_), EnvVarType::String(_))
+    )
+}
+
+fn default_reset_on_restart() -> bool {
+    true
+}
+
+fn clamp_bounds(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
+    match (min, max) {
+        (Some(min), Some(max)) if min.is_finite() && max.is_finite() && min <= max => {
+            value.clamp(min, max)
+        }
+        (Some(min), _) if min.is_finite() => value.max(min),
+        (_, Some(max)) if max.is_finite() => value.min(max),
+        _ => value,
+    }
+}
+
+impl EnvVar {
+    pub fn new(value: EnvVarType) -> Self {
+        Self {
+            value: value.clone(),
+            metadata: EnvVarMetadata {
+                initial: value.clone(),
+                ..Default::default()
+            },
+            initial_value: value,
+            min_value: None,
+            max_value: None,
+            reset_on_restart: true,
+        }
+    }
+
+    pub fn clamp_value(&self, value: f64) -> f64 {
+        let min = match (&self.value, &self.min_value) {
+            (EnvVarType::Float(_), Some(EnvVarBound::Float(v))) => Some(*v),
+            (EnvVarType::Int(_), Some(EnvVarBound::Int(v))) => Some(*v as f64),
+            _ => None,
+        };
+        let max = match (&self.value, &self.max_value) {
+            (EnvVarType::Float(_), Some(EnvVarBound::Float(v))) => Some(*v),
+            (EnvVarType::Int(_), Some(EnvVarBound::Int(v))) => Some(*v as f64),
+            _ => None,
+        };
+        clamp_bounds(value, min, max)
+    }
+
+    pub fn clamp_typed_value(&self, value: EnvVarType) -> EnvVarType {
+        match value {
+            EnvVarType::Float(v) => {
+                let min = match &self.min_value {
+                    Some(EnvVarBound::Float(bound)) => Some(*bound),
+                    _ => None,
+                };
+                let max = match &self.max_value {
+                    Some(EnvVarBound::Float(bound)) => Some(*bound),
+                    _ => None,
+                };
+                EnvVarType::Float(clamp_bounds(v, min, max))
+            }
+            EnvVarType::Int(v) => {
+                let min = match &self.min_value {
+                    Some(EnvVarBound::Int(bound)) => Some(*bound as f64),
+                    _ => None,
+                };
+                let max = match &self.max_value {
+                    Some(EnvVarBound::Int(bound)) => Some(*bound as f64),
+                    _ => None,
+                };
+                EnvVarType::Int(clamp_bounds(v as f64, min, max) as i64)
+            }
+            other => other,
+        }
+    }
+
+    pub fn set_numeric_value(&mut self, value: f64) {
+        let clamped = self.clamp_value(value);
+        self.value = match self.value {
+            EnvVarType::Float(_) => EnvVarType::Float(clamped),
+            EnvVarType::Int(_) => EnvVarType::Int(clamped as i64),
+            EnvVarType::Bool(_) => EnvVarType::Bool(clamped != 0.0),
+            EnvVarType::String(_) => EnvVarType::String(clamped.to_string()),
+        };
+    }
+
+    pub fn set_value_preserving_type(&mut self, value: EnvVarType) -> bool {
+        let previous = self.value.clone();
+        match (&self.value, value) {
+            (EnvVarType::Float(_), EnvVarType::Float(value)) => self.set_numeric_value(value),
+            (EnvVarType::Float(_), EnvVarType::Int(value)) => self.set_numeric_value(value as f64),
+            (EnvVarType::Float(_), EnvVarType::Bool(value)) => {
+                self.set_numeric_value(if value { 1.0 } else { 0.0 })
+            }
+            (EnvVarType::Int(_), EnvVarType::Float(value)) => self.set_numeric_value(value),
+            (EnvVarType::Int(_), EnvVarType::Int(value)) => self.set_numeric_value(value as f64),
+            (EnvVarType::Int(_), EnvVarType::Bool(value)) => {
+                self.set_numeric_value(if value { 1.0 } else { 0.0 })
+            }
+            (EnvVarType::Bool(_), EnvVarType::Bool(value)) => self.value = EnvVarType::Bool(value),
+            (EnvVarType::Bool(_), EnvVarType::Float(value)) => {
+                self.value = EnvVarType::Bool(value != 0.0)
+            }
+            (EnvVarType::Bool(_), EnvVarType::Int(value)) => {
+                self.value = EnvVarType::Bool(value != 0)
+            }
+            (EnvVarType::String(_), EnvVarType::String(value)) => {
+                self.value = EnvVarType::String(value)
+            }
+            (EnvVarType::String(_), other) => {
+                self.value = EnvVarType::String(match other {
+                    EnvVarType::Float(value) => value.to_string(),
+                    EnvVarType::Int(value) => value.to_string(),
+                    EnvVarType::Bool(value) => value.to_string(),
+                    EnvVarType::String(value) => value,
+                })
+            }
+            (EnvVarType::Bool(_), EnvVarType::String(value)) => {
+                self.value = EnvVarType::Bool(matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ))
+            }
+            (EnvVarType::Float(_), EnvVarType::String(value)) => {
+                if let Ok(value) = value.trim().parse::<f64>() {
+                    self.set_numeric_value(value);
+                }
+            }
+            (EnvVarType::Int(_), EnvVarType::String(value)) => {
+                if let Ok(value) = value.trim().parse::<i64>() {
+                    self.set_numeric_value(value as f64);
+                }
+            }
+        }
+        self.value != previous
+    }
+
+    pub fn has_valid_bounds(&self) -> bool {
+        match &self.initial_value {
+            EnvVarType::Float(initial) => {
+                initial.is_finite()
+                    && self.min_value.as_ref().is_none_or(|bound| match bound {
+                        EnvVarBound::Float(min) => min.is_finite() && min <= initial,
+                        _ => false,
+                    })
+                    && self.max_value.as_ref().is_none_or(|bound| match bound {
+                        EnvVarBound::Float(max) => max.is_finite() && initial <= max,
+                        _ => false,
+                    })
+            }
+            EnvVarType::Int(initial) => {
+                self.min_value.as_ref().is_none_or(|bound| match bound {
+                    EnvVarBound::Int(min) => min <= initial,
+                    _ => false,
+                }) && self.max_value.as_ref().is_none_or(|bound| match bound {
+                    EnvVarBound::Int(max) => initial <= max,
+                    _ => false,
+                })
+            }
+            EnvVarType::Bool(_) | EnvVarType::String(_) => {
+                self.min_value.is_none() && self.max_value.is_none()
+            }
+        }
+    }
+
+    pub fn reset_if_enabled(&mut self) -> bool {
+        if !self.reset_on_restart || self.value == self.initial_value {
+            return false;
+        }
+        self.value = self.initial_value.clone();
+        true
+    }
+}
+
+#[cfg(test)]
+mod env_var_tests {
+    use super::*;
+
+    #[test]
+    fn clamps_typed_numeric_values_and_resets_only_when_enabled() {
+        let mut float = EnvVar::new(EnvVarType::Float(2.0));
+        float.initial_value = EnvVarType::Float(2.0);
+        float.min_value = Some(EnvVarBound::Float(0.0));
+        float.max_value = Some(EnvVarBound::Float(5.0));
+        assert_eq!(float.clamp_value(-1.0), 0.0);
+        assert_eq!(
+            float.clamp_typed_value(EnvVarType::Float(8.0)),
+            EnvVarType::Float(5.0)
+        );
+        float.value = EnvVarType::Float(4.0);
+        assert!(float.reset_if_enabled());
+        assert_eq!(float.value, EnvVarType::Float(2.0));
+        assert!(!float.reset_if_enabled());
+
+        let mut int = EnvVar::new(EnvVarType::Int(1));
+        int.min_value = Some(EnvVarBound::Int(-2));
+        int.max_value = Some(EnvVarBound::Int(3));
+        assert_eq!(
+            int.clamp_typed_value(EnvVarType::Int(9)),
+            EnvVarType::Int(3)
+        );
+        assert!(int.has_valid_bounds());
+        int.initial_value = EnvVarType::Int(4);
+        assert!(!int.has_valid_bounds());
+        int.value = EnvVarType::Int(2);
+        int.reset_on_restart = false;
+        assert!(!int.reset_if_enabled());
+        assert_eq!(int.value, EnvVarType::Int(2));
+    }
+
+    #[test]
+    fn legacy_env_var_json_migrates_initial_value_and_bounds() {
+        let legacy = r#"{
+            "value": {"Int": 25},
+            "metadata": {
+                "min": 0.0,
+                "max": 100.0,
+                "initial": {"Int": 10},
+                "unit": "rpm"
+            }
+        }"#;
+        let var: EnvVar = serde_json::from_str(legacy).unwrap();
+        assert_eq!(var.initial_value, EnvVarType::Int(10));
+        assert_eq!(var.min_value, Some(EnvVarBound::Int(0)));
+        assert_eq!(var.max_value, Some(EnvVarBound::Int(100)));
+        assert!(var.reset_on_restart);
+
+        let serialized = serde_json::to_value(&var).unwrap();
+        assert_eq!(serialized["initial_value"]["Int"], 10);
+        assert_eq!(serialized["min_value"]["Int"], 0);
+        assert_eq!(serialized["max_value"]["Int"], 100);
+        assert_eq!(serialized["reset_on_restart"], true);
+    }
 }
 
 /// Thread-safe-or-state-held store of environment variables keyed by name.
@@ -577,7 +896,9 @@ pub enum DataBinding {
         message_id: u32,
         signal_name: String,
     },
-    EnvVar { name: String },
+    EnvVar {
+        name: String,
+    },
 }
 
 /// Visual and interactive properties of a single widget.
@@ -616,8 +937,10 @@ pub enum WidgetKind {
         send_on_change: bool,
     },
     Slider {
-        min: f64,
-        max: f64,
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
         orientation: Orientation,
         label: String,
     },
@@ -631,8 +954,10 @@ pub enum WidgetKind {
         font_size: f32,
     },
     Gauge {
-        min: f64,
-        max: f64,
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
         warn_threshold: Option<f64>,
         danger_threshold: Option<f64>,
         major_ticks: u8,
@@ -697,8 +1022,8 @@ impl WidgetKind {
     /// Construct a gauge widget with sensible defaults.
     pub fn gauge(min: f64, max: f64, unit: impl Into<String>, label: impl Into<String>) -> Self {
         WidgetKind::Gauge {
-            min,
-            max,
+            min: Some(min),
+            max: Some(max),
             warn_threshold: None,
             danger_threshold: None,
             major_ticks: 5,

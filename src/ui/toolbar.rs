@@ -289,6 +289,7 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
 
             if ui.add_enabled(can_start, start_btn).clicked() {
                 app.stats.set_error(None);
+                app.stats.reset_env_vars_on_restart();
                 let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
                     can1_enabled: app.can1_enabled,
                     can2_enabled: app.can2_enabled,
