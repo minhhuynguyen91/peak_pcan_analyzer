@@ -202,6 +202,10 @@ impl LdfDatabase {
         Ok(true)
     }
 
+    pub fn frame_signal_count(&self, frame_id: u8) -> usize {
+        self.frame(frame_id).map(|frame| frame.signals.len()).unwrap_or(0)
+    }
+
     pub fn frame(&self, frame_id: u8) -> Option<&LdfFrame> {
         self.frames.get(&(frame_id & 0x3F))
     }

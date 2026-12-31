@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use can_dbc::{
     ByteOrder, Dbc, MessageId, MultiplexIndicator, Signal, SignalExtendedValueType, ValueType,
@@ -13,6 +14,8 @@ struct DbcSignal {
     value_descriptions: Vec<(f64, String)>,
 }
 
+static NEXT_DBC_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug)]
 pub struct DecodedSignal {
     pub name: String,
@@ -20,6 +23,16 @@ pub struct DecodedSignal {
     pub numeric_value: f64,
     pub raw_value: u64,
     pub value_description: Option<String>,
+}
+
+/// Targeted numeric decode result for graph/panel consumers that only need
+/// selected signals and formatting metadata (no per-signal String allocation).
+#[derive(Clone, Copy, Debug)]
+pub struct DecodedSignalScalar<'a> {
+    pub name: &'a str,
+    pub numeric_value: f64,
+    pub value_description: Option<&'a str>,
+    pub unit: &'a str,
 }
 
 #[derive(Clone, Debug)]
@@ -45,7 +58,6 @@ pub struct EditableDbcSignal {
     pub value_descriptions: Vec<(f64, String)>,
 }
 
-#[derive(Default)]
 pub struct DbcDatabase {
     pub loaded_file_name: Option<String>,
     pub loaded_file_path: Option<PathBuf>,
@@ -56,9 +68,32 @@ pub struct DbcDatabase {
     message_sizes: HashMap<(u32, bool), usize>,
     message_order: Vec<(u32, bool)>,
     pub cycle_times_ms: HashMap<u32, f64>,
+    /// Unique identity bumped whenever message/signal definitions change.
+    /// Used by UI caches (catalogs, search indexes) for invalidation.
+    generation: u64,
+}
+
+impl Default for DbcDatabase {
+    fn default() -> Self {
+        Self {
+            loaded_file_name: None,
+            loaded_file_path: None,
+            loaded_file_paths: Vec::new(),
+            message_names: HashMap::new(),
+            message_signals: HashMap::new(),
+            message_sizes: HashMap::new(),
+            message_order: Vec::new(),
+            cycle_times_ms: HashMap::new(),
+            generation: NEXT_DBC_GENERATION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
 }
 
 impl DbcDatabase {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn add_from_path(&mut self, path: &Path) -> Result<bool, String> {
         if self.loaded_file_paths.iter().any(|loaded| loaded == path) {
             return Ok(false);
@@ -226,6 +261,7 @@ impl DbcDatabase {
 
     fn insert_message(&mut self, key: (u32, bool), name: String, signals: Vec<DbcSignal>) {
         if !self.message_names.contains_key(&key) {
+            self.generation = NEXT_DBC_GENERATION.fetch_add(1, Ordering::Relaxed);
             self.message_order.push(key);
             self.message_names.insert(key, name);
             self.message_signals.insert(key, signals);
@@ -274,6 +310,15 @@ impl DbcDatabase {
         Some((msg_name, rows))
     }
 
+    /// Number of decodable signals defined for a message, without decoding
+    /// or allocating formatted values.
+    pub fn message_signal_count(&self, id: u32, is_extended: bool) -> usize {
+        self.message_signals
+            .get(&(id, is_extended))
+            .map(Vec::len)
+            .unwrap_or(0)
+    }
+
     pub fn signal_catalog(&self) -> Vec<DbcSignalInfo> {
         self.message_order
             .iter()
@@ -296,6 +341,29 @@ impl DbcDatabase {
                     .collect()
             })
             .collect()
+    }
+
+    /// Number of signals that `decode_signal_values` would produce for this
+    /// frame, computed without formatting values. Used to lay out expanded
+    /// trace detail rows without decoding every expanded frame.
+    pub fn decodable_signal_count(&self, id: u32, is_extended: bool, data: &[u8]) -> usize {
+        let Some(signals) = self.message_signals.get(&(id, is_extended)) else {
+            return 0;
+        };
+        let multiplexer_value = signals
+            .iter()
+            .find(|signal| {
+                matches!(
+                    signal.definition.multiplexer_indicator(),
+                    MultiplexIndicator::Multiplexor
+                )
+            })
+            .and_then(|signal| decode_raw_value(data, &signal.definition));
+        signals
+            .iter()
+            .filter(|signal| signal_active_for_multiplexer(signal, multiplexer_value))
+            .filter(|signal| decode_signal_raw_and_numeric(data, signal).is_some())
+            .count()
     }
 
     pub fn decode_signal_values(
@@ -361,6 +429,58 @@ impl DbcDatabase {
                 .filter_map(|signal| {
                     let (_, _, numeric_value) = decode_signal_raw_and_numeric(data, signal)?;
                     Some((signal.definition.name().as_str(), numeric_value))
+                })
+                .collect(),
+        )
+    }
+
+    /// Decodes numeric values plus description/unit metadata for only the
+    /// selected signal names. Used by the signal graph so frames with many
+    /// signals do not decode/format every one of them.
+    pub fn decode_signal_numeric_samples_for_names<'a>(
+        &'a self,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+        signal_names: &[String],
+    ) -> Option<Vec<DecodedSignalScalar<'a>>> {
+        if signal_names.is_empty() {
+            return None;
+        }
+        let signals = self.message_signals.get(&(id, is_extended))?;
+        let multiplexer_value = signals
+            .iter()
+            .find(|signal| {
+                matches!(
+                    signal.definition.multiplexer_indicator(),
+                    MultiplexIndicator::Multiplexor
+                )
+            })
+            .and_then(|signal| decode_raw_value(data, &signal.definition));
+
+        Some(
+            signals
+                .iter()
+                .filter(|signal| {
+                    signal_names
+                        .iter()
+                        .any(|name| name == signal.definition.name())
+                })
+                .filter(|signal| signal_active_for_multiplexer(signal, multiplexer_value))
+                .filter_map(|signal| {
+                    let (_, raw_value, numeric_value) =
+                        decode_signal_raw_and_numeric(data, signal)?;
+                    let value_description = signal
+                        .value_descriptions
+                        .iter()
+                        .find(|(id, _)| *id == raw_value)
+                        .map(|(_, description)| description.as_str());
+                    Some(DecodedSignalScalar {
+                        name: signal.definition.name().as_str(),
+                        numeric_value,
+                        value_description,
+                        unit: signal.definition.unit().as_str(),
+                    })
                 })
                 .collect(),
         )
@@ -617,6 +737,75 @@ fn signed_value(raw: u64, size: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_numeric_decode_matches_full_decode_metadata() {
+        let database = DbcDatabase::from_text(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 2 Node
+ SG_ Speed : 0|8@1+ (0.5,1) [0|127.5] "km/h" Node
+ SG_ Mode : 8|2@1+ (2,1) [0|7] "" Node
+VAL_ 291 Mode 0 "Off" 1 "On";
+"#,
+        )
+        .expect("DBC parses");
+
+        let data = [10u8, 0x01];
+        let full = database
+            .decode_signal_values(291, false, &data)
+            .expect("full decode");
+        let names = vec!["Speed".to_string(), "Mode".to_string()];
+        let targeted = database
+            .decode_signal_numeric_samples_for_names(291, false, &data, &names)
+            .expect("targeted decode");
+
+        assert_eq!(targeted.len(), 2);
+        for scalar in &targeted {
+            let expected = full
+                .iter()
+                .find(|signal| signal.name == scalar.name)
+                .expect("signal present in full decode");
+            assert_eq!(scalar.numeric_value, expected.numeric_value);
+            assert_eq!(
+                scalar.value_description,
+                expected.value_description.as_deref()
+            );
+            assert_eq!(
+                scalar.unit,
+                if scalar.name == "Speed" { "km/h" } else { "" }
+            );
+        }
+        assert_eq!(targeted[1].numeric_value, 3.0);
+        assert_eq!(targeted[1].value_description, Some("On"));
+
+        // Selecting only one signal omits the other.
+        let only_speed = database
+            .decode_signal_numeric_samples_for_names(
+                291,
+                false,
+                &data,
+                &["Speed".to_string()],
+            )
+            .expect("single signal decode");
+        assert_eq!(only_speed.len(), 1);
+        assert_eq!(only_speed[0].name, "Speed");
+    }
+
+    #[test]
+    fn database_generation_changes_on_new_messages_not_duplicates() {
+        let mut database = DbcDatabase::default();
+        let initial = database.generation();
+        database.insert_message((0x100, false), "First".to_string(), Vec::new());
+        let after_insert = database.generation();
+        assert_ne!(after_insert, initial);
+
+        database.insert_message((0x100, false), "Duplicate".to_string(), Vec::new());
+        assert_eq!(database.generation(), after_insert);
+    }
 
     #[test]
     fn keeps_first_definition_for_duplicate_message_ids() {

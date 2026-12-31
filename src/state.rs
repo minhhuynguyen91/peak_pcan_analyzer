@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{SyncSender, TrySendError},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::Instant;
+
+use eframe::egui;
 
 use crate::cdd::{CddDatabase, CddDtcEntry, CddTransportConfig};
 use crate::dbc::DbcDatabase;
@@ -824,6 +826,12 @@ pub struct ConsoleLogEntry {
 #[derive(Default)]
 pub struct SharedStats {
     pub is_running: AtomicBool,
+    /// Coalesced UI wakeup flag: set when live view data changes and cleared by
+    /// the UI update loop. A repaint handle is registered at app startup so
+    /// frame ingestion from background threads wakes egui without each popup
+    /// polling on a fixed timer.
+    pub view_dirty: AtomicBool,
+    repaint_handle: OnceLock<egui::Context>,
     pub can1_rx: AtomicU64,
     pub can1_tx: AtomicU64,
     pub can2_rx: AtomicU64,
@@ -858,6 +866,29 @@ pub struct SharedStats {
 }
 
 impl SharedStats {
+    /// Registers the egui context once so background threads can request a
+    /// coalesced repaint when live data changes.
+    pub fn register_repaint_context(&self, ctx: egui::Context) {
+        if self.repaint_handle.get().is_none() {
+            let _ = self.repaint_handle.set(ctx);
+        }
+    }
+
+    /// Marks live views dirty and requests one repaint when the dirty flag
+    /// transitions from clean to dirty. Safe to call from worker/ingest threads.
+    pub fn notify_view_data_changed(&self) {
+        if !self.view_dirty.swap(true, Ordering::AcqRel) {
+            if let Some(ctx) = self.repaint_handle.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Clears the dirty flag at the beginning of a UI frame.
+    pub fn clear_view_dirty(&self) -> bool {
+        self.view_dirty.swap(false, Ordering::AcqRel)
+    }
+
     pub fn reset_counters(&self) {
         self.can1_rx.store(0, Ordering::Relaxed);
         self.can1_tx.store(0, Ordering::Relaxed);
@@ -896,16 +927,27 @@ impl SharedStats {
 
         if frame.kind == TraceEventKind::Frame
             && frame.protocol == crate::filter::TraceProtocol::Can
-            && self.panel_runtime.has_bound_signals(channel, id)
         {
-            let dbc = match channel {
-                1 => &self.dbc_can1,
-                2 => &self.dbc_can2,
-                _ => return,
-            };
-            if let Ok(dbc) = dbc.lock() {
-                self.panel_runtime
-                    .update_from_frame(channel, id, is_extended, &frame.data, &dbc);
+            // One cache lock decides whether any panel cares about this
+            // message; unbound frames never touch the DBC database.
+            if let Some(bound_names) = self.panel_runtime.bound_signal_names(channel, id) {
+                let dbc = match channel {
+                    1 => Some(&self.dbc_can1),
+                    2 => Some(&self.dbc_can2),
+                    _ => None,
+                };
+                if let Some(dbc) = dbc {
+                    if let Ok(dbc) = dbc.lock() {
+                        self.panel_runtime.update_from_frame_with_names(
+                            channel,
+                            id,
+                            is_extended,
+                            &frame.data,
+                            &dbc,
+                            &bound_names,
+                        );
+                    }
+                }
             }
         }
 
@@ -950,6 +992,7 @@ impl SharedStats {
         if let Ok(mut trace) = self.trace_frames.lock() {
             trace.push(frame);
         }
+        self.notify_view_data_changed();
     }
 
     pub fn start_blf_streaming(&self, path: PathBuf) -> Result<(), String> {
@@ -1034,6 +1077,7 @@ impl SharedStats {
         if let Ok(mut trace) = self.trace_frames.lock() {
             trace.replace(frames);
         }
+        self.notify_view_data_changed();
     }
 
     pub fn subscribe_script_messages(
@@ -1289,6 +1333,80 @@ mod tests {
                 "Custom".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn view_dirty_flag_coalesces_and_is_cleared_by_ui_loop() {
+        let stats = SharedStats::default();
+        assert!(!stats.clear_view_dirty());
+        stats.notify_view_data_changed();
+        assert!(stats.view_dirty.load(Ordering::Acquire));
+        // Second notification while still dirty does not reset state.
+        stats.notify_view_data_changed();
+        assert!(stats.clear_view_dirty());
+        assert!(!stats.view_dirty.load(Ordering::Acquire));
+        assert!(!stats.clear_view_dirty());
+    }
+
+    #[test]
+    fn push_trace_updates_bound_panel_values_and_marks_views_dirty() {
+        const DBC: &str = r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 291 TestMessage: 8 Node
+ SG_ Speed : 0|8@1+ (0.5,0) [0|255] "km/h" Node
+"#;
+        let stats = SharedStats::default();
+        *stats.dbc_can1.lock().unwrap() = DbcDatabase::from_text(DBC).unwrap();
+        stats.panel_runtime.bind_dbc_signal(
+            crate::panel::ChannelId(1),
+            291,
+            "Speed".to_string(),
+        );
+        let revision_before = stats.panel_runtime.revision();
+        stats.clear_view_dirty();
+
+        // Unbound message: panel revision unchanged, but view dirty is set
+        // because the trace gained a frame.
+        stats.push_trace(crate::filter::TraceFrame::new_frame(
+            1.0,
+            1,
+            123,
+            false,
+            true,
+            vec![0],
+        ));
+        assert_eq!(stats.panel_runtime.revision(), revision_before);
+        assert!(stats.clear_view_dirty());
+
+        // Bound message: panel cache updates through the ingest cheap path.
+        stats.push_trace(crate::filter::TraceFrame::new_frame(
+            2.0,
+            1,
+            291,
+            false,
+            true,
+            vec![0x41],
+        ));
+        assert_eq!(stats.panel_runtime.revision(), revision_before + 1);
+        assert_eq!(
+            stats.panel_runtime.read_binding_value(
+                &crate::panel::DataBinding::DbcSignal {
+                    channel: crate::panel::ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+                &std::collections::HashMap::new(),
+            ),
+            Some(32.5)
+        );
+        assert!(stats.clear_view_dirty());
+
+        // Replacing/clearing trace content also wakes views.
+        stats.replace_trace_frames(Vec::new());
+        assert!(stats.clear_view_dirty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -490,13 +490,40 @@ impl FilterGroup {
     }
 }
 
+pub type TraceGroupKey = (TraceProtocol, u32, bool);
+
+/// Borrowed grouped-by-message row descriptor returned by the incremental
+/// channel view index. `frame` is the latest matching frame for the message.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedDisplayFrame<'a> {
+    pub frame: &'a TraceFrame,
+    pub occurrences: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GroupEntry {
+    occurrences: usize,
+    latest_seq: u64,
+}
+
 #[derive(Clone, Debug)]
 struct ChannelFilterIndex {
     filter_enabled: bool,
     groups: Vec<FilterGroup>,
     search_query: String,
     dbc_names: HashMap<(u32, bool), String>,
+    /// Generation of the DBC used to build `dbc_names`; lets search indexes
+    /// refresh when a DBC file is loaded after the filter was configured.
+    dbc_generation: u64,
     seq_ids: VecDeque<u64>,
+    /// Grouped-by-message view state maintained incrementally with `seq_ids`.
+    seen_order: Vec<TraceGroupKey>,
+    seen_set: HashSet<TraceGroupKey>,
+    message_groups: HashMap<TraceGroupKey, GroupEntry>,
+    error_seqs: VecDeque<u64>,
+    /// Bumped when filter rules/search/DBC names force a rebuild of the index.
+    /// Combined with buffer generation it keys UI row caches.
+    revision: u64,
 }
 
 impl Default for ChannelFilterIndex {
@@ -507,7 +534,13 @@ impl Default for ChannelFilterIndex {
             groups: default_filter.groups,
             search_query: String::new(),
             dbc_names: HashMap::new(),
+            dbc_generation: 0,
             seq_ids: VecDeque::new(),
+            seen_order: Vec::new(),
+            seen_set: HashSet::new(),
+            message_groups: HashMap::new(),
+            error_seqs: VecDeque::new(),
+            revision: 0,
         }
     }
 }
@@ -554,10 +587,111 @@ impl ChannelFilterIndex {
         true
     }
 
-    fn prune_below(&mut self, base_seq_id: u64) {
-        while self.seq_ids.front().is_some_and(|&seq| seq < base_seq_id) {
+    /// Records one frame that already matched the filter into both the
+    /// chronological `seq_ids` list and the grouped-by-message view index.
+    fn record(&mut self, frame: &TraceFrame) {
+        self.seq_ids.push_back(frame.seq_id);
+        if frame.kind == TraceEventKind::CanError {
+            self.error_seqs.push_back(frame.seq_id);
+            return;
+        }
+        let key = (frame.protocol, frame.id, frame.is_extended);
+        if self.seen_set.insert(key) {
+            self.seen_order.push(key);
+        }
+        let entry = self
+            .message_groups
+            .entry(key)
+            .or_insert_with(|| GroupEntry {
+                occurrences: 0,
+                latest_seq: frame.seq_id,
+            });
+        entry.occurrences += 1;
+        entry.latest_seq = frame.seq_id;
+    }
+
+    fn clear(&mut self) {
+        self.seq_ids.clear();
+        self.seen_order.clear();
+        self.seen_set.clear();
+        self.message_groups.clear();
+        self.error_seqs.clear();
+    }
+
+    fn clear_seen_order(&mut self) {
+        self.seen_order.clear();
+        self.seen_set.clear();
+    }
+
+    /// Rebuilds filtered/grouped indexes from the retained frames while
+    /// preserving `seen_order` for keys still historically known (matching the
+    /// previous persistent row-order behavior). Old keys remain in seen_order
+    /// but are skipped by display generation while no frames match them.
+    fn rebuild_filtered(&mut self, frames: &VecDeque<TraceFrame>, channel: u8) {
+        self.seq_ids.clear();
+        self.message_groups.clear();
+        self.error_seqs.clear();
+        let has_channel_frames = frames.iter().any(|f| f.channel == channel);
+        if !has_channel_frames {
+            self.clear_seen_order();
+            return;
+        }
+        for frame in frames {
+            if frame.channel == channel && self.matches(frame) {
+                self.record(frame);
+            }
+        }
+    }
+
+    /// Removes an evicted frame from the incremental indexes in O(1).
+    fn remove_evicted(&mut self, frame: &TraceFrame, channel_frames_remaining: usize) {
+        let was_filtered = self.seq_ids.front() == Some(&frame.seq_id);
+        if was_filtered {
             self.seq_ids.pop_front();
         }
+        if frame.kind == TraceEventKind::CanError {
+            if was_filtered && self.error_seqs.front() == Some(&frame.seq_id) {
+                self.error_seqs.pop_front();
+            }
+        } else if was_filtered {
+            let key = (frame.protocol, frame.id, frame.is_extended);
+            if let Some(entry) = self.message_groups.get_mut(&key) {
+                entry.occurrences = entry.occurrences.saturating_sub(1);
+                if entry.occurrences == 0 {
+                    self.message_groups.remove(&key);
+                }
+            }
+        }
+        if channel_frames_remaining == 0 {
+            self.clear_seen_order();
+        }
+    }
+
+    fn display_frames<'a>(
+        &self,
+        buffer: &'a TraceBuffer,
+    ) -> Vec<GroupedDisplayFrame<'a>> {
+        let mut out = Vec::with_capacity(self.seen_order.len() + self.error_seqs.len());
+        for key in &self.seen_order {
+            let Some(entry) = self.message_groups.get(key) else {
+                continue;
+            };
+            if let Some(frame) = buffer.get_by_seq(entry.latest_seq) {
+                out.push(GroupedDisplayFrame {
+                    frame,
+                    occurrences: entry.occurrences,
+                });
+            }
+        }
+        for &seq_id in &self.error_seqs {
+            if let Some(frame) = buffer.get_by_seq(seq_id) {
+                out.push(GroupedDisplayFrame {
+                    frame,
+                    occurrences: 1,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -570,6 +704,10 @@ pub struct TraceBuffer {
     next_seq_id: u64,
     has_gaps: bool,
     channel_filters: [ChannelFilterIndex; 2],
+    channel_counts: [usize; 2],
+    /// Bumped whenever stored frames/order/capacity change. UI caches use this
+    /// to invalidate without rescanning the buffer.
+    generation: u64,
 }
 
 impl Default for TraceBuffer {
@@ -588,6 +726,8 @@ impl TraceBuffer {
             next_seq_id: 0,
             has_gaps: false,
             channel_filters: [ChannelFilterIndex::default(), ChannelFilterIndex::default()],
+            channel_counts: [0, 0],
+            generation: 0,
         }
     }
 
@@ -595,10 +735,40 @@ impl TraceBuffer {
         self.capacity
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn channel_index(channel: u8) -> Option<usize> {
+        usize::from(channel)
+            .checked_sub(1)
+            .filter(|index| *index < 2)
+    }
+
+    fn refresh_indices_after_bulk_change(&mut self) {
+        self.channel_counts = [0, 0];
+        for frame in &self.frames {
+            if let Some(idx) = Self::channel_index(frame.channel) {
+                self.channel_counts[idx] += 1;
+            }
+        }
+        let frames = &self.frames;
+        for ch_idx in 0..2 {
+            self.channel_filters[ch_idx].rebuild_filtered(frames, (ch_idx + 1) as u8);
+        }
+    }
+
     pub fn set_capacity(&mut self, new_capacity: usize) {
         let new_capacity = new_capacity.max(1);
+        let old_capacity = self.capacity;
+        let mut popped = false;
         while self.frames.len() > new_capacity {
             self.frames.pop_front();
+            popped = true;
         }
         if new_capacity < self.frames.capacity() {
             self.frames.shrink_to(new_capacity);
@@ -609,8 +779,11 @@ impl TraceBuffer {
             .front()
             .map(|f| f.seq_id)
             .unwrap_or(self.next_seq_id);
-        for cf in &mut self.channel_filters {
-            cf.prune_below(self.base_seq_id);
+        if popped {
+            self.refresh_indices_after_bulk_change();
+        }
+        if popped || old_capacity != new_capacity {
+            self.bump_generation();
         }
     }
 
@@ -635,8 +808,14 @@ impl TraceBuffer {
         self.next_seq_id += 1;
         frame.seq_id = seq_id;
 
+        let mut evicted = None;
         if self.frames.len() >= self.capacity {
-            self.frames.pop_front();
+            evicted = self.frames.pop_front();
+            if let Some(old) = &evicted {
+                if let Some(idx) = Self::channel_index(old.channel) {
+                    self.channel_counts[idx] = self.channel_counts[idx].saturating_sub(1);
+                }
+            }
             if self.has_gaps {
                 self.base_seq_id = self
                     .frames
@@ -650,22 +829,25 @@ impl TraceBuffer {
             self.base_seq_id = seq_id;
         }
 
+        let ch_idx = Self::channel_index(frame.channel);
         self.frames.push_back(frame);
-        for cf in &mut self.channel_filters {
-            cf.prune_below(self.base_seq_id);
+        if let Some(idx) = ch_idx {
+            self.channel_counts[idx] += 1;
         }
-        if let Some(pushed) = self.frames.back() {
-            if let Some(ch_idx) = usize::from(pushed.channel).checked_sub(1) {
-                if let Some(cf) = self.channel_filters.get_mut(ch_idx) {
-                    if cf.matches(pushed) {
-                        if cf.seq_ids.len() >= self.capacity {
-                            cf.seq_ids.pop_front();
-                        }
-                        cf.seq_ids.push_back(seq_id);
-                    }
+        if let Some(evicted) = evicted {
+            if let Some(idx) = Self::channel_index(evicted.channel) {
+                let remaining = self.channel_counts[idx];
+                self.channel_filters[idx].remove_evicted(&evicted, remaining);
+            }
+        }
+        if let Some(idx) = ch_idx {
+            if let Some(pushed) = self.frames.back() {
+                if self.channel_filters[idx].matches(pushed) {
+                    self.channel_filters[idx].record(pushed);
                 }
             }
         }
+        self.bump_generation();
         seq_id
     }
 
@@ -700,9 +882,11 @@ impl TraceBuffer {
         self.frames.clear();
         self.base_seq_id = self.next_seq_id;
         self.has_gaps = false;
+        self.channel_counts = [0, 0];
         for cf in &mut self.channel_filters {
-            cf.seq_ids.clear();
+            cf.clear();
         }
+        self.bump_generation();
     }
 
     pub fn replace(&mut self, frames: Vec<TraceFrame>) {
@@ -725,13 +909,8 @@ impl TraceBuffer {
                 .front()
                 .map(|f| f.seq_id)
                 .unwrap_or(self.next_seq_id);
-            let mut valid = Vec::with_capacity(self.frames.len());
-            for f in &self.frames {
-                valid.push(f.seq_id);
-            }
-            for cf in &mut self.channel_filters {
-                cf.seq_ids.retain(|seq| valid.binary_search(seq).is_ok());
-            }
+            self.refresh_indices_after_bulk_change();
+            self.bump_generation();
         }
     }
 
@@ -742,25 +921,30 @@ impl TraceBuffer {
         filter: &AnalysisFilter,
         dbc: &DbcDatabase,
     ) {
-        let Some(ch_idx) = usize::from(channel).checked_sub(1) else {
-            return;
-        };
-        let Some(cf) = self.channel_filters.get_mut(ch_idx) else {
+        let Some(ch_idx) = Self::channel_index(channel) else {
             return;
         };
         let query = filter.search_query.trim().to_ascii_lowercase();
+        let dbc_generation = dbc.generation();
+        let frames = &self.frames;
+        let cf = &mut self.channel_filters[ch_idx];
+        let dbc_changed_with_search =
+            !query.is_empty() && cf.dbc_generation != dbc_generation;
         let rules_unchanged = cf.filter_enabled == filter.filter_enabled
             && cf.search_query == query
-            && cf.groups == filter.groups;
+            && cf.groups == filter.groups
+            && !dbc_changed_with_search;
         if rules_unchanged {
             return;
         }
         cf.filter_enabled = filter.filter_enabled;
         cf.groups = filter.groups.clone();
         cf.search_query = query;
+        cf.dbc_generation = dbc_generation;
         cf.dbc_names.clear();
+        cf.revision = cf.revision.wrapping_add(1);
         if !cf.search_query.is_empty() {
-            for frame in &self.frames {
+            for frame in frames {
                 if frame.channel == channel && frame.protocol == TraceProtocol::Can {
                     let key = (frame.id, frame.is_extended);
                     if !cf.dbc_names.contains_key(&key) {
@@ -771,18 +955,29 @@ impl TraceBuffer {
                 }
             }
         }
-        cf.seq_ids.clear();
-        for frame in &self.frames {
-            if frame.channel == channel && cf.matches(frame) {
-                cf.seq_ids.push_back(frame.seq_id);
-            }
-        }
+        cf.rebuild_filtered(frames, channel);
+    }
+
+    /// Revision of the channel's filter/grouped index; changes only when a
+    /// filter rule update actually re-indexes the channel.
+    pub fn channel_filter_revision(&self, channel: u8) -> Option<u64> {
+        let ch_idx = Self::channel_index(channel)?;
+        self.channel_filters.get(ch_idx).map(|cf| cf.revision)
     }
 
     /// Return the incrementally maintained filtered `seq_id` queue for a channel (1 or 2).
     pub fn filtered_seq_ids(&self, channel: u8) -> Option<&VecDeque<u64>> {
-        let ch_idx = usize::from(channel).checked_sub(1)?;
+        let ch_idx = Self::channel_index(channel)?;
         self.channel_filters.get(ch_idx).map(|cf| &cf.seq_ids)
+    }
+
+    /// Return grouped-by-message display descriptors in persistent first-seen
+    /// order followed by filtered CAN error events, without scanning every
+    /// retained frame or re-applying the filter on each repaint.
+    pub fn grouped_display_frames(&self, channel: u8) -> Option<Vec<GroupedDisplayFrame<'_>>> {
+        let ch_idx = Self::channel_index(channel)?;
+        let cf = self.channel_filters.get(ch_idx)?;
+        Some(cf.display_frames(self))
     }
 
     pub fn to_vec(&self) -> Vec<TraceFrame> {
@@ -1160,5 +1355,254 @@ Frames {
         assert_eq!(bypassed.len(), 100);
         assert_eq!(*bypassed.front().unwrap(), 50);
         assert_eq!(*bypassed.back().unwrap(), 149);
+    }
+
+    fn reference_grouped(
+        buffer: &TraceBuffer,
+        channel: u8,
+        filter: &AnalysisFilter,
+        dbc: &DbcDatabase,
+        seen_order: &mut Vec<TraceGroupKey>,
+    ) -> Vec<(u64, usize)> {
+        let channel_empty = !buffer.iter().any(|f| f.channel == channel);
+        if channel_empty {
+            seen_order.clear();
+        }
+        let filtered: Vec<&TraceFrame> = buffer
+            .iter()
+            .filter(|f| f.channel == channel && filter.matches_frame(f, dbc))
+            .collect();
+        let mut grouped: HashMap<TraceGroupKey, (u64, usize)> = HashMap::new();
+        let mut errors = Vec::new();
+        for frame in &filtered {
+            if frame.kind == TraceEventKind::CanError {
+                errors.push((frame.seq_id, 1));
+                continue;
+            }
+            let key = (frame.protocol, frame.id, frame.is_extended);
+            if !seen_order.contains(&key) {
+                seen_order.push(key);
+            }
+            grouped
+                .entry(key)
+                .and_modify(|entry| {
+                    entry.0 = frame.seq_id;
+                    entry.1 += 1;
+                })
+                .or_insert((frame.seq_id, 1));
+        }
+        let mut out = Vec::new();
+        for key in seen_order.iter() {
+            if let Some(entry) = grouped.get(key) {
+                out.push(*entry);
+            }
+        }
+        out.extend(errors);
+        out
+    }
+
+    fn actual_grouped(buffer: &TraceBuffer, channel: u8) -> Vec<(u64, usize)> {
+        buffer
+            .grouped_display_frames(channel)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| (entry.frame.seq_id, entry.occurrences))
+            .collect()
+    }
+
+    #[test]
+    fn grouped_index_matches_reference_across_push_eviction_filter_and_clear() {
+        const DBC_TEXT: &str = r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 300 EngineStatus: 2 Node
+ SG_ Speed : 0|8@1+ (1,0) [0|255] "" Node
+"#;
+        let dbc = DbcDatabase::from_text(DBC_TEXT).unwrap();
+        let mut filter = AnalysisFilter::default();
+        filter.filter_enabled = false;
+        let mut buffer = TraceBuffer::new(8);
+
+        for channel in [1u8, 2u8] {
+            buffer.sync_channel_filter(channel, &filter, &dbc);
+        }
+
+        // Give each channel its own reference seen_order for parity checks.
+        let mut seen1: Vec<TraceGroupKey> = Vec::new();
+        let mut seen2: Vec<TraceGroupKey> = Vec::new();
+
+        // Basic pushes across both channels and a CAN error event.
+        for (ts, channel, id, data) in [
+            (1.0, 1, 0x100, vec![1]),
+            (2.0, 1, 0x200, vec![2]),
+            (3.0, 2, 0x300, vec![3]),
+            (4.0, 1, 0x100, vec![9]),
+            (5.0, 2, 0x300, vec![4]),
+        ] {
+            buffer.push(TraceFrame::new_frame(ts, channel, id, false, true, data));
+        }
+        buffer.push(TraceFrame::new_lin_frame(6.0, 1, 0x100, vec![5]));
+        buffer.push(TraceFrame::new_error(
+            7.0,
+            1,
+            true,
+            CanErrorDetail {
+                ecc: "0x1".into(),
+                code: "Bit Error".into(),
+                position: "Data".into(),
+                related_id: None,
+                related_dlc: None,
+                related_data: None,
+            },
+        ));
+        let r1 = reference_grouped(&buffer, 1, &filter, &dbc, &mut seen1);
+        let r2 = reference_grouped(&buffer, 2, &filter, &dbc, &mut seen2);
+        assert_eq!(actual_grouped(&buffer, 1), r1);
+        assert_eq!(actual_grouped(&buffer, 2), r2);
+
+        // Evict old frames by pushing past capacity and re-check order/counts.
+        for i in 0..10usize {
+            let id = if i % 2 == 0 { 0x100 } else { 0x300 };
+            buffer.push(TraceFrame::new_frame(
+                10.0 + i as f64,
+                1,
+                id,
+                false,
+                true,
+                vec![(i & 0xFF) as u8],
+            ));
+        }
+        let r1 = reference_grouped(&buffer, 1, &filter, &dbc, &mut seen1);
+        let r2 = reference_grouped(&buffer, 2, &filter, &dbc, &mut seen2);
+        assert_eq!(actual_grouped(&buffer, 1), r1);
+        assert_eq!(actual_grouped(&buffer, 2), r2);
+
+        // Restrict filter to 0x100 via pass filter; grouped counts shrink.
+        filter.filter_enabled = true;
+        filter.groups[0].pass_filter_enabled = true;
+        filter.groups[0].pass_ids.clear();
+        filter.groups[0].pass_ids.insert(0x100);
+        for channel in [1u8, 2u8] {
+            buffer.sync_channel_filter(channel, &filter, &dbc);
+        }
+        let r1 = reference_grouped(&buffer, 1, &filter, &dbc, &mut seen1);
+        let r2 = reference_grouped(&buffer, 2, &filter, &dbc, &mut seen2);
+        assert_eq!(actual_grouped(&buffer, 1), r1);
+        assert_eq!(actual_grouped(&buffer, 2), r2);
+        assert!(actual_grouped(&buffer, 1)
+            .iter()
+            .all(|(seq, _)| buffer.get_by_seq(*seq).unwrap().id == 0x100));
+
+        // Draining the channel via retain preserves parity and clears old rows.
+        buffer.retain(|f| f.channel != 2);
+        let r1 = reference_grouped(&buffer, 1, &filter, &dbc, &mut seen1);
+        let r2 = reference_grouped(&buffer, 2, &filter, &dbc, &mut seen2);
+        assert_eq!(actual_grouped(&buffer, 1), r1);
+        assert_eq!(actual_grouped(&buffer, 2), r2);
+        assert!(actual_grouped(&buffer, 2).is_empty());
+
+        // Clear drops all grouped rows and resets generation.
+        let generation = buffer.generation();
+        buffer.clear();
+        assert_ne!(buffer.generation(), generation);
+        assert!(actual_grouped(&buffer, 1).is_empty());
+        assert!(actual_grouped(&buffer, 2).is_empty());
+        seen1.clear();
+        seen2.clear();
+        assert_eq!(
+            actual_grouped(&buffer, 1),
+            reference_grouped(&buffer, 1, &filter, &dbc, &mut seen1)
+        );
+    }
+
+    #[test]
+    fn grouped_index_search_tracks_data_and_dbc_name_changes() {
+        let dbc_a = DbcDatabase::from_text(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 300 EngineStatus: 2 Node
+ SG_ Speed : 0|8@1+ (1,0) [0|255] "" Node
+"#,
+        )
+        .unwrap();
+        let dbc_b = DbcDatabase::from_text(
+            r#"
+VERSION ""
+NS_ :
+BS_:
+BU_: Node
+BO_ 300 Powertrain: 2 Node
+ SG_ Speed : 0|8@1+ (1,0) [0|255] "" Node
+"#,
+        )
+        .unwrap();
+        let mut buffer = TraceBuffer::new(32);
+        let mut filter = AnalysisFilter::default();
+        filter.filter_enabled = true;
+        filter.groups[0].pass_filter_enabled = true;
+        filter.groups[0].pass_ids.clear();
+        buffer.push(TraceFrame::new_frame(1.0, 1, 0x100, false, true, vec![0xAA]));
+        buffer.push(TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![0xBB]));
+        // DBC name search on existing frame.
+        buffer.push(TraceFrame::new_frame(3.0, 1, 300, false, true, vec![0x01]));
+
+        // Disable groups first: filter_enabled true + no pass ids -> all pass.
+        buffer.sync_channel_filter(1, &filter, &dbc_a);
+        assert_eq!(actual_grouped(&buffer, 1).len(), 3);
+
+        // Search by DBC message name; old DBC knows 300 as EngineStatus.
+        filter.search_query = "enginestatus".to_string();
+        buffer.sync_channel_filter(1, &filter, &dbc_a);
+        let rows = actual_grouped(&buffer, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(buffer.get_by_seq(rows[0].0).unwrap().id, 300);
+
+        // A different DBC generation with the same query must refresh names.
+        let dbc_b_generation = dbc_b.generation();
+        assert_ne!(dbc_a.generation(), dbc_b_generation);
+        buffer.sync_channel_filter(1, &filter, &dbc_b);
+        assert!(actual_grouped(&buffer, 1).is_empty());
+        filter.search_query = "powertrain".to_string();
+        buffer.sync_channel_filter(1, &filter, &dbc_b);
+        let rows = actual_grouped(&buffer, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(buffer.get_by_seq(rows[0].0).unwrap().id, 300);
+
+        // Search by payload hex includes only the matching message.
+        filter.search_query = "bb".to_string();
+        buffer.sync_channel_filter(1, &filter, &dbc_b);
+        let rows = actual_grouped(&buffer, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(buffer.get_by_seq(rows[0].0).unwrap().id, 0x200);
+    }
+
+    #[test]
+    fn buffer_generation_tracks_content_mutations_and_filter_sync_does_not() {
+        let mut buffer = TraceBuffer::new(4);
+        let filter = AnalysisFilter::default();
+        let dbc = DbcDatabase::default();
+        let start = buffer.generation();
+        buffer.push(TraceFrame::new_frame(1.0, 1, 0x100, false, true, vec![1]));
+        let after_push = buffer.generation();
+        assert_ne!(after_push, start);
+
+        // Filter configuration is a view concern; it does not invalidate data caches.
+        buffer.sync_channel_filter(1, &filter, &dbc);
+        assert_eq!(buffer.generation(), after_push);
+
+        buffer.set_capacity(2);
+        let after_capacity = buffer.generation();
+        assert_ne!(after_capacity, after_push);
+
+        buffer.push(TraceFrame::new_frame(2.0, 1, 0x200, false, true, vec![2]));
+        buffer.push(TraceFrame::new_frame(3.0, 1, 0x300, false, true, vec![3]));
+        let before_retain = buffer.generation();
+        buffer.retain(|f| f.id != 0x200);
+        assert_ne!(buffer.generation(), before_retain);
     }
 }

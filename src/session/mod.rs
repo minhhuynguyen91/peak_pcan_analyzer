@@ -605,6 +605,10 @@ impl SessionConfig {
                     collected_frame_count: 0,
                     collected_last_timestamp: 0.0,
                     collected_signals: Vec::new(),
+                    collected_version: 0,
+                    collected_dbc_generation: (0, 0),
+                    collected_message_groups: None,
+                    scaled_cache: None,
                     measure_time_enabled: false,
                     time_markers: [None, None],
                 }
@@ -1539,6 +1543,10 @@ mod tests {
                 collected_frame_count: 0,
                 collected_last_timestamp: 0.0,
                 collected_signals: Vec::new(),
+                collected_version: 0,
+                collected_dbc_generation: (0, 0),
+                collected_message_groups: None,
+                scaled_cache: None,
                 measure_time_enabled: false,
                 time_markers: [None, None],
             });
