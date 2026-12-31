@@ -277,6 +277,62 @@ fn default_widget_spec(name: &str) -> ([f32; 2], WidgetKind) {
                 monospace: false,
             },
         ),
+        "Checkbox" => (
+            [120.0, 32.0],
+            WidgetKind::Checkbox {
+                on_value: 1.0,
+                off_value: 0.0,
+                label: "Checkbox".to_string(),
+                send_on_change: true,
+            },
+        ),
+        "Radio Group" => (
+            [140.0, 80.0],
+            WidgetKind::RadioGroup {
+                options: Vec::new(),
+                label: "Mode".to_string(),
+                send_on_change: true,
+            },
+        ),
+        "Dial" => (
+            [110.0, 120.0],
+            WidgetKind::Dial {
+                min: None,
+                max: None,
+                unit: String::new(),
+                label: "Dial".to_string(),
+            },
+        ),
+        "Thermometer" => (
+            [70.0, 150.0],
+            WidgetKind::Thermometer {
+                min: None,
+                max: None,
+                warn_threshold: None,
+                danger_threshold: None,
+                unit: "°C".to_string(),
+                label: "Temp".to_string(),
+            },
+        ),
+        "Tank Level" => (
+            [90.0, 150.0],
+            WidgetKind::TankLevel {
+                min: None,
+                max: None,
+                fill_color: [0, 122, 255, 255],
+                show_percentage: true,
+                unit: "%".to_string(),
+                label: "Tank".to_string(),
+            },
+        ),
+        "Signal Tower" => (
+            [70.0, 160.0],
+            WidgetKind::SignalTower {
+                warn_threshold: Some(70.0),
+                danger_threshold: Some(90.0),
+                label: "Status".to_string(),
+            },
+        ),
         _ => (
             [100.0, 28.0],
             WidgetKind::TextLabel {
@@ -304,6 +360,12 @@ const PALETTE_WIDGETS: &[(&str, &str)] = &[
     ("🔣", "Hex Display"),
     ("🚦", "Multi-State LED"),
     ("📦", "Group Box"),
+    ("☑️", "Checkbox"),
+    ("🎯", "Radio Group"),
+    ("🎛️", "Dial"),
+    ("🌡️", "Thermometer"),
+    ("🛢️", "Tank Level"),
+    ("🚨", "Signal Tower"),
 ];
 
 /// Renders the canvas of a single panel: the grid backdrop, every widget (in
@@ -1600,7 +1662,7 @@ mod tests {
 
     #[test]
     fn every_palette_widget_has_a_matching_default_spec() {
-        assert_eq!(PALETTE_WIDGETS.len(), 16);
+        assert_eq!(PALETTE_WIDGETS.len(), 22);
         for &(_icon, name) in PALETTE_WIDGETS {
             let (size, kind) = default_widget_spec(name);
             assert!(size[0] > 0.0 && size[1] > 0.0, "bad size for {name}");
@@ -1622,6 +1684,12 @@ mod tests {
                     | ("Hex Display", WidgetKind::HexDisplay { .. })
                     | ("Multi-State LED", WidgetKind::MultiStateLed { .. })
                     | ("Group Box", WidgetKind::GroupBox { .. })
+                    | ("Checkbox", WidgetKind::Checkbox { .. })
+                    | ("Radio Group", WidgetKind::RadioGroup { .. })
+                    | ("Dial", WidgetKind::Dial { .. })
+                    | ("Thermometer", WidgetKind::Thermometer { .. })
+                    | ("Tank Level", WidgetKind::TankLevel { .. })
+                    | ("Signal Tower", WidgetKind::SignalTower { .. })
             );
             assert!(matches_kind, "palette {name} produced {kind:?}");
         }

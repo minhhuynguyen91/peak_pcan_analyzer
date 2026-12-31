@@ -242,6 +242,144 @@ pub fn render_widget(
             render_group_box(painter, rect, title, *border_color, dark_mode);
             None
         }
+        WidgetKind::Checkbox {
+            on_value,
+            off_value,
+            label,
+            ..
+        } => {
+            let response = render_checkbox(
+                ui,
+                rect,
+                current_val,
+                *on_value,
+                *off_value,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+            );
+            switch_outcome(&response, current_val, *on_value, *off_value)
+        }
+        WidgetKind::RadioGroup {
+            options,
+            label,
+            send_on_change: _,
+        } => {
+            let mut selected_value: Option<i64> = None;
+            render_radio_group(
+                ui,
+                rect,
+                current_val,
+                options,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+                &mut selected_value,
+            );
+            selected_value.map(|v| v as f64)
+        }
+        WidgetKind::Dial {
+            min,
+            max,
+            unit,
+            label,
+        } => {
+            let min = (*min)
+                .or_else(|| env_range.and_then(|(min, _)| min))
+                .unwrap_or(0.0);
+            let max = (*max)
+                .or_else(|| env_range.and_then(|(_, max)| max))
+                .unwrap_or(100.0);
+            render_dial(
+                ui,
+                rect,
+                current_val,
+                min,
+                max,
+                unit,
+                label,
+                base_id,
+                dark_mode,
+                edit_mode,
+            )
+        }
+        WidgetKind::Thermometer {
+            min,
+            max,
+            warn_threshold,
+            danger_threshold,
+            unit,
+            label,
+        } => {
+            let painter = ui.painter();
+            let min = (*min)
+                .or_else(|| env_range.and_then(|(min, _)| min))
+                .unwrap_or(0.0);
+            let max = (*max)
+                .or_else(|| env_range.and_then(|(_, max)| max))
+                .unwrap_or(100.0);
+            render_thermometer(
+                painter,
+                rect,
+                current_val,
+                min,
+                max,
+                *warn_threshold,
+                *danger_threshold,
+                unit,
+                label,
+                dark_mode,
+            );
+            None
+        }
+        WidgetKind::TankLevel {
+            min,
+            max,
+            fill_color,
+            show_percentage,
+            unit,
+            label,
+        } => {
+            let painter = ui.painter();
+            let min = (*min)
+                .or_else(|| env_range.and_then(|(min, _)| min))
+                .unwrap_or(0.0);
+            let max = (*max)
+                .or_else(|| env_range.and_then(|(_, max)| max))
+                .unwrap_or(100.0);
+            render_tank_level(
+                painter,
+                rect,
+                current_val,
+                min,
+                max,
+                *fill_color,
+                *show_percentage,
+                unit,
+                label,
+                dark_mode,
+            );
+            None
+        }
+        WidgetKind::SignalTower {
+            warn_threshold,
+            danger_threshold,
+            label,
+        } => {
+            let painter = ui.painter();
+            render_signal_tower(
+                painter,
+                rect,
+                current_val,
+                *warn_threshold,
+                *danger_threshold,
+                label,
+                dark_mode,
+            );
+            None
+        }
         WidgetKind::TextInput { .. } | WidgetKind::TextOutput { .. } => None,
     }
 }
@@ -1029,5 +1167,494 @@ fn render_group_box(
         painter.rect_filled(pill, 3.0, body_color(dark_mode, false));
         let tp = egui::Pos2::new(pill.left() + 4.0, pill.top() + 1.0);
         painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checkbox
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_checkbox(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    current_val: f64,
+    on_value: f64,
+    off_value: f64,
+    label: &str,
+    base_id: egui::Id,
+    dark_mode: bool,
+    edit_mode: bool,
+) -> Response {
+    let painter = ui.painter();
+    let box_side = rect.height().clamp(12.0, 24.0);
+    let box_rect = Rect::from_min_size(
+        egui::Pos2::new(rect.left(), rect.center().y - box_side / 2.0),
+        Vec2::new(box_side, box_side),
+    );
+    let on = (current_val - on_value).abs() < f64::EPSILON
+        || (current_val - off_value).abs() >= f64::EPSILON
+            && (current_val - on_value).abs() < (current_val - off_value).abs();
+
+    painter.rect_filled(box_rect, 4.0, body_color(dark_mode, edit_mode));
+    painter.rect_stroke(
+        box_rect,
+        4.0,
+        egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+        egui::StrokeKind::Middle,
+    );
+    if on {
+        painter.rect_filled(box_rect, 4.0, egui::Color32::from_rgb(0, 122, 255));
+        let c = box_rect.center();
+        let a = c + Vec2::new(-box_side * 0.24, box_side * 0.02);
+        let b = c + Vec2::new(-box_side * 0.06, box_side * 0.20);
+        let d = c + Vec2::new(box_side * 0.26, -box_side * 0.20);
+        painter.line_segment([a, b], egui::Stroke::new(2.5_f32, egui::Color32::WHITE));
+        painter.line_segment([b, d], egui::Stroke::new(2.5_f32, egui::Color32::WHITE));
+    }
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(12.0),
+            text_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(box_rect.right() + 8.0, rect.center().y - galley.size().y / 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let sense = if edit_mode { Sense::hover() } else { Sense::click() };
+    ui.interact(rect, base_id, sense)
+}
+
+// ---------------------------------------------------------------------------
+// RadioGroup
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_radio_group(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    current_val: f64,
+    options: &[crate::panel::EnumOption],
+    label: &str,
+    base_id: egui::Id,
+    dark_mode: bool,
+    edit_mode: bool,
+    selected_value: &mut Option<i64>,
+) {
+    let painter = ui.painter();
+    let rounded = current_val.round() as i64;
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            muted_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(rect.left(), rect.top() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let count = options.len().max(1);
+    let row_h = (rect.height() / count as f32).clamp(14.0, 24.0);
+    for (i, opt) in options.iter().enumerate() {
+        let row_rect = Rect::from_min_size(
+            egui::Pos2::new(rect.left(), rect.top() + i as f32 * row_h),
+            Vec2::new(rect.width(), row_h),
+        );
+        let selected = opt.value == rounded;
+        let center = egui::Pos2::new(row_rect.left() + row_h * 0.35, row_rect.center().y);
+        let radius = row_h * 0.32;
+        painter.circle_filled(center, radius, body_color(dark_mode, edit_mode));
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+        );
+        if selected {
+            painter.circle_filled(center, radius * 0.5, egui::Color32::from_rgb(0, 122, 255));
+        }
+        let galley = painter.layout_no_wrap(
+            opt.label.clone(),
+            egui::FontId::proportional(12.0),
+            text_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(
+            center.x + radius + 6.0,
+            row_rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+
+        if edit_mode {
+            continue;
+        }
+        let resp = ui.interact(row_rect, base_id.with(i), Sense::click());
+        if resp.clicked() {
+            *selected_value = Some(opt.value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dial (rotary knob)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_dial(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    current_val: f64,
+    min: f64,
+    max: f64,
+    unit: &str,
+    label: &str,
+    base_id: egui::Id,
+    dark_mode: bool,
+    edit_mode: bool,
+) -> Option<f64> {
+    let mut value = current_val;
+    let sense = if edit_mode {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let response = ui.interact(rect, base_id, sense);
+    let clamped = current_val.clamp(min, max);
+    let t = if max == min {
+        0.0
+    } else {
+        (clamped - min) / (max - min)
+    };
+
+    let mut changed = false;
+    if !edit_mode && response.dragged() {
+        // Vertical drag: the knob's full height sweeps the whole range.
+        let delta = response.drag_delta().y;
+        let new_t = ((t as f32) - delta / rect.height().max(40.0)).clamp(0.0, 1.0);
+        value = min + new_t as f64 * (max - min);
+        changed = true;
+    }
+
+    let painter = ui.painter();
+    let center = rect.center() - Vec2::new(0.0, rect.height() * 0.08);
+    let radius = rect.width().min(rect.height()) * 0.36;
+
+    // Knob body.
+    painter.circle_filled(center, radius, body_color(dark_mode, edit_mode));
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+    );
+
+    // Tick arc: 135° (lower-left) over the top to -135° (lower-right).
+    for i in 0..=10 {
+        let angle = (135.0 - i as f32 * 27.0).to_radians();
+        let outer = center
+            + Vec2::new(angle.cos() * (radius + 5.0), angle.sin() * (radius + 5.0));
+        let inner = center
+            + Vec2::new(angle.cos() * (radius + 1.0), angle.sin() * (radius + 1.0));
+        painter.line_segment([inner, outer], egui::Stroke::new(1.2_f32, muted_color(dark_mode)));
+    }
+
+    // Pointer needle.
+    let needle_angle = (135.0 - (t as f32) * 270.0).to_radians();
+    let tip = center
+        + Vec2::new(
+            needle_angle.cos() * radius * 0.85,
+            needle_angle.sin() * radius * 0.85,
+        );
+    painter.line_segment(
+        [center, tip],
+        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(220, 60, 60)),
+    );
+    painter.circle_filled(center, radius * 0.15, egui::Color32::from_gray(200));
+
+    let readout = if unit.is_empty() {
+        format!("{clamped:.1}")
+    } else {
+        format!("{clamped:.1} {unit}")
+    };
+    let galley =
+        painter.layout_no_wrap(readout, egui::FontId::proportional(12.0), text_color(dark_mode));
+    let tp = egui::Pos2::new(
+        rect.center().x - galley.size().x / 2.0,
+        rect.bottom() - galley.size().y - 14.0,
+    );
+    painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            muted_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            rect.bottom() - galley.size().y - 1.0,
+        );
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    changed.then(|| value.clamp(min, max))
+}
+
+// ---------------------------------------------------------------------------
+// Thermometer
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_thermometer(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    min: f64,
+    max: f64,
+    warn_threshold: Option<f64>,
+    danger_threshold: Option<f64>,
+    unit: &str,
+    label: &str,
+    dark_mode: bool,
+) {
+    let clamped = current_val.clamp(min, max);
+    let t = if max == min {
+        0.0
+    } else {
+        (clamped - min) / (max - min)
+    };
+
+    // Reserve space for the readout and label at the bottom.
+    let readout = if unit.is_empty() {
+        format!("{clamped:.1}")
+    } else {
+        format!("{clamped:.1} {unit}")
+    };
+    let readout_galley =
+        painter.layout_no_wrap(readout, egui::FontId::proportional(12.0), text_color(dark_mode));
+    let label_galley = if label.is_empty() {
+        None
+    } else {
+        Some(painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            muted_color(dark_mode),
+        ))
+    };
+    let bottom_h =
+        readout_galley.size().y + label_galley.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    let usable = Rect::from_min_max(
+        rect.left_top(),
+        egui::Pos2::new(rect.right(), rect.bottom() - bottom_h - 2.0),
+    );
+
+    let bulb_r = usable.width().min(usable.height()) * 0.22;
+    let tube_w = bulb_r * 1.1;
+    let tube_top = usable.top() + 4.0;
+    let bulb_center = egui::Pos2::new(usable.center().x, usable.bottom() - bulb_r - 2.0);
+    let tube_rect = Rect::from_min_size(
+        egui::Pos2::new(usable.center().x - tube_w / 2.0, tube_top),
+        Vec2::new(tube_w, bulb_center.y - tube_top),
+    );
+
+    let fluid_color = if danger_threshold.map(|dt| clamped >= dt).unwrap_or(false) {
+        egui::Color32::from_rgb(220, 60, 60)
+    } else if warn_threshold.map(|wt| clamped >= wt).unwrap_or(false) {
+        egui::Color32::from_rgb(255, 183, 77)
+    } else {
+        egui::Color32::from_rgb(46, 139, 87)
+    };
+
+    // Glass envelope.
+    painter.rect_filled(tube_rect, tube_w / 2.0, egui::Color32::from_gray(40));
+    painter.circle_filled(bulb_center, bulb_r, egui::Color32::from_gray(40));
+    // Fluid column + bulb.
+    let fill_top_y = tube_rect.bottom() - (t as f32) * tube_rect.height();
+    let fill_rect = Rect::from_min_size(
+        egui::Pos2::new(tube_rect.left(), fill_top_y),
+        Vec2::new(tube_w, (tube_rect.bottom() - fill_top_y).max(0.0)),
+    );
+    painter.rect_filled(fill_rect, tube_w / 2.0, fluid_color);
+    painter.circle_filled(bulb_center, bulb_r * 0.85, fluid_color);
+    painter.circle_stroke(
+        bulb_center,
+        bulb_r,
+        egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+    );
+    painter.rect_stroke(
+        tube_rect,
+        tube_w / 2.0,
+        egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+        egui::StrokeKind::Middle,
+    );
+    // Glass highlight.
+    painter.rect_filled(
+        Rect::from_min_size(
+            egui::Pos2::new(tube_rect.left() + tube_w * 0.15, tube_top + 3.0),
+            Vec2::new(tube_w * 0.2, (tube_rect.height() - 6.0).max(0.0)),
+        ),
+        2.0,
+        egui::Color32::from_white_alpha(30),
+    );
+
+    let tp = egui::Pos2::new(
+        rect.center().x - readout_galley.size().x / 2.0,
+        rect.bottom() - bottom_h,
+    );
+    painter.galley(tp, readout_galley, egui::Color32::TRANSPARENT);
+    if let Some(galley) = label_galley {
+        let tp = egui::Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            rect.bottom() - galley.size().y - 1.0,
+        );
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TankLevel
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_tank_level(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    min: f64,
+    max: f64,
+    fill_color: [u8; 4],
+    show_percentage: bool,
+    unit: &str,
+    label: &str,
+    dark_mode: bool,
+) {
+    let t = if max == min {
+        0.0
+    } else {
+        ((current_val - min) / (max - min)).clamp(0.0, 1.0)
+    };
+    let fill = egui::Color32::from_rgba_unmultiplied(
+        fill_color[0],
+        fill_color[1],
+        fill_color[2],
+        fill_color[3],
+    );
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            muted_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(rect.left(), rect.top() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let body_rect = rect.shrink(4.0);
+    painter.rect_filled(body_rect, 8.0, egui::Color32::from_gray(40));
+    painter.rect_stroke(
+        body_rect,
+        8.0,
+        egui::Stroke::new(1.5_f32, border_color(dark_mode)),
+        egui::StrokeKind::Middle,
+    );
+
+    let fill_h = body_rect.height() * t as f32;
+    let fluid = Rect::from_min_size(
+        egui::Pos2::new(body_rect.left(), body_rect.bottom() - fill_h),
+        Vec2::new(body_rect.width(), fill_h),
+    );
+    if fill_h > 0.0 {
+        painter.rect_filled(fluid, 7.0, fill);
+        if fill_h > 2.0 {
+            painter.line_segment(
+                [fluid.left_top(), fluid.right_top()],
+                egui::Stroke::new(1.5_f32, fill.linear_multiply(1.4)),
+            );
+        }
+    }
+
+    // Quarter-level markers on the right wall.
+    for i in 1..4 {
+        let y = body_rect.top() + body_rect.height() * i as f32 / 4.0;
+        painter.line_segment(
+            [
+                egui::Pos2::new(body_rect.right() - 10.0, y),
+                egui::Pos2::new(body_rect.right() - 2.0, y),
+            ],
+            egui::Stroke::new(1.2_f32, text_color(dark_mode)),
+        );
+    }
+
+    let overlay = if show_percentage {
+        format!("{:.0}%", t * 100.0)
+    } else if unit.is_empty() {
+        format!("{current_val:.1}")
+    } else {
+        format!("{current_val:.1} {unit}")
+    };
+    let galley =
+        painter.layout_no_wrap(overlay, egui::FontId::proportional(12.0), egui::Color32::WHITE);
+    let tp = egui::Pos2::new(
+        body_rect.center().x - galley.size().x / 2.0,
+        body_rect.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+}
+
+// ---------------------------------------------------------------------------
+// SignalTower (Andon stack light)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_signal_tower(
+    painter: &Painter,
+    rect: Rect,
+    current_val: f64,
+    warn_threshold: Option<f64>,
+    danger_threshold: Option<f64>,
+    label: &str,
+    dark_mode: bool,
+) {
+    let red_on = danger_threshold.map(|dt| current_val >= dt).unwrap_or(false);
+    let amber_on =
+        !red_on && warn_threshold.map(|wt| current_val >= wt).unwrap_or(false);
+    let green_on = !red_on && !amber_on;
+
+    if !label.is_empty() {
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            muted_color(dark_mode),
+        );
+        let tp = egui::Pos2::new(rect.left(), rect.top() - galley.size().y - 2.0);
+        painter.galley(tp, galley, egui::Color32::TRANSPARENT);
+    }
+
+    let body = rect.shrink(4.0);
+    let gap = 2.0;
+    let row_h = (body.height() - 2.0 * gap) / 3.0;
+    let lamps = [
+        (egui::Color32::from_rgb(220, 60, 60), red_on),
+        (egui::Color32::from_rgb(255, 183, 77), amber_on),
+        (egui::Color32::from_rgb(46, 139, 87), green_on),
+    ];
+    for (i, (color, lit)) in lamps.iter().enumerate() {
+        let y = body.top() + i as f32 * (row_h + gap);
+        let lamp_rect = Rect::from_min_size(
+            egui::Pos2::new(body.left(), y),
+            Vec2::new(body.width(), row_h),
+        );
+        let fill = if *lit { *color } else { color.linear_multiply(0.18) };
+        painter.rect_filled(lamp_rect, row_h * 0.45, fill);
+        painter.rect_stroke(
+            lamp_rect,
+            row_h * 0.45,
+            egui::Stroke::new(1.2_f32, border_color(dark_mode)),
+            egui::StrokeKind::Middle,
+        );
+        if *lit {
+            let hl = lamp_rect.center() + Vec2::new(0.0, -row_h * 0.18);
+            painter.circle_filled(hl, row_h * 0.16, egui::Color32::from_white_alpha(90));
+        }
     }
 }

@@ -1007,6 +1007,52 @@ pub enum WidgetKind {
         label: String,
         monospace: bool,
     },
+    Checkbox {
+        on_value: f64,
+        off_value: f64,
+        label: String,
+        send_on_change: bool,
+    },
+    RadioGroup {
+        options: Vec<EnumOption>,
+        label: String,
+        send_on_change: bool,
+    },
+    Dial {
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        unit: String,
+        label: String,
+    },
+    Thermometer {
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        warn_threshold: Option<f64>,
+        danger_threshold: Option<f64>,
+        unit: String,
+        label: String,
+    },
+    TankLevel {
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        fill_color: [u8; 4],
+        show_percentage: bool,
+        unit: String,
+        label: String,
+    },
+    SignalTower {
+        #[serde(default)]
+        warn_threshold: Option<f64>,
+        #[serde(default)]
+        danger_threshold: Option<f64>,
+        label: String,
+    },
 }
 
 impl Default for WidgetKind {

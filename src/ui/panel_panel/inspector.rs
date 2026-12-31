@@ -945,6 +945,249 @@ pub fn render_inspector(
                         changed = true;
                     }
                 }
+                WidgetKind::Checkbox {
+                    on_value,
+                    off_value,
+                    label,
+                    send_on_change,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("On value");
+                        if ui.add(egui::DragValue::new(on_value).speed(0.1)).changed() {
+                            changed = true;
+                        }
+                        ui.label("Off value");
+                        if ui.add(egui::DragValue::new(off_value).speed(0.1)).changed() {
+                            changed = true;
+                        }
+                    });
+                    if ui.checkbox(send_on_change, "Send on change").changed() {
+                        changed = true;
+                    }
+                }
+                WidgetKind::RadioGroup {
+                    options,
+                    label,
+                    send_on_change,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    if ui.checkbox(send_on_change, "Send on change").changed() {
+                        changed = true;
+                    }
+                    if let DataBinding::DbcSignal {
+                        channel,
+                        message_id,
+                        ..
+                    } = &widget.binding
+                    {
+                        let dbc = if channel.0 == 1 { dbc_can1 } else { dbc_can2 };
+                        if ui.button("Import from Bound DBC Signal").clicked() {
+                            if let DataBinding::DbcSignal { signal_name, .. } = &widget.binding {
+                                if let Some((is_ext, _, signals)) =
+                                    lookup_message_signals(dbc, *message_id)
+                                {
+                                    if let Some(sig) = signals.iter().find(|s| s.name == *signal_name)
+                                    {
+                                        let descs = dbc.signal_value_descriptions(
+                                            *message_id,
+                                            is_ext,
+                                            &sig.name,
+                                        );
+                                        options.clear();
+                                        for (v, lbl) in descs {
+                                            options.push(crate::panel::EnumOption {
+                                                value: v as i64,
+                                                label: lbl.clone(),
+                                            });
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut to_remove: Option<usize> = None;
+                    for (i, opt) in options.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::DragValue::new(&mut opt.value)).changed() {
+                                changed = true;
+                            }
+                            if ui.text_edit_singleline(&mut opt.label).changed() {
+                                changed = true;
+                            }
+                            if ui.button("Remove").clicked() {
+                                to_remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = to_remove {
+                        options.remove(i);
+                        changed = true;
+                    }
+                    if ui.button("+ Add Option").clicked() {
+                        options.push(crate::panel::EnumOption {
+                            value: 0,
+                            label: "New".to_string(),
+                        });
+                        changed = true;
+                    }
+                }
+                WidgetKind::Dial {
+                    min,
+                    max,
+                    unit,
+                    label,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        changed |= optional_range_field(ui, "Min", min);
+                        changed |= optional_range_field(ui, "Max", max);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Unit");
+                        if ui.text_edit_singleline(unit).changed() {
+                            changed = true;
+                        }
+                    });
+                }
+                WidgetKind::Thermometer {
+                    min,
+                    max,
+                    warn_threshold,
+                    danger_threshold,
+                    unit,
+                    label,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        changed |= optional_range_field(ui, "Min", min);
+                        changed |= optional_range_field(ui, "Max", max);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Warn threshold");
+                        let mut has = warn_threshold.is_some();
+                        if ui.checkbox(&mut has, "Enable").changed() {
+                            *warn_threshold = if has { Some(0.0) } else { None };
+                            changed = true;
+                        }
+                        if let Some(w) = warn_threshold {
+                            if ui.add(egui::DragValue::new(w).speed(0.1)).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Danger threshold");
+                        let mut has = danger_threshold.is_some();
+                        if ui.checkbox(&mut has, "Enable").changed() {
+                            *danger_threshold = if has { Some(0.0) } else { None };
+                            changed = true;
+                        }
+                        if let Some(d) = danger_threshold {
+                            if ui.add(egui::DragValue::new(d).speed(0.1)).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Unit");
+                        if ui.text_edit_singleline(unit).changed() {
+                            changed = true;
+                        }
+                    });
+                }
+                WidgetKind::TankLevel {
+                    min,
+                    max,
+                    fill_color,
+                    show_percentage,
+                    unit,
+                    label,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        changed |= optional_range_field(ui, "Min", min);
+                        changed |= optional_range_field(ui, "Max", max);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Fill color");
+                        let mut c = egui::Color32::from_rgba_unmultiplied(
+                            fill_color[0],
+                            fill_color[1],
+                            fill_color[2],
+                            fill_color[3],
+                        );
+                        if ui.color_edit_button_srgba(&mut c).changed() {
+                            fill_color[0] = c.r();
+                            fill_color[1] = c.g();
+                            fill_color[2] = c.b();
+                            fill_color[3] = c.a();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(show_percentage, "Show percentage").changed() {
+                            changed = true;
+                        }
+                        ui.label("Unit");
+                        if ui.text_edit_singleline(unit).changed() {
+                            changed = true;
+                        }
+                    });
+                }
+                WidgetKind::SignalTower {
+                    warn_threshold,
+                    danger_threshold,
+                    label,
+                } => {
+                    ui.label("Label");
+                    if ui.text_edit_singleline(label).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Warn threshold");
+                        let mut has = warn_threshold.is_some();
+                        if ui.checkbox(&mut has, "Enable").changed() {
+                            *warn_threshold = if has { Some(0.0) } else { None };
+                            changed = true;
+                        }
+                        if let Some(w) = warn_threshold {
+                            if ui.add(egui::DragValue::new(w).speed(0.1)).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Danger threshold");
+                        let mut has = danger_threshold.is_some();
+                        if ui.checkbox(&mut has, "Enable").changed() {
+                            *danger_threshold = if has { Some(0.0) } else { None };
+                            changed = true;
+                        }
+                        if let Some(d) = danger_threshold {
+                            if ui.add(egui::DragValue::new(d).speed(0.1)).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
                 WidgetKind::TextInput {
                     placeholder,
                     label,

@@ -86,7 +86,7 @@ text field is active:
 
 ## Widgets
 
-The palette contains 16 widget types. Each widget has a name/label, geometry,
+The palette contains 22 widget types. Each widget has a name/label, geometry,
 and a data binding; the Property Inspector exposes the type-specific properties
 listed below.
 
@@ -108,16 +108,22 @@ listed below.
 | **Hex Display** | Displays the bound numeric value as hexadecimal | Label, Byte width (1/2/4/8), Uppercase, Show prefix |
 | **Multi-State LED** | Maps integer values to colored states | Label, Default color, States (value + color + label, add/remove); **Import from Bound DBC Signal** fills states from the signal's value descriptions |
 | **Group Box** | Background container for grouping widgets | Title, Border color |
+| **Checkbox** | Square two-state toggle that writes `On value` or `Off value` | Label, On value, Off value, Send on change |
+| **Radio Group** | Vertically stacked radio buttons mapping integer values to labels | Label, Options (value + label, add/remove), Send on change; **Import from Bound DBC Signal** fills options from the signal's value descriptions |
+| **Dial** | Rotary knob input; drag vertically to sweep the range | Label, Min, Max, Unit |
+| **Thermometer** | Bulb-style temperature readout colored by thresholds | Label, Min, Max, Warn threshold, Danger threshold, Unit |
+| **Tank Level** | Vertical tank fill indicator with quarter-level markers | Label, Min, Max, Fill color, Show percentage, Unit |
+| **Signal Tower** | Red/amber/green Andon stack light driven by thresholds | Label, Warn threshold, Danger threshold |
 
 Group boxes are always drawn beneath other widgets regardless of insertion
 order.
 
 > **Note:** Interactive widgets write their bound value whenever the user
-> changes them in Preview Mode. The `Send on change` flag on Switch, Numeric
-> Input, and Enum ComboBox is stored and editable but does not currently gate
-> transmission. For Text Input, `Send on Enter` does control commit timing:
-> when enabled, text is committed on Enter or when focus leaves the field;
-> when disabled, text is committed as it changes.
+> changes them in Preview Mode. The `Send on change` flag on Switch, Checkbox,
+> Numeric Input, Enum ComboBox, and Radio Group is stored and editable but does
+> not currently gate transmission. For Text Input, `Send on Enter` does control
+> commit timing: when enabled, text is committed on Enter or when focus leaves
+> the field; when disabled, text is committed as it changes.
 
 ## Data bindings
 
@@ -152,8 +158,10 @@ Source**:
 - Environment variable bindings update the variable in place while preserving
   its type (Float/Int/Bool/String). Numeric updates are clamped to the bound
   variable's optional `min_value`/`max_value`.
-- Slider and Gauge Min/Max default to the bound Env Var's bounds when left in
-  **Auto** mode; explicit widget limits override those defaults.
+- Slider, Dial, Thermometer, and Tank Level Min/Max default to the bound Env
+  Var's bounds when left in **Auto** mode; explicit widget limits override
+  those defaults. Gauge, Dial, Thermometer, and Tank Level show their range in
+  the same Auto fashion.
 - Text Input / Text Output widgets use the text read/write path (`Text Output`
   shows prefix + text + suffix; `Text Input` edits the string value of an
   environment variable), while all other widgets read and write numeric
