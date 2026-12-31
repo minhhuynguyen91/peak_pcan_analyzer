@@ -222,6 +222,70 @@ print("unlocked, key =", key.hex())
 
 ---
 
+### 6. CAN Fault & Error Injection (`src/control_api/faults.rs`)
+
+Fault rules are applied to outbound frames from the CAN Interactive Generator (and to frames sent through the virtual bus) right before transmission. Only the outbound clone is mutated — the configured TX entries are never modified. The same rule store is shared with the **Fault Injector** popup in the GUI.
+
+#### `GET /faults`
+Returns the master arm state, telemetry counters and all configured rules.
+
+```json
+{
+  "master_enabled": true,
+  "active_count": 1,
+  "total_injected": 42,
+  "rules": [
+    {
+      "id": 1,
+      "name": "CRC invert",
+      "enabled": true,
+      "channel": 1,
+      "target_can_id": 801,
+      "is_extended": false,
+      "kind": { "type": "corrupt_crc", "byte_index": 7, "xor_mask": 255 },
+      "duration": { "mode": "continuous" },
+      "injected_count": 42
+    }
+  ]
+}
+```
+
+#### `POST /faults`
+Creates (and optionally arms) a fault rule.
+
+```json
+{
+  "name": "CRC invert",
+  "channel": 1,
+  "target_can_id": "0x321",
+  "is_extended": false,
+  "kind": { "type": "corrupt_crc", "byte_index": 7, "xor_mask": 255 },
+  "duration": { "mode": "shot_count", "remaining": 5, "total": 5 },
+  "enabled": true
+}
+```
+
+Supported `kind.type` values:
+
+| `type` | Fields | Effect |
+| :--- | :--- | :--- |
+| `corrupt_crc` | `byte_index`, `xor_mask` | XOR the target byte (e.g. `255` = invert, `1` = single-bit flip). |
+| `freeze_counter` | `byte_index`, `bit_mask` | Hold the masked nibble/byte at its value when armed (`15` = low nibble, `240` = high nibble, `255` = full byte). |
+| `skip_counter` | `byte_index`, `bit_mask`, `step` | Add `+step` to the masked counter field. |
+| `dlc_mismatch` | `forced_dlc` | Truncate/zero-pad the payload (Classic CAN ≤ 8, CAN FD ≤ 64). |
+| `payload_xor_mask` | `offset`, `mask` (byte array) | XOR a custom mask starting at `offset`. |
+| `drop_frame` | – | Suppress the frame completely (simulates node loss / timeout). |
+| `dual_channel_bit_collision` | `disturb_channel` | Send the valid frame on the target channel and an inverted copy on `disturb_channel` to force a real Bit Error. Disarmed automatically when the disturb channel is not initialized in CAN mode. |
+
+`duration.mode` is `continuous`, `shot_count` (`remaining`/`total`) or `timed_ms` (`duration_ms`). `target_can_id` accepts a decimal integer or a `0x`-prefixed hex string. `enabled` defaults to `true`; `duration` defaults to `continuous`.
+- Response: `{ "rule": { ... }, "active_count": 1 }`
+
+#### `POST /faults/clear`
+Emergency stop + clear: disarms every armed rule, then removes all rules.
+- Response: `{ "disarmed": 1, "cleared": 1 }`
+
+---
+
 ## Example (`curl`)
 
 ```bash

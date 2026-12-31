@@ -15,6 +15,7 @@ use crate::state::{
     parse_hex_bytes, ChannelDiagnosticsState, ChannelProtocol, LinMode, SecurityProviderType,
     TesterPresentConfig, UdsAddressing, UdsServiceEntry,
 };
+use crate::tx_generator::fault::FaultRule;
 use crate::tx_generator::{ChannelTxList, TxMessageEntry};
 use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp, PlotStyle};
 
@@ -331,6 +332,10 @@ pub struct SessionConfig {
     pub show_can2_window: bool,
     #[serde(default)]
     pub tx_list: ChannelTxList,
+    /// Persisted fault-injection rules. Always restored disarmed so opening a
+    /// saved workspace never immediately corrupts a live vehicle bus.
+    #[serde(default)]
+    pub fault_rules: Vec<FaultRule>,
     #[serde(default)]
     pub lin_list: ChannelLinList,
     #[serde(default)]
@@ -359,6 +364,12 @@ impl SessionConfig {
     pub fn from_app(app: &PcanProFdApp) -> Self {
         let ui_guard = app.trace_ui.lock().unwrap();
         let tx_list = app.stats.tx_list.lock().unwrap().clone();
+        let fault_rules = app
+            .stats
+            .faults
+            .lock()
+            .map(|store| store.rules.clone())
+            .unwrap_or_default();
         let lin_list = app.stats.lin_list.lock().unwrap().clone();
         let diagnostics = app.stats.diagnostics.lock().unwrap();
         let script = app.script.lock().unwrap();
@@ -496,6 +507,7 @@ impl SessionConfig {
             show_can1_window: ui_guard.show_can1_window,
             show_can2_window: ui_guard.show_can2_window,
             tx_list,
+            fault_rules,
             lin_list,
             script_paths,
             active_script_path,
@@ -587,6 +599,38 @@ impl SessionConfig {
 
         if let Ok(mut tx_guard) = app.stats.tx_list.lock() {
             *tx_guard = self.tx_list;
+        }
+
+        if let Ok(mut fault_store) = app.stats.faults.lock() {
+            fault_store.rules = self
+                .fault_rules
+                .into_iter()
+                .map(|mut rule| {
+                    // Safety: loading a workspace must never arm a rule that
+                    // corrupts a live bus. Rules are restored disarmed with a
+                    // fresh telemetry counter and burst budget.
+                    rule.disarm();
+                    rule.injected_count = 0;
+                    if let crate::tx_generator::fault::InjectionDuration::ShotCount {
+                        remaining,
+                        total,
+                    } = &mut rule.duration
+                    {
+                        *remaining = *total;
+                    }
+                    rule
+                })
+                .collect();
+            fault_store.master_enabled = true;
+            fault_store.total_injected = 0;
+            fault_store.next_rule_id = fault_store
+                .rules
+                .iter()
+                .map(|rule| rule.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .max(1);
         }
 
         if let Ok(mut lin_guard) = app.stats.lin_list.lock() {
@@ -1089,6 +1133,7 @@ mod tests {
                 show_tx_window: true,
                 selected_msg: None,
             },
+            fault_rules: Vec::new(),
             lin_list: ChannelLinList {
                 lin1_entries: vec![LinMessageEntry::new(1, 1)],
                 lin2_entries: vec![LinMessageEntry::new(2, 1)],
@@ -1748,6 +1793,71 @@ mod tests {
         assert_eq!(
             app.stats.env_vars.lock().unwrap()["rpm"].value,
             crate::panel::EnvVarType::Int(1200)
+        );
+    }
+
+    #[test]
+    fn fault_rules_are_saved_but_restored_disarmed() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        {
+            let mut store = stats.faults.lock().unwrap();
+            let id = store.allocate_id();
+            let mut rule = FaultRule::new(
+                id,
+                "CRC invert",
+                1,
+                0x321,
+                false,
+                crate::tx_generator::fault::FaultKind::CorruptCrc {
+                    byte_index: 7,
+                    xor_mask: 0xFF,
+                },
+                crate::tx_generator::fault::InjectionDuration::shot(5),
+            );
+            rule.arm();
+            rule.injected_count = 4;
+            store.rules.push(rule);
+            store.total_injected = 4;
+        }
+
+        let cfg = SessionConfig::from_app(&app);
+        assert_eq!(cfg.fault_rules.len(), 1);
+        assert!(cfg.fault_rules[0].enabled, "saved state reflects live arming");
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.fault_rules.len(), 1);
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let restored_stats = Arc::new(crate::state::SharedStats::default());
+        let mut restored_app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&restored_stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        loaded.apply_to_app(&mut restored_app).unwrap();
+
+        let store = restored_stats.faults.lock().unwrap();
+        assert_eq!(store.rules.len(), 1);
+        assert_eq!(store.rules[0].name, "CRC invert");
+        assert_eq!(store.rules[0].target_can_id, 0x321);
+        assert!(!store.rules[0].enabled, "reloaded rules must be disarmed");
+        assert_eq!(store.rules[0].injected_count, 0);
+        assert_eq!(store.total_injected, 0);
+        assert!(store.master_enabled);
+        assert_eq!(store.next_rule_id, 2);
+        assert_eq!(
+            store.rules[0].duration,
+            crate::tx_generator::fault::InjectionDuration::ShotCount {
+                remaining: 5,
+                total: 5
+            }
         );
     }
 }

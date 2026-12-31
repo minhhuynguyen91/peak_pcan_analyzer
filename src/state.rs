@@ -15,6 +15,9 @@ use crate::dbc::DbcDatabase;
 use crate::filter::{TraceBuffer, TraceEventKind, TraceFrame};
 use crate::lin_generator::ChannelLinList;
 use crate::panel::{EnvVarStore, PanelRuntimeState};
+use crate::tx_generator::fault::{
+    channel_label, format_hex_bytes, FaultAction, FaultKind, FaultStore, OutboundCanFrame,
+};
 use crate::tx_generator::ChannelTxList;
 use crate::uds_dtc::status_mask::DtcStatusMask;
 
@@ -822,6 +825,8 @@ pub enum ConsoleLogKind {
     ScriptError,
     CanRxErr,
     CanTxErr,
+    /// Fault-injection telemetry: first hit, auto-disarm and safety warnings.
+    FaultInjection,
 }
 
 #[derive(Clone, Debug)]
@@ -830,6 +835,22 @@ pub struct ConsoleLogEntry {
     pub kind: ConsoleLogKind,
     pub source: String,
     pub message: String,
+}
+
+/// Transmission plan for one Interactive Generator outbound frame after the
+/// armed fault rules have been evaluated.
+#[derive(Clone, Debug, Default)]
+pub struct OutboundTxPlan {
+    /// Frames to transmit, in order. Empty when the frame was dropped.
+    pub frames: Vec<OutboundCanFrame>,
+    /// True when at least one fault rule fired for this frame.
+    pub fault_tagged: bool,
+}
+
+impl OutboundTxPlan {
+    pub fn is_dropped(&self) -> bool {
+        self.frames.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -854,6 +875,9 @@ pub struct SharedStats {
     next_script_env_var_subscriber_id: AtomicU64,
     pub measurement_start: Mutex<Option<Instant>>,
     pub tx_list: Mutex<ChannelTxList>,
+    /// Armed fault-injection rules shared by the Fault Injector popup, the TX
+    /// worker, the virtual bus backend and the HTTP Control API.
+    pub faults: Mutex<FaultStore>,
     pub lin_list: Mutex<ChannelLinList>,
     pub lin_modes: Mutex<[LinMode; 2]>,
     pub lin_active_tables: Mutex<[String; 2]>,
@@ -1207,6 +1231,147 @@ impl SharedStats {
             },
         );
         Ok(())
+    }
+
+    /// Number of currently armed fault rules (launcher badge / master bar).
+    pub fn fault_active_count(&self) -> usize {
+        self.faults.lock().map(|guard| guard.active_count()).unwrap_or(0)
+    }
+
+    /// Applies the armed fault rules to an outbound CAN frame right before it
+    /// is handed to `PCANBasic` / the virtual bus.
+    ///
+    /// `open_channels` reports which channels are currently initialized in CAN
+    /// mode (`[Ch A, Ch B]`). A `DualChannelBitCollision` rule whose disturb
+    /// channel is unavailable (disabled, LIN mode or listen-only) is disarmed
+    /// with a clear `[FAULT]` console warning instead of failing silently.
+    pub fn apply_outbound_faults(
+        &self,
+        frame: &mut OutboundCanFrame,
+        open_channels: [bool; 2],
+    ) -> FaultAction {
+        let now = crate::tx_generator::fault::now_ms();
+        let mut logs: Vec<ConsoleLogEntry> = Vec::new();
+        let mut store = match self.faults.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.set_error(Some("Fault rule store lock is poisoned".to_string()));
+                return FaultAction::PassUnmodified;
+            }
+        };
+        if !store.master_enabled || store.active_count() == 0 {
+            return FaultAction::PassUnmodified;
+        }
+
+        // Safety guard: never trigger a physical collision on a channel that
+        // is not initialized in CAN mode.
+        for rule in store.rules.iter_mut() {
+            if !rule.enabled || !rule.matches(frame) {
+                continue;
+            }
+            if let FaultKind::DualChannelBitCollision { disturb_channel } = rule.kind {
+                let available = (1..=2).contains(&disturb_channel)
+                    && open_channels[(disturb_channel - 1) as usize];
+                if !available {
+                    rule.disarm();
+                    logs.push(ConsoleLogEntry {
+                        timestamp_sec: self.elapsed_sec(),
+                        kind: ConsoleLogKind::FaultInjection,
+                        source: format!("[FAULT] Ch {}", channel_label(rule.channel)),
+                        message: format!(
+                            "Rule '{}' auto-disarmed: disturb Channel {} is not initialized in CAN mode (disabled / LIN / listen-only). Dual-channel bit collision skipped.",
+                            rule.name,
+                            channel_label(disturb_channel)
+                        ),
+                    });
+                }
+            }
+        }
+
+        let original_hex = format_hex_bytes(&frame.data);
+        let before: Vec<(u64, u64, bool)> = store
+            .rules
+            .iter()
+            .map(|rule| (rule.id, rule.injected_count, rule.enabled))
+            .collect();
+        let action = store.apply(frame, now);
+
+        for rule in store.rules.iter() {
+            let Some((_, previous_count, was_enabled)) = before
+                .iter()
+                .find(|(id, _, _)| *id == rule.id)
+                .copied()
+            else {
+                continue;
+            };
+            if rule.injected_count <= previous_count {
+                continue;
+            }
+            if previous_count == 0 {
+                logs.push(ConsoleLogEntry {
+                    timestamp_sec: self.elapsed_sec(),
+                    kind: ConsoleLogKind::FaultInjection,
+                    source: format!("[FAULT] Ch {}", channel_label(rule.channel)),
+                    message: format!(
+                        "{} · {} · {} | payload {} -> {}",
+                        rule.name,
+                        rule.target_label(),
+                        rule.kind.describe(),
+                        original_hex,
+                        format_hex_bytes(&frame.data)
+                    ),
+                });
+            }
+            if was_enabled && !rule.enabled {
+                logs.push(ConsoleLogEntry {
+                    timestamp_sec: self.elapsed_sec(),
+                    kind: ConsoleLogKind::FaultInjection,
+                    source: format!("[FAULT] Ch {}", channel_label(rule.channel)),
+                    message: format!(
+                        "Rule '{}' auto-disarmed after {} injected frame(s).",
+                        rule.name, rule.injected_count
+                    ),
+                });
+            }
+        }
+        drop(store);
+
+        for entry in logs {
+            self.push_console_log(entry);
+        }
+        action
+    }
+
+    /// Evaluates the fault pipeline for one Interactive Generator outbound
+    /// frame and returns the frames that must actually be transmitted.
+    pub fn plan_outbound_tx(
+        &self,
+        mut frame: OutboundCanFrame,
+        open_channels: [bool; 2],
+    ) -> OutboundTxPlan {
+        let action = self.apply_outbound_faults(&mut frame, open_channels);
+        let fault_tagged = action.is_injected();
+        match action {
+            FaultAction::PassUnmodified | FaultAction::SendMutated => OutboundTxPlan {
+                frames: vec![frame],
+                fault_tagged,
+            },
+            FaultAction::Drop => OutboundTxPlan {
+                frames: Vec::new(),
+                fault_tagged,
+            },
+            FaultAction::SendWithCollision { collision_frame } => {
+                let mut frames = vec![frame];
+                let disturb = collision_frame.channel;
+                if (1..=2).contains(&disturb) && open_channels[(disturb - 1) as usize] {
+                    frames.push(collision_frame);
+                }
+                OutboundTxPlan {
+                    frames,
+                    fault_tagged,
+                }
+            }
+        }
     }
 
     pub fn elapsed_sec(&self) -> f64 {
@@ -1617,5 +1782,106 @@ BO_ 291 TestMessage: 8 Node
         );
         channel.dtc_state.cdd_dtc_entries.clear();
         assert!(channel.dtc_state.cdd_dtc_entries.is_empty());
+    }
+
+    #[test]
+    fn fault_pipeline_tags_mutations_logs_first_hit_and_auto_disarms() {
+        let stats = SharedStats::default();
+        {
+            let mut store = stats.faults.lock().unwrap();
+            let id = store.allocate_id();
+            let mut rule = crate::tx_generator::fault::FaultRule::new(
+                id,
+                "CRC invert",
+                1,
+                0x123,
+                false,
+                FaultKind::CorruptCrc {
+                    byte_index: 7,
+                    xor_mask: 0xFF,
+                },
+                crate::tx_generator::fault::InjectionDuration::shot(2),
+            );
+            rule.arm();
+            store.rules.push(rule);
+        }
+
+        let clean = OutboundCanFrame::new(1, 0x123, false, false, vec![0u8; 8]);
+        let first = stats.plan_outbound_tx(clean.clone(), [true, true]);
+        assert!(first.fault_tagged);
+        assert_eq!(first.frames.len(), 1);
+        assert_eq!(first.frames[0].data[7], 0xFF);
+        let second = stats.plan_outbound_tx(clean.clone(), [true, true]);
+        assert!(second.fault_tagged);
+        assert_eq!(second.frames[0].data[7], 0xFF);
+        // Burst exhausted: rule auto-disarmed, third frame passes clean.
+        let third = stats.plan_outbound_tx(clean, [true, true]);
+        assert!(!third.fault_tagged);
+        assert_eq!(third.frames[0].data[7], 0x00);
+
+        {
+            let store = stats.faults.lock().unwrap();
+            assert_eq!(store.total_injected, 2);
+            assert_eq!(store.rules[0].injected_count, 2);
+            assert!(!store.rules[0].enabled);
+        }
+        let logs = stats.console_logs.lock().unwrap();
+        assert!(logs
+            .iter()
+            .any(|entry| entry.kind == ConsoleLogKind::FaultInjection
+                && entry.source.starts_with("[FAULT]")));
+        assert!(logs
+            .iter()
+            .any(|entry| entry.kind == ConsoleLogKind::FaultInjection
+                && entry.message.contains("auto-disarmed")));
+    }
+
+    #[test]
+    fn collision_rule_is_disarmed_when_disturb_channel_is_not_initialized() {
+        let stats = SharedStats::default();
+        {
+            let mut store = stats.faults.lock().unwrap();
+            let id = store.allocate_id();
+            let mut rule = crate::tx_generator::fault::FaultRule::new(
+                id,
+                "Bit collision",
+                1,
+                0x321,
+                false,
+                FaultKind::DualChannelBitCollision { disturb_channel: 2 },
+                crate::tx_generator::fault::InjectionDuration::Continuous,
+            );
+            rule.arm();
+            store.rules.push(rule);
+        }
+
+        // Channel B is not initialized in CAN mode (disabled / LIN / listen-only).
+        let frame = OutboundCanFrame::new(1, 0x321, false, false, vec![0xAA, 0x55]);
+        let plan = stats.plan_outbound_tx(frame, [true, false]);
+        assert!(!plan.fault_tagged);
+        assert_eq!(plan.frames.len(), 1);
+        assert_eq!(plan.frames[0].data, vec![0xAA, 0x55]);
+        {
+            let store = stats.faults.lock().unwrap();
+            assert!(!store.rules[0].enabled, "rule must be disarmed by guard");
+            assert_eq!(store.total_injected, 0);
+        }
+        {
+            let logs = stats.console_logs.lock().unwrap();
+            assert!(logs.iter().any(|entry| entry.kind == ConsoleLogKind::FaultInjection
+                && entry.message.contains("auto-disarmed")
+                && entry.message.contains("listen-only")));
+        }
+
+        // Re-arm with both channels open: valid frame on Ch A + inverted copy on Ch B.
+        stats.faults.lock().unwrap().rules[0].arm();
+        let frame = OutboundCanFrame::new(1, 0x321, false, false, vec![0xAA, 0x55]);
+        let plan = stats.plan_outbound_tx(frame, [true, true]);
+        assert!(plan.fault_tagged);
+        assert_eq!(plan.frames.len(), 2);
+        assert_eq!(plan.frames[0].channel, 1);
+        assert_eq!(plan.frames[0].data, vec![0xAA, 0x55]);
+        assert_eq!(plan.frames[1].channel, 2);
+        assert_eq!(plan.frames[1].data, vec![0x55, 0xAA]);
     }
 }

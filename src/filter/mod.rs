@@ -59,6 +59,9 @@ pub struct TraceFrame {
     pub is_rx: bool,
     pub data: Vec<u8>,
     pub error_detail: Option<CanErrorDetail>,
+    /// True when this TX frame was produced by an armed fault-injection rule
+    /// (`[FAULT]` badge in the Trace table).
+    pub fault_tagged: bool,
 }
 
 impl TraceFrame {
@@ -83,6 +86,7 @@ impl TraceFrame {
             is_rx,
             data,
             error_detail: None,
+            fault_tagged: false,
         }
     }
 
@@ -107,6 +111,7 @@ impl TraceFrame {
             is_rx,
             data,
             error_detail: None,
+            fault_tagged: false,
         }
     }
 
@@ -124,6 +129,7 @@ impl TraceFrame {
             is_rx: true,
             data,
             error_detail: None,
+            fault_tagged: false,
         }
     }
 
@@ -145,7 +151,14 @@ impl TraceFrame {
             is_rx: is_rx_err,
             data: detail.related_data.clone().unwrap_or_default(),
             error_detail: Some(detail),
+            fault_tagged: false,
         }
+    }
+
+    /// Marks this frame as fault-injected (`[FAULT]` trace badge).
+    pub fn with_fault_tag(mut self, fault_tagged: bool) -> Self {
+        self.fault_tagged = fault_tagged;
+        self
     }
 
     pub fn id_hex(&self) -> String {

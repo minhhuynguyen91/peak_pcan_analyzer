@@ -1328,6 +1328,9 @@ fn render_detail_row(
 }
 
 fn direction_badge(frame: &TraceFrame, is_err: bool, dark_mode: bool) -> (&'static str, Color32) {
+    if frame.fault_tagged && !is_err {
+        return ("FAULT", AppColors::stop_coral(dark_mode));
+    }
     match (is_err, frame.is_rx) {
         (true, true) => ("RxErr", AppColors::stop_coral(dark_mode)),
         (true, false) => ("TxErr", AppColors::stop_coral(dark_mode)),

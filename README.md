@@ -90,6 +90,16 @@ See [`docs/PANEL_DESIGNER.md`](docs/PANEL_DESIGNER.md) for the full guide, widge
 * DBC signal lookup and editable physical values.
 * Raw-byte and decoded-signal inspectors.
 
+### CAN Fault & Error Injection
+
+* Dedicated **Fault Injector** popup launched from the **Tools** card (with an active-fault badge) or from the CAN Interactive Generator toolbar.
+* Non-destructive rules applied to the outbound clone right before transmission — configured TX messages are never overwritten.
+* Protocol/E2E faults: CRC corruption (`XOR` presets or custom mask), frozen/skipped alive counter (nibble or full byte), DLC mismatch, custom bit-flip masks, and frame drop / mute (simulated timeout).
+* Physical-layer disturbance: dual-channel bit collision using Channel B with an inverted payload and a safety-capped burst (`1..=10` shots). Rules are auto-disarmed with a console warning if the disturb channel is not initialized in CAN mode.
+* Per-rule arm/disarm toggles, `Continuous` / `Next N Frames` / `Timed Burst` durations, burst/shot and hit counters, `Trigger Now`, duplicate and delete actions, plus a live clean-vs-corrupted hex diff preview with clickable byte selection.
+* Master arm/bypass switch and **Emergency Stop All Faults**; injected TX frames are tagged `[FAULT]` in the trace table and console log.
+* Fault rules are saved with sessions (restored disarmed for safety) and can be programmed through the Control API (`GET/POST /faults`, `POST /faults/clear`).
+
 ### LIN support
 
 * LIN monitor capture for one or both channels.
@@ -299,7 +309,7 @@ python docs/tests/test_e2e_headless.py
     │   └── uds_test.rs          # UDS test queue and asynchronous runner
     ├── isotp/                   # ISO-TP segmentation and reassembly
     ├── panel/                   # Panel definitions, export envelope, runtime bindings
-    ├── tx_generator/            # CAN/CAN-FD transmit-list model
+    ├── tx_generator/            # CAN/CAN-FD transmit-list model and fault-injection engine
     ├── export/
     │   ├── mod.rs               # ASC/CSV/BLF trace exporters
     │   ├── blf.rs               # Vector BLF writer
@@ -321,6 +331,7 @@ python docs/tests/test_e2e_headless.py
     │   ├── mod.rs               # Loopback router and bearer authentication
     │   ├── backend.rs           # Virtual simulation backend
     │   ├── can.rs               # CAN capture and transmission endpoints
+    │   ├── faults.rs            # CAN fault-injection rule endpoints
     │   ├── isotp.rs             # ISO-TP endpoints
     │   ├── scripts.rs           # Python script execution and error status endpoints
     │   ├── uds.rs               # UDS sequence, report, and trace endpoints
@@ -332,6 +343,7 @@ python docs/tests/test_e2e_headless.py
         ├── statusbar/mod.rs     # Live counters and hardware status
         ├── trace/               # Traces, filters, Inspector, export, and signal graphs
         ├── tx_panel/            # CAN Interactive Generator
+        ├── fault_panel/         # Fault & Error Injection popup (builder, rules table, hex diff)
         ├── lin_panel/           # LIN Generator and LDF inspector
         ├── panel_panel/         # Panel Designer canvas, widgets, and inspector
         ├── cdd_panel/

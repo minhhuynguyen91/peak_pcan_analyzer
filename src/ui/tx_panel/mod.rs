@@ -5,12 +5,13 @@ mod raw_bytes;
 mod stepper;
 mod table;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use eframe::egui::{self};
+use eframe::egui::{self, Color32, RichText};
 
-use super::theme;
+use super::fault_panel::FaultTargetRequest;
+use super::theme::{self, AppColors};
 use super::PcanProFdApp;
 use crate::state::ChannelProtocol;
 
@@ -37,6 +38,10 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let can2_protocol = app.can2_protocol;
     let channel1_title = channel_tx_title(1, can1_protocol);
     let channel2_title = channel_tx_title(2, can2_protocol);
+    let open_fault_request = Arc::new(AtomicBool::new(false));
+    let open_fault_request_in_popup = Arc::clone(&open_fault_request);
+    let pending_fault_target = Arc::new(std::sync::Mutex::new(None::<FaultTargetRequest>));
+    let pending_fault_target_in_popup = Arc::clone(&pending_fault_target);
 
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("popup_tx_generator"),
@@ -60,6 +65,53 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 let Ok(mut tx_guard) = stats.tx_list.lock() else {
                     return;
                 };
+
+                // Quick-open the Fault & Error Injection popup.
+                let active_faults = stats.fault_active_count();
+                ui.horizontal(|ui| {
+                    let label = if active_faults > 0 {
+                        RichText::new(format!("⚡ Fault Injector ({active_faults} Active)"))
+                            .strong()
+                            .color(Color32::from_rgb(240, 113, 120))
+                    } else {
+                        RichText::new("⚡ Fault Injector")
+                            .strong()
+                            .color(AppColors::text_primary(dark_mode))
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("Open the Fault & Error Injection popup for this generator")
+                        .clicked()
+                    {
+                        open_fault_request_in_popup.store(true, Ordering::Relaxed);
+                        // Pre-select the currently selected TX row in the Rule Builder.
+                        if let Some((sel_ch, sel_idx)) = tx_guard.selected_msg {
+                            let entries = if sel_ch == 1 {
+                                &tx_guard.can1_entries
+                            } else {
+                                &tx_guard.can2_entries
+                            };
+                            if let Some(entry) = entries.get(sel_idx) {
+                                if let Ok(mut slot) = pending_fault_target_in_popup.lock() {
+                                    *slot = Some(FaultTargetRequest {
+                                        channel: sel_ch,
+                                        entry_index: Some(sel_idx),
+                                        id: entry.id,
+                                        is_extended: entry.is_extended,
+                                        is_fd: entry.is_fd,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Active faults: {active_faults}"))
+                            .small()
+                            .color(AppColors::text_muted(dark_mode)),
+                    );
+                });
+                ui.separator();
 
                 let mut selected = tx_guard.selected_msg;
 
@@ -123,6 +175,16 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             });
         },
     );
+
+    if open_fault_request.load(Ordering::Relaxed) {
+        app.show_fault_panel = true;
+        app.focus_fault_panel = true;
+        if let Ok(mut slot) = pending_fault_target.lock() {
+            if let Some(request) = slot.take() {
+                app.pending_fault_target = Some(request);
+            }
+        }
+    }
 }
 
 fn channel_tx_title(channel: u8, protocol: ChannelProtocol) -> String {

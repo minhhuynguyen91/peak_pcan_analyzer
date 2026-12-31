@@ -215,6 +215,8 @@ impl ChannelTxList {
     }
 }
 
+pub mod fault;
+
 #[cfg(test)]
 mod tests {
     use super::*;

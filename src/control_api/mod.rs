@@ -1,6 +1,7 @@
 mod backend;
 mod can;
 mod env;
+mod faults;
 mod isotp;
 mod scripts;
 mod system;
@@ -152,6 +153,11 @@ fn router(state: ControlApiState, token: String) -> Router {
         .route("/trace/export", post(uds::export_trace))
         .route("/env", get(env::get_env))
         .route("/env/{name}", post(env::set_env))
+        .route(
+            "/faults",
+            get(faults::list_faults).post(faults::create_fault),
+        )
+        .route("/faults/clear", post(faults::clear_faults))
         .with_state(state)
         .layer(middleware::from_fn_with_state(token, require_bearer_token))
 }
