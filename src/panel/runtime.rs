@@ -1,7 +1,10 @@
 use crate::dbc::{DbcDatabase, EditableDbcSignal, pack_signal_bits};
-use crate::panel::{ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType};
+use crate::panel::{
+    ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType, PanelDefinition,
+    PanelWidget,
+};
 use crate::state::WorkerCommand;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::mpsc;
@@ -28,9 +31,38 @@ type TxShadowPayloads = HashMap<(ChannelId, u32), [u8; 64]>;
 pub struct PanelRuntimeState {
     dbc_signal_values: Mutex<SignalValueCache>,
     tx_shadow_payloads: Mutex<TxShadowPayloads>,
+    /// Per-panel active DBC bindings and cross-panel reference counts so
+    /// closed panels / removed bindings stop causing frame decoding.
+    panel_bindings: Mutex<HashMap<u64, HashSet<BindingKey>>>,
+    binding_refcounts: Mutex<HashMap<BindingKey, usize>>,
     /// Incremented whenever a bound signal's decoded value actually changes.
     /// Lets the UI detect whether a repaint is needed without diffing caches.
     revision: AtomicU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BindingKey {
+    channel: ChannelId,
+    message_id: u32,
+    signal_name: String,
+}
+
+/// One-pass snapshot of the values displayed by a panel's widgets. Built with
+/// a single value-cache lock instead of locking per widget per repaint.
+#[derive(Clone, Debug, Default)]
+pub struct PanelValueSnapshot {
+    numeric: HashMap<u64, f64>,
+    text: HashMap<u64, String>,
+}
+
+impl PanelValueSnapshot {
+    pub fn numeric(&self, widget_id: u64) -> f64 {
+        self.numeric.get(&widget_id).copied().unwrap_or(0.0)
+    }
+
+    pub fn text(&self, widget_id: u64) -> &str {
+        self.text.get(&widget_id).map(String::as_str).unwrap_or("")
+    }
 }
 
 impl Default for PanelRuntimeState {
@@ -38,6 +70,8 @@ impl Default for PanelRuntimeState {
         Self {
             dbc_signal_values: Mutex::new(HashMap::new()),
             tx_shadow_payloads: Mutex::new(HashMap::new()),
+            panel_bindings: Mutex::new(HashMap::new()),
+            binding_refcounts: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(0),
         }
     }
@@ -265,14 +299,25 @@ impl PanelRuntimeState {
         self.revision.load(Ordering::Relaxed)
     }
 
+    /// Returns the bound signal names for this CAN message in one cache lock.
+    /// `None` means no panel currently displays a signal from the message, so
+    /// callers can skip locking the DBC database entirely on the common path.
+    pub fn bound_signal_names(&self, channel: u8, id: u32) -> Option<Vec<String>> {
+        let cache = match self.dbc_signal_values.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let values = cache.get(&(ChannelId(channel), id))?;
+        if values.is_empty() {
+            return None;
+        }
+        Some(values.keys().cloned().collect())
+    }
+
     /// Returns `true` when at least one panel widget is bound to a signal of
     /// this CAN message. Lets callers skip locking the DBC for ignored frames.
     pub fn has_bound_signals(&self, channel: u8, id: u32) -> bool {
-        self.dbc_signal_values
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&(ChannelId(channel), id)).map(|m| !m.is_empty()))
-            .unwrap_or(false)
+        self.bound_signal_names(channel, id).is_some()
     }
 
     /// Called on every ingested CAN frame (RX or TX) to refresh the cached
@@ -290,22 +335,27 @@ impl PanelRuntimeState {
         data: &[u8],
         dbc: &DbcDatabase,
     ) {
-        let channel_id = ChannelId(channel);
-        let bound_names: Vec<String> = {
-            let Ok(cache) = self.dbc_signal_values.lock() else {
-                return;
-            };
-            let Some(values) = cache.get(&(channel_id, id)) else {
-                return;
-            };
-            if values.is_empty() {
-                return;
-            }
-            values.keys().cloned().collect()
+        let Some(bound_names) = self.bound_signal_names(channel, id) else {
+            return;
         };
+        self.update_from_frame_with_names(channel, id, is_extended, data, dbc, &bound_names);
+    }
+
+    /// Update path used by ingest when the caller already fetched the bound
+    /// signal names with `bound_signal_names` (saving one cache lock).
+    pub fn update_from_frame_with_names(
+        &self,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+        dbc: &DbcDatabase,
+        bound_names: &[String],
+    ) {
+        let channel_id = ChannelId(channel);
 
         let Some(decoded) =
-            dbc.decode_signal_numeric_values_for_names(id, is_extended, data, &bound_names)
+            dbc.decode_signal_numeric_values_for_names(id, is_extended, data, bound_names)
         else {
             return;
         };
@@ -353,6 +403,142 @@ impl PanelRuntimeState {
             .or_default()
             .entry(signal_name)
             .or_insert(0.0);
+    }
+
+    /// Synchronizes the active DBC bindings for one panel, registering new
+    /// signals and removing cache entries that no open panel references
+    /// anymore. Repeated calls with unchanged widgets are a cheap no-op.
+    pub fn sync_panel_bindings(&self, panel_id: u64, widgets: &[PanelWidget]) {
+        let new_set: HashSet<BindingKey> = widgets
+            .iter()
+            .filter_map(|widget| match &widget.binding {
+                DataBinding::DbcSignal {
+                    channel,
+                    message_id,
+                    signal_name,
+                } => Some(BindingKey {
+                    channel: *channel,
+                    message_id: *message_id,
+                    signal_name: signal_name.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+
+        let mut by_panel = match self.panel_bindings.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let old = by_panel.get(&panel_id).cloned().unwrap_or_default();
+        if old == new_set {
+            return;
+        }
+        let added: Vec<BindingKey> = new_set.difference(&old).cloned().collect();
+        let removed: Vec<BindingKey> = old.difference(&new_set).cloned().collect();
+        if new_set.is_empty() {
+            by_panel.remove(&panel_id);
+        } else {
+            by_panel.insert(panel_id, new_set);
+        }
+        drop(by_panel);
+
+        let mut refcounts = match self.binding_refcounts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut to_add = Vec::new();
+        for key in added {
+            let count = refcounts.entry(key.clone()).or_insert(0);
+            if *count == 0 {
+                to_add.push(key);
+            }
+            *count += 1;
+        }
+        let mut to_remove = Vec::new();
+        for key in removed {
+            if let Some(count) = refcounts.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    refcounts.remove(&key);
+                    to_remove.push(key);
+                }
+            }
+        }
+        drop(refcounts);
+
+        if to_add.is_empty() && to_remove.is_empty() {
+            return;
+        }
+        let mut cache = match self.dbc_signal_values.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for key in to_add {
+            cache
+                .entry((key.channel, key.message_id))
+                .or_default()
+                .entry(key.signal_name)
+                .or_insert(0.0);
+        }
+        for key in to_remove {
+            if let Some(values) = cache.get_mut(&(key.channel, key.message_id)) {
+                values.remove(&key.signal_name);
+                if values.is_empty() {
+                    cache.remove(&(key.channel, key.message_id));
+                }
+            }
+        }
+    }
+
+    /// Drops all DBC bindings owned by a closed or deleted panel.
+    pub fn release_panel_bindings(&self, panel_id: u64) {
+        self.sync_panel_bindings(panel_id, &[]);
+    }
+
+    /// Takes one value-cache lock and resolves the display snapshot for every
+    /// widget in `panel`.
+    pub fn snapshot_panel(
+        &self,
+        panel: &PanelDefinition,
+        env_vars: &EnvVarStore,
+    ) -> PanelValueSnapshot {
+        let cache = self.dbc_signal_values.lock().ok();
+        let mut snapshot = PanelValueSnapshot::default();
+        for widget in &panel.widgets {
+            let (numeric, text) = match &widget.binding {
+                DataBinding::None => (0.0, String::new()),
+                DataBinding::EnvVar { name } => match env_vars.get(name) {
+                    Some(var) => {
+                        let (numeric, text) = match &var.value {
+                            EnvVarType::Float(v) => (*v, v.to_string()),
+                            EnvVarType::Int(v) => (*v as f64, v.to_string()),
+                            EnvVarType::Bool(v) => {
+                                (if *v { 1.0 } else { 0.0 }, v.to_string())
+                            }
+                            EnvVarType::String(s) => (0.0, s.clone()),
+                        };
+                        (numeric, text)
+                    }
+                    None => (0.0, String::new()),
+                },
+                DataBinding::DbcSignal {
+                    channel,
+                    message_id,
+                    signal_name,
+                } => cache
+                    .as_ref()
+                    .and_then(|cache| {
+                        cache
+                            .get(&(*channel, *message_id))
+                            .and_then(|values| values.get(signal_name).copied())
+                    })
+                    .map(|value| (value, value.to_string()))
+                    .unwrap_or((0.0, String::new())),
+            };
+            snapshot.numeric.insert(widget.id, numeric);
+            snapshot.text.insert(widget.id, text);
+        }
+        snapshot
     }
 }
 
@@ -898,5 +1084,210 @@ BO_ 256 TestFd: 16 Node
         let other = decoded.iter().find(|s| s.name == "Other").unwrap();
         assert_eq!(speed.numeric_value, 64.0);
         assert_eq!(other.numeric_value, 100.0, "sibling signal must survive panel write");
+    }
+
+    fn panel_widget(id: u64, binding: DataBinding) -> crate::panel::PanelWidget {
+        crate::panel::PanelWidget {
+            id,
+            pos: [0.0, 0.0],
+            size: [80.0, 30.0],
+            binding,
+            kind: crate::panel::WidgetKind::default(),
+        }
+    }
+
+    fn panel_definition(id: u64, widgets: Vec<crate::panel::PanelWidget>) -> PanelDefinition {
+        PanelDefinition {
+            id,
+            title: format!("Panel {id}"),
+            canvas_size: [800.0, 600.0],
+            grid_size: 16.0,
+            widgets,
+        }
+    }
+
+    #[test]
+    fn sync_panel_bindings_registers_signals_and_release_cleans_cache() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let panel = panel_definition(
+            1,
+            vec![panel_widget(
+                1,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+            )],
+        );
+
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        assert!(runtime.has_bound_signals(1, 291));
+        runtime.update_from_frame(1, 291, false, &[0x41, 0], &dbc);
+        let env = HashMap::new();
+        let snap = runtime.snapshot_panel(&panel, &env);
+        assert_eq!(snap.numeric(1), 32.5);
+        assert_eq!(snap.text(1), "32.5");
+
+        // Re-synchronizing an unchanged panel must not reset the cached value.
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        assert_eq!(runtime.snapshot_panel(&panel, &env).numeric(1), 32.5);
+
+        runtime.release_panel_bindings(1);
+        assert!(!runtime.has_bound_signals(1, 291));
+        assert_eq!(runtime.snapshot_panel(&panel, &env).numeric(1), 0.0);
+    }
+
+    #[test]
+    fn shared_binding_survives_until_the_last_panel_releases_it() {
+        let runtime = PanelRuntimeState::default();
+        let dbc = test_dbc();
+        let widgets = vec![
+            panel_widget(
+                1,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+            ),
+            panel_widget(
+                2,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Other".to_string(),
+                },
+            ),
+        ];
+        let panel_a = panel_definition(1, widgets[..1].to_vec());
+        let panel_b = panel_definition(2, widgets);
+
+        runtime.sync_panel_bindings(1, &panel_a.widgets);
+        runtime.sync_panel_bindings(2, &panel_b.widgets);
+        runtime.update_from_frame(1, 291, false, &[0x41, 0x64], &dbc);
+
+        runtime.release_panel_bindings(1);
+        assert!(runtime.has_bound_signals(1, 291));
+        let env = HashMap::new();
+        assert_eq!(runtime.snapshot_panel(&panel_b, &env).numeric(2), 100.0);
+
+        runtime.release_panel_bindings(2);
+        assert!(!runtime.has_bound_signals(1, 291));
+    }
+
+    #[test]
+    fn changing_a_panel_binding_removes_the_stale_signal_from_the_cache() {
+        let runtime = PanelRuntimeState::default();
+        let mut panel = panel_definition(
+            1,
+            vec![panel_widget(
+                1,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+            )],
+        );
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        assert!(runtime.has_bound_signals(1, 291));
+        assert!(!runtime.has_bound_signals(2, 291));
+
+        panel.widgets[0].binding = DataBinding::DbcSignal {
+            channel: ChannelId(2),
+            message_id: 291,
+            signal_name: "Speed".to_string(),
+        };
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        assert!(!runtime.has_bound_signals(1, 291));
+        assert!(runtime.has_bound_signals(2, 291));
+    }
+
+    #[test]
+    fn snapshot_panel_matches_per_widget_readers_for_env_and_dbc_values() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let mut env_vars: EnvVarStore = HashMap::new();
+        env_vars.insert(
+            "rpm".to_string(),
+            crate::panel::EnvVar {
+                value: EnvVarType::Float(3000.0),
+                metadata: crate::panel::EnvVarMetadata::default(),
+            },
+        );
+        env_vars.insert(
+            "label".to_string(),
+            crate::panel::EnvVar {
+                value: EnvVarType::String("drive".to_string()),
+                metadata: crate::panel::EnvVarMetadata::default(),
+            },
+        );
+        let panel = panel_definition(
+            1,
+            vec![
+                panel_widget(
+                    1,
+                    DataBinding::DbcSignal {
+                        channel: ChannelId(1),
+                        message_id: 291,
+                        signal_name: "Speed".to_string(),
+                    },
+                ),
+                panel_widget(
+                    2,
+                    DataBinding::EnvVar {
+                        name: "rpm".to_string(),
+                    },
+                ),
+                panel_widget(
+                    3,
+                    DataBinding::EnvVar {
+                        name: "label".to_string(),
+                    },
+                ),
+                panel_widget(4, DataBinding::None),
+            ],
+        );
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        runtime.update_from_frame(1, 291, false, &[0x41, 0x64], &dbc);
+
+        let snapshot = runtime.snapshot_panel(&panel, &env_vars);
+        for widget in &panel.widgets {
+            let expected_num = runtime
+                .read_binding_value(&widget.binding, &env_vars)
+                .unwrap_or(0.0);
+            let expected_text = runtime.read_binding_text(&widget.binding, &env_vars);
+            assert_eq!(snapshot.numeric(widget.id), expected_num);
+            assert_eq!(snapshot.text(widget.id), expected_text);
+        }
+    }
+
+    #[test]
+    fn ingest_with_prefetched_bound_names_updates_values_and_revision() {
+        let dbc = test_dbc();
+        let runtime = PanelRuntimeState::default();
+        let panel = panel_definition(
+            1,
+            vec![panel_widget(
+                1,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+            )],
+        );
+        runtime.sync_panel_bindings(1, &panel.widgets);
+        let names = runtime.bound_signal_names(1, 291).expect("bound names");
+        assert_eq!(names, vec!["Speed".to_string()]);
+        assert!(runtime.bound_signal_names(1, 123).is_none());
+
+        let revision = runtime.revision();
+        runtime.update_from_frame_with_names(1, 291, false, &[0x41], &dbc, &names);
+        assert_eq!(runtime.revision(), revision + 1);
+        let env = HashMap::new();
+        assert_eq!(runtime.snapshot_panel(&panel, &env).numeric(1), 32.5);
     }
 }

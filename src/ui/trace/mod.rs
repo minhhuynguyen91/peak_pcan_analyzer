@@ -3,8 +3,7 @@ mod graph;
 mod table;
 mod toolbar;
 
-use std::sync::{atomic::Ordering, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, RichText, Stroke};
 
@@ -13,7 +12,6 @@ use super::{PcanProFdApp, Toast, TraceUiState};
 use crate::filter::SidebarView;
 use crate::state::{ChannelProtocol, SharedStats};
 
-const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 const POPUP_DEFAULT_SIZE: [f32; 2] = [860.0, 540.0];
 
 // ============================================================================
@@ -79,7 +77,6 @@ pub fn render_trace_with_filter(app: &mut PcanProFdApp, ui: &mut egui::Ui) {
         Arc::clone(&app.stats),
         Arc::clone(&app.trace_ui),
         dark_mode,
-        app.stats.is_running.load(Ordering::Relaxed),
     );
 }
 
@@ -488,10 +485,6 @@ fn show_trace_popup_window(
             .with_inner_size(POPUP_DEFAULT_SIZE),
         move |popup_ctx, _class| {
             theme::apply_theme(popup_ctx, dark_mode);
-
-            if stats.is_running.load(Ordering::Relaxed) {
-                popup_ctx.request_repaint_after(POPUP_REPAINT_INTERVAL);
-            }
 
             if popup_ctx.input(|i| i.viewport().close_requested()) {
                 let mut guard = trace_ui.lock().unwrap();

@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::arxml::ArxmlDatabase;
 use crate::control_api::SharedScriptController;
-use crate::dbc::DbcDatabase;
+use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
 use crate::panel::{DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind};
@@ -81,6 +81,52 @@ pub(crate) struct GraphWindowState {
     pub collected_frame_count: usize,
     pub collected_last_timestamp: f64,
     pub collected_signals: Vec<GraphSignalSelection>,
+    /// Bumped whenever the displayed series data changes so presentation
+    /// caches (scaled points) can be reused across marker/hover repaints.
+    pub collected_version: u64,
+    /// DBC generation used to build `collected_series`; a reload triggers a
+    /// full rebuild so enum labels refresh.
+    pub collected_dbc_generation: (u64, u64),
+    /// Cached message -> selected series index built when `signals` change.
+    pub collected_message_groups:
+        Option<HashMap<(u8, u32, bool), MessageSignalGroup>>,
+    /// Cached scaled points/axes for the current series version.
+    pub scaled_cache: Option<GraphScaledCache>,
+}
+
+/// Selected signals grouped by the CAN message that carries them. Cached in
+/// `GraphWindowState` so incremental collection does not rebuild it per batch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MessageSignalGroup {
+    pub names: Vec<String>,
+    pub targets: Vec<(String, Vec<usize>)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraphScaledCacheKey {
+    pub data_version: u64,
+    pub paused: bool,
+    pub selection_signature: u64,
+    pub dbc_generation_can1: u64,
+    pub dbc_generation_can2: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScaledSeriesData {
+    pub unit: String,
+    pub points: Vec<[f64; 2]>,
+    pub t0: f64,
+    pub t1: f64,
+    pub min: f64,
+    pub max: f64,
+    pub is_discrete: bool,
+    pub style: PlotStyle,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GraphScaledCache {
+    pub key: GraphScaledCacheKey,
+    pub items: Vec<ScaledSeriesData>,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +186,12 @@ pub struct TraceUiState {
     pub paused_frames_can2: Option<Vec<TraceFrame>>,
     pub graph_windows: Vec<GraphWindowState>,
     pub next_graph_window_id: u64,
+    /// Cached DBC signal catalogs shared by graph windows, invalidated by the
+    /// database's generation counter instead of rebuilt on every repaint.
+    pub dbc_can1_catalog: Vec<DbcSignalInfo>,
+    pub dbc_can1_catalog_generation: u64,
+    pub dbc_can2_catalog: Vec<DbcSignalInfo>,
+    pub dbc_can2_catalog_generation: u64,
 }
 
 impl Default for TraceUiState {
@@ -175,6 +227,10 @@ impl Default for TraceUiState {
             toast_can2: None,
             graph_windows: Vec::new(),
             next_graph_window_id: 1,
+            dbc_can1_catalog: Vec::new(),
+            dbc_can1_catalog_generation: 0,
+            dbc_can2_catalog: Vec::new(),
+            dbc_can2_catalog_generation: 0,
         }
     }
 }
@@ -491,16 +547,28 @@ impl PcanProFdApp {
             .lock()
             .unwrap()
             .is_open = true;
+        if let Some(transient) = self.panel_editor_transient.get(&panel_id) {
+            transient.lock().unwrap().synced_bindings_fingerprint = None;
+        }
     }
 
     pub fn close_panel(&mut self, panel_id: u64) {
         if let Some(state) = self.panel_windows.get(&panel_id) {
             state.lock().unwrap().is_open = false;
         }
+        self.stats.panel_runtime.release_panel_bindings(panel_id);
+        if let Some(transient) = self.panel_editor_transient.get(&panel_id) {
+            if let Ok(mut transient_guard) = transient.lock() {
+                transient_guard.synced_bindings_fingerprint = None;
+                transient_guard.cached_values = None;
+                transient_guard.cached_runtime_revision = None;
+            }
+        }
     }
 
     /// Remove a panel and its window state, keeping `active_panel_idx` valid.
     pub fn remove_panel(&mut self, panel_id: u64) {
+        self.stats.panel_runtime.release_panel_bindings(panel_id);
         self.panels
             .retain(|p| p.lock().unwrap().id != panel_id);
         self.panel_windows.remove(&panel_id);
@@ -568,10 +636,15 @@ impl eframe::App for PcanProFdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::apply_theme(ctx, self.dark_mode);
 
+        self.stats.register_repaint_context(ctx.clone());
+        self.stats.clear_view_dirty();
+
         let is_running = self.stats.is_running.load(Ordering::Relaxed);
 
         if is_running {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            // Low-frequency heartbeat only for the elapsed-time label; live data
+            // views are woken by SharedStats::notify_view_data_changed.
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         toolbar::render_toolbar(self, ctx, is_running);

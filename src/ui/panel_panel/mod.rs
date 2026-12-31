@@ -2,6 +2,7 @@ pub mod inspector;
 pub mod widgets;
 
 use crate::dbc::DbcDatabase;
+use crate::panel::runtime::{PanelValueSnapshot};
 use crate::panel::{
     ChannelId, DataBinding, EnvVar, EnvVarMetadata, EnvVarStore, EnvVarType, Orientation,
     PanelDefinition, PanelExportFile, PanelRuntimeState, PanelWidget, PanelWindowState, WidgetKind,
@@ -10,11 +11,8 @@ use crate::state::WorkerCommand;
 use crate::ui::theme;
 use eframe::egui;
 use std::sync::{Arc, Mutex, atomic::Ordering};
-use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Repaint interval for live panel popups while acquisition is running.
-const POPUP_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 /// Fixed width of the Design Mode widget palette side panel.
 const PALETTE_PANEL_WIDTH: f32 = 176.0;
 /// Fixed width of the Design Mode property inspector side panel.
@@ -51,6 +49,14 @@ pub struct PanelEditorTransientState {
     show_env_vars: bool,
     confirm_delete: bool,
     delete_requested: bool,
+    /// Cached panel display values, rebuilt only when the runtime revision or
+    /// bound environment-variable values change.
+    pub(crate) cached_runtime_revision: Option<u64>,
+    pub(crate) cached_env_fingerprint: u64,
+    pub(crate) cached_values: Option<PanelValueSnapshot>,
+    /// Fingerprint of the DBC bindings last synchronized into the runtime.
+    /// When unchanged, no per-repaint binding registry work is done.
+    pub(crate) synced_bindings_fingerprint: Option<u64>,
 }
 
 impl Default for PanelEditorTransientState {
@@ -68,8 +74,80 @@ impl Default for PanelEditorTransientState {
             show_env_vars: false,
             confirm_delete: false,
             delete_requested: false,
+            cached_runtime_revision: None,
+            cached_env_fingerprint: 0,
+            cached_values: None,
+            synced_bindings_fingerprint: None,
         }
     }
+}
+
+fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+/// Fingerprint of the DBC bindings on a panel. Used to skip rebuilding the
+/// runtime binding registry when widget bindings have not changed.
+fn dbc_bindings_fingerprint(panel: &PanelDefinition) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for widget in &panel.widgets {
+        match &widget.binding {
+            DataBinding::DbcSignal {
+                channel,
+                message_id,
+                signal_name,
+            } => {
+                hash = fnv_update(hash, &[1]);
+                hash = fnv_update(hash, &[channel.0]);
+                hash = fnv_update(hash, &message_id.to_le_bytes());
+                hash = fnv_update(hash, &[3]);
+                hash = fnv_update(hash, signal_name.as_bytes());
+            }
+            _ => hash = fnv_update(hash, &[0]),
+        }
+    }
+    hash
+}
+
+/// Fingerprint of environment-variable values referenced by a panel's
+/// widgets. Cheap to recompute each repaint and catches all mutation paths.
+fn env_binding_fingerprint(panel: &PanelDefinition, env_vars: &EnvVarStore) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for widget in &panel.widgets {
+        if let DataBinding::EnvVar { name } = &widget.binding {
+            hash = fnv_update(hash, name.as_bytes());
+            match env_vars.get(name) {
+                Some(var) => {
+                    hash = fnv_update(hash, &[1]);
+                    match &var.value {
+                        EnvVarType::Float(v) => {
+                            hash = fnv_update(hash, &[0]);
+                            hash = fnv_update(hash, &v.to_le_bytes());
+                        }
+                        EnvVarType::Int(v) => {
+                            hash = fnv_update(hash, &[1]);
+                            hash = fnv_update(hash, &v.to_le_bytes());
+                        }
+                        EnvVarType::Bool(v) => {
+                            hash = fnv_update(hash, &[2, u8::from(*v)]);
+                        }
+                        EnvVarType::String(v) => {
+                            hash = fnv_update(hash, &[3]);
+                            hash = fnv_update(hash, v.as_bytes());
+                        }
+                    }
+                }
+                None => {
+                    hash = fnv_update(hash, &[0]);
+                }
+            }
+        }
+    }
+    hash
 }
 
 fn snap_value(val: f32, grid_size: f32, snap: bool) -> f32 {
@@ -225,6 +303,7 @@ fn render_panel_canvas(
     ctx: &egui::Context,
     panel: &mut PanelDefinition,
     runtime: &PanelRuntimeState,
+    snapshot: &PanelValueSnapshot,
     env_vars: &mut EnvVarStore,
     dbc_a: &DbcDatabase,
     dbc_b: &DbcDatabase,
@@ -238,19 +317,6 @@ fn render_panel_canvas(
     let virtual_size = canvas_virtual_size(panel, ui.available_size());
     let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
     let dbc_pairs: [(ChannelId, &DbcDatabase); 2] = [(ChannelId(1), dbc_a), (ChannelId(2), dbc_b)];
-
-    // Ensure every DBC-bound signal on this panel is tracked by the runtime
-    // cache so incoming trace frames keep its displayed value up to date.
-    for widget in &panel.widgets {
-        if let DataBinding::DbcSignal {
-            channel,
-            message_id,
-            signal_name,
-        } = &widget.binding
-        {
-            runtime.bind_dbc_signal(*channel, *message_id, signal_name.clone());
-        }
-    }
 
 egui::ScrollArea::both()
                 .auto_shrink([false, false])
@@ -312,7 +378,7 @@ egui::ScrollArea::both()
                     WidgetKind::TextInput { .. } | WidgetKind::TextOutput { .. }
                 );
                 if is_text_widget {
-                    let current_text = runtime.read_binding_text(&w.binding, &*env_vars);
+                    let current_text = snapshot.text(w.id);
                     let new_text = ui
                         .allocate_new_ui(
                             egui::UiBuilder::new()
@@ -323,7 +389,7 @@ egui::ScrollArea::both()
                                     ui,
                                     widget_rect,
                                     w,
-                                    &current_text,
+                                    current_text,
                                     dark_mode,
                                     design_mode,
                                 )
@@ -337,9 +403,7 @@ egui::ScrollArea::both()
                         }
                     }
                 } else {
-                    let current_val = runtime
-                        .read_binding_value(&w.binding, &*env_vars)
-                        .unwrap_or(0.0);
+                    let current_val = snapshot.numeric(w.id);
                     let new_val = ui
                         .allocate_new_ui(
                             egui::UiBuilder::new()
@@ -665,12 +729,16 @@ pub fn show_panel_popup(
             theme::apply_theme(popup_ctx, dark_mode);
 
             let is_running = stats.is_running.load(Ordering::Relaxed);
-            if is_running {
-                popup_ctx.request_repaint_after(POPUP_REPAINT_INTERVAL);
-            }
 
             if popup_ctx.input(|i| i.viewport().close_requested()) {
                 win_state.lock().unwrap().is_open = false;
+                stats.panel_runtime.release_panel_bindings(panel_id);
+                if let Ok(mut transient_guard) = transient.lock() {
+                    transient_guard.synced_bindings_fingerprint = None;
+                    transient_guard.cached_values = None;
+                    transient_guard.cached_runtime_revision = None;
+                }
+                return;
             }
 
             let mut env_guard = match stats.env_vars.lock() {
@@ -826,12 +894,33 @@ pub fn show_panel_popup(
                     });
             }
 
+            let bindings_fingerprint = dbc_bindings_fingerprint(&panel_guard);
+            if transient_guard.synced_bindings_fingerprint != Some(bindings_fingerprint) {
+                runtime.sync_panel_bindings(panel_id, &panel_guard.widgets);
+                transient_guard.synced_bindings_fingerprint = Some(bindings_fingerprint);
+            }
+            let revision = runtime.revision();
+            let env_fingerprint = env_binding_fingerprint(&panel_guard, &env_guard);
+            if transient_guard.cached_values.is_none()
+                || transient_guard.cached_runtime_revision != Some(revision)
+                || transient_guard.cached_env_fingerprint != env_fingerprint
+            {
+                transient_guard.cached_values =
+                    Some(runtime.snapshot_panel(&panel_guard, &env_guard));
+                transient_guard.cached_runtime_revision = Some(revision);
+                transient_guard.cached_env_fingerprint = env_fingerprint;
+            }
+            // Move the snapshot out for the canvas draw and put it back after,
+            // avoiding a deep clone (including strings) on every repaint.
+            let snapshot = transient_guard.cached_values.take().unwrap_or_default();
+
             egui::CentralPanel::default().show(popup_ctx, |ui| {
                 render_panel_canvas(
                     ui,
                     popup_ctx,
                     &mut *panel_guard,
                     runtime,
+                    &snapshot,
                     &mut *env_guard,
                     dbc_a,
                     dbc_b,
@@ -845,6 +934,7 @@ pub fn show_panel_popup(
                 // popup when the pointer is over it.
                 transient_guard.window_rect = Some(ui.max_rect());
             });
+            transient_guard.cached_values = Some(snapshot);
 
             win_guard.design_mode = design_mode;
         },
@@ -912,6 +1002,7 @@ pub fn render_panel_popups(
         }
     }
     for id in to_delete {
+        stats.panel_runtime.release_panel_bindings(id);
         app.remove_panel(id);
     }
 }
