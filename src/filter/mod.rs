@@ -708,6 +708,8 @@ pub struct TraceBuffer {
     /// Bumped whenever stored frames/order/capacity change. UI caches use this
     /// to invalidate without rescanning the buffer.
     generation: u64,
+    #[cfg(test)]
+    full_buffer_scan_count: usize,
 }
 
 impl Default for TraceBuffer {
@@ -728,6 +730,8 @@ impl TraceBuffer {
             channel_filters: [ChannelFilterIndex::default(), ChannelFilterIndex::default()],
             channel_counts: [0, 0],
             generation: 0,
+            #[cfg(test)]
+            full_buffer_scan_count: 0,
         }
     }
 
@@ -751,6 +755,10 @@ impl TraceBuffer {
 
     fn refresh_indices_after_bulk_change(&mut self) {
         self.channel_counts = [0, 0];
+        #[cfg(test)]
+        {
+            self.full_buffer_scan_count += 1;
+        }
         for frame in &self.frames {
             if let Some(idx) = Self::channel_index(frame.channel) {
                 self.channel_counts[idx] += 1;
@@ -758,6 +766,10 @@ impl TraceBuffer {
         }
         let frames = &self.frames;
         for ch_idx in 0..2 {
+            #[cfg(test)]
+            {
+                self.full_buffer_scan_count += 1;
+            }
             self.channel_filters[ch_idx].rebuild_filtered(frames, (ch_idx + 1) as u8);
         }
     }
@@ -944,6 +956,10 @@ impl TraceBuffer {
         cf.dbc_names.clear();
         cf.revision = cf.revision.wrapping_add(1);
         if !cf.search_query.is_empty() {
+            #[cfg(test)]
+            {
+                self.full_buffer_scan_count += 1;
+            }
             for frame in frames {
                 if frame.channel == channel && frame.protocol == TraceProtocol::Can {
                     let key = (frame.id, frame.is_extended);
@@ -955,6 +971,10 @@ impl TraceBuffer {
                 }
             }
         }
+        #[cfg(test)]
+        {
+            self.full_buffer_scan_count += 1;
+        }
         cf.rebuild_filtered(frames, channel);
     }
 
@@ -963,6 +983,11 @@ impl TraceBuffer {
     pub fn channel_filter_revision(&self, channel: u8) -> Option<u64> {
         let ch_idx = Self::channel_index(channel)?;
         self.channel_filters.get(ch_idx).map(|cf| cf.revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_buffer_scan_count(&self) -> usize {
+        self.full_buffer_scan_count
     }
 
     /// Return the incrementally maintained filtered `seq_id` queue for a channel (1 or 2).

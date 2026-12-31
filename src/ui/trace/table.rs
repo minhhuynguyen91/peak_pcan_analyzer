@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Id, RichText};
 use egui_extras::{Column, TableBuilder, TableRow};
@@ -30,7 +31,7 @@ struct GroupedRowMeta {
 struct GroupedRowsCache {
     generation: u64,
     filter_revision: u64,
-    rows: Vec<GroupedRowMeta>,
+    rows: Arc<[GroupedRowMeta]>,
 }
 
 /// Row source for the grouped/paused table renderer. Live grouped rows only
@@ -172,7 +173,7 @@ fn cached_grouped_rows(
     ui: &mut egui::Ui,
     channel: u8,
     buffer: &crate::filter::TraceBuffer,
-) -> Vec<GroupedRowMeta> {
+) -> Arc<[GroupedRowMeta]> {
     let cache_id = Id::new(("popup_trace_grouped_rows", channel));
     let generation = buffer.generation();
     let filter_revision = buffer.channel_filter_revision(channel).unwrap_or(0);
@@ -181,7 +182,7 @@ fn cached_grouped_rows(
             return cache.rows;
         }
     }
-    let rows: Vec<GroupedRowMeta> = buffer
+    let rows: Arc<[GroupedRowMeta]> = buffer
         .grouped_display_frames(channel)
         .unwrap_or_default()
         .into_iter()
@@ -189,14 +190,15 @@ fn cached_grouped_rows(
             seq_id: entry.frame.seq_id,
             occurrences: entry.occurrences,
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     ui.data_mut(|data| {
         data.insert_temp(
             cache_id,
             GroupedRowsCache {
                 generation,
                 filter_revision,
-                rows: rows.clone(),
+                rows: Arc::clone(&rows),
             },
         );
     });
@@ -1524,5 +1526,41 @@ mod tests {
             error_detail_row_count(&details),
             error_detail_rows(&details).len()
         );
+    }
+
+    #[test]
+    fn warm_grouped_repaint_reuses_rows_without_scanning_the_buffer() {
+        let mut buffer = crate::filter::TraceBuffer::new(16);
+        buffer.push(TraceFrame::new_frame(1.0, 1, 0x123, false, true, vec![1]));
+        let filter = AnalysisFilter::default();
+        let dbc = DbcDatabase::default();
+        buffer.sync_channel_filter(1, &filter, &dbc);
+        let generation = buffer.generation();
+        let filter_revision = buffer.channel_filter_revision(1).unwrap();
+        let full_buffer_scans = buffer.full_buffer_scan_count();
+
+        let ctx = egui::Context::default();
+        let mut first_rows = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                first_rows = Some(cached_grouped_rows(ui, 1, &buffer));
+            });
+        });
+
+        buffer.sync_channel_filter(1, &filter, &dbc);
+        let mut second_rows = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                second_rows = Some(cached_grouped_rows(ui, 1, &buffer));
+            });
+        });
+
+        assert!(Arc::ptr_eq(
+            first_rows.as_ref().unwrap(),
+            second_rows.as_ref().unwrap()
+        ));
+        assert_eq!(buffer.generation(), generation);
+        assert_eq!(buffer.channel_filter_revision(1), Some(filter_revision));
+        assert_eq!(buffer.full_buffer_scan_count(), full_buffer_scans);
     }
 }

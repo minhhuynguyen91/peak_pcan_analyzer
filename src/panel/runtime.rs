@@ -5,14 +5,15 @@ use crate::panel::{
 };
 use crate::state::WorkerCommand;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
 /// Latest decoded physical values for bound DBC signals.
 ///
 /// Keyed by `(channel, message_id)` and then by `signal_name`.
 type SignalValueCache = HashMap<(ChannelId, u32), HashMap<String, f64>>;
+type BoundSignalsByMessage = HashMap<(ChannelId, u32), Arc<[String]>>;
 
 /// Shadow 64-byte payload buffer for a transmitable CAN message.
 ///
@@ -30,6 +31,8 @@ type TxShadowPayloads = HashMap<(ChannelId, u32), [u8; 64]>;
  */
 pub struct PanelRuntimeState {
     dbc_signal_values: Mutex<SignalValueCache>,
+    bound_signals_by_message: RwLock<BoundSignalsByMessage>,
+    bound_message_count: AtomicUsize,
     tx_shadow_payloads: Mutex<TxShadowPayloads>,
     /// Per-panel active DBC bindings and cross-panel reference counts so
     /// closed panels / removed bindings stop causing frame decoding.
@@ -69,6 +72,8 @@ impl Default for PanelRuntimeState {
     fn default() -> Self {
         Self {
             dbc_signal_values: Mutex::new(HashMap::new()),
+            bound_signals_by_message: RwLock::new(HashMap::new()),
+            bound_message_count: AtomicUsize::new(0),
             tx_shadow_payloads: Mutex::new(HashMap::new()),
             panel_bindings: Mutex::new(HashMap::new()),
             binding_refcounts: Mutex::new(HashMap::new()),
@@ -299,25 +304,55 @@ impl PanelRuntimeState {
         self.revision.load(Ordering::Relaxed)
     }
 
+    fn bound_names_for_message(&self, channel: u8, id: u32) -> Option<Arc<[String]>> {
+        if self.bound_message_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_signals_by_message
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(ChannelId(channel), id))
+            .cloned()
+    }
+
+    fn refresh_bound_message_names(&self, cache: &SignalValueCache, channel: ChannelId, id: u32) {
+        let key = (channel, id);
+        let names = cache
+            .get(&key)
+            .filter(|values| !values.is_empty())
+            .map(|values| Arc::<[String]>::from(values.keys().cloned().collect::<Vec<_>>()));
+        let mut bound = self
+            .bound_signals_by_message
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match names {
+            Some(names) => {
+                let was_unbound = !bound.contains_key(&key);
+                bound.insert(key, names);
+                if was_unbound {
+                    self.bound_message_count.fetch_add(1, Ordering::Release);
+                }
+            }
+            None => {
+                if bound.remove(&key).is_some() {
+                    self.bound_message_count.fetch_sub(1, Ordering::Release);
+                }
+            }
+        }
+    }
+
     /// Returns the bound signal names for this CAN message in one cache lock.
     /// `None` means no panel currently displays a signal from the message, so
     /// callers can skip locking the DBC database entirely on the common path.
     pub fn bound_signal_names(&self, channel: u8, id: u32) -> Option<Vec<String>> {
-        let cache = match self.dbc_signal_values.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let values = cache.get(&(ChannelId(channel), id))?;
-        if values.is_empty() {
-            return None;
-        }
-        Some(values.keys().cloned().collect())
+        self.bound_names_for_message(channel, id)
+            .map(|names| names.iter().cloned().collect())
     }
 
     /// Returns `true` when at least one panel widget is bound to a signal of
     /// this CAN message. Lets callers skip locking the DBC for ignored frames.
     pub fn has_bound_signals(&self, channel: u8, id: u32) -> bool {
-        self.bound_signal_names(channel, id).is_some()
+        self.bound_names_for_message(channel, id).is_some()
     }
 
     /// Called on every ingested CAN frame (RX or TX) to refresh the cached
@@ -335,10 +370,43 @@ impl PanelRuntimeState {
         data: &[u8],
         dbc: &DbcDatabase,
     ) {
-        let Some(bound_names) = self.bound_signal_names(channel, id) else {
+        let Some(bound_names) = self.bound_names_for_message(channel, id) else {
             return;
         };
         self.update_from_frame_with_names(channel, id, is_extended, data, dbc, &bound_names);
+    }
+
+    /// Updates a bound signal message while keeping the common unbound path
+    /// away from both the value cache and the DBC lock.
+    ///
+    /// Returns whether the message currently has active panel bindings.
+    pub fn update_from_frame_if_bound(
+        &self,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        data: &[u8],
+        dbc: &Mutex<DbcDatabase>,
+    ) -> bool {
+        let Some(bound_names) = self.bound_names_for_message(channel, id) else {
+            return false;
+        };
+        let decoded = {
+            let Ok(dbc) = dbc.lock() else {
+                return true;
+            };
+            dbc.decode_signal_numeric_values_for_names(id, is_extended, data, &bound_names)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|(name, value)| (name.to_string(), value))
+                        .collect()
+                })
+        };
+        if let Some(decoded) = decoded {
+            self.store_decoded_frame_values(channel, id, data, decoded);
+        }
+        true
     }
 
     /// Update path used by ingest when the caller already fetched the bound
@@ -352,14 +420,26 @@ impl PanelRuntimeState {
         dbc: &DbcDatabase,
         bound_names: &[String],
     ) {
-        let channel_id = ChannelId(channel);
-
         let Some(decoded) =
             dbc.decode_signal_numeric_values_for_names(id, is_extended, data, bound_names)
         else {
             return;
         };
+        let decoded = decoded
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        self.store_decoded_frame_values(channel, id, data, decoded);
+    }
 
+    fn store_decoded_frame_values(
+        &self,
+        channel: u8,
+        id: u32,
+        data: &[u8],
+        decoded: Vec<(String, f64)>,
+    ) {
+        let channel_id = ChannelId(channel);
         // Seed the shadow payload with the received frame so later writes from
         // panel widgets preserve sibling signals that came from the bus.
         if let Ok(mut payloads) = self.tx_shadow_payloads.lock() {
@@ -373,7 +453,7 @@ impl PanelRuntimeState {
         if let Ok(mut cache) = self.dbc_signal_values.lock() {
             if let Some(values) = cache.get_mut(&(channel_id, id)) {
                 for (name, numeric_value) in decoded {
-                    if let Some(current) = values.get_mut(name) {
+                    if let Some(current) = values.get_mut(&name) {
                         if *current != numeric_value {
                             *current = numeric_value;
                             changed = true;
@@ -390,19 +470,14 @@ impl PanelRuntimeState {
     /// Registers a bound DBC signal in the value cache so that subsequent
     /// frame ingestion updates it. Repeated registrations keep the latest
     /// cached value instead of resetting it.
-    pub fn bind_dbc_signal(
-        &self,
-        channel: ChannelId,
-        message_id: u32,
-        signal_name: String,
-    ) {
-        self.dbc_signal_values
-            .lock()
-            .unwrap()
+    pub fn bind_dbc_signal(&self, channel: ChannelId, message_id: u32, signal_name: String) {
+        let mut cache = self.dbc_signal_values.lock().unwrap();
+        cache
             .entry((channel, message_id))
             .or_default()
             .entry(signal_name)
             .or_insert(0.0);
+        self.refresh_bound_message_names(&cache, channel, message_id);
     }
 
     /// Synchronizes the active DBC bindings for one panel, registering new
@@ -473,7 +548,9 @@ impl PanelRuntimeState {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let mut touched_messages = HashSet::new();
         for key in to_add {
+            touched_messages.insert((key.channel, key.message_id));
             cache
                 .entry((key.channel, key.message_id))
                 .or_default()
@@ -481,12 +558,16 @@ impl PanelRuntimeState {
                 .or_insert(0.0);
         }
         for key in to_remove {
+            touched_messages.insert((key.channel, key.message_id));
             if let Some(values) = cache.get_mut(&(key.channel, key.message_id)) {
                 values.remove(&key.signal_name);
                 if values.is_empty() {
                     cache.remove(&(key.channel, key.message_id));
                 }
             }
+        }
+        for (channel, message_id) in touched_messages {
+            self.refresh_bound_message_names(&cache, channel, message_id);
         }
     }
 
@@ -1289,5 +1370,179 @@ BO_ 256 TestFd: 16 Node
         assert_eq!(runtime.revision(), revision + 1);
         let env = HashMap::new();
         assert_eq!(runtime.snapshot_panel(&panel, &env).numeric(1), 32.5);
+    }
+
+    #[test]
+    fn ingest_fast_path_skips_unbound_messages_and_updates_bound_messages() {
+        let runtime = PanelRuntimeState::default();
+        let dbc = Mutex::new(test_dbc());
+        let revision = runtime.revision();
+
+        assert!(!runtime.update_from_frame_if_bound(1, 291, false, &[0x41], &dbc));
+        assert_eq!(runtime.revision(), revision);
+
+        runtime.bind_dbc_signal(ChannelId(1), 291, "Speed".to_string());
+        assert!(runtime.update_from_frame_if_bound(1, 291, false, &[0x41], &dbc));
+        assert_eq!(runtime.revision(), revision + 1);
+        assert_eq!(
+            runtime.read_binding_value(
+                &DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+                &HashMap::new(),
+            ),
+            Some(32.5)
+        );
+    }
+
+    #[test]
+    #[ignore = "manual M4 microbenchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn benchmark_panel_ingest_with_100_bindings_and_50k_trace_frames() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        const RUNS: usize = 5;
+        const SAMPLES_PER_RUN: usize = 5_000;
+        const TRACE_CAPACITY: usize = 50_000;
+        const MESSAGE_COUNT: usize = 100;
+
+        fn dbc_fixture() -> String {
+            let mut source = String::from("VERSION \"\"\nNS_ :\nBS_:\nBU_: Node\n");
+            for index in 0..MESSAGE_COUNT {
+                writeln!(
+                    source,
+                    "BO_ {} BenchMessage{index}: 8 Node\n SG_ Signal{index} : 0|8@1+ (1,0) [0|255] \"\" Node",
+                    100 + index
+                )
+                .unwrap();
+            }
+            source
+        }
+
+        fn run_samples(dbc_text: &str, legacy: bool, bound: bool) -> (u128, u128) {
+            let runtime = PanelRuntimeState::default();
+            let dbc = Mutex::new(DbcDatabase::from_text(dbc_text).unwrap());
+            let widgets: Vec<_> = (0..MESSAGE_COUNT)
+                .map(|index| {
+                    panel_widget(
+                        index as u64 + 1,
+                        DataBinding::DbcSignal {
+                            channel: ChannelId(1),
+                            message_id: 100 + index as u32,
+                            signal_name: format!("Signal{index}"),
+                        },
+                    )
+                })
+                .collect();
+            runtime.sync_panel_bindings(1, &widgets);
+            let trace = Mutex::new(crate::filter::TraceBuffer::new(TRACE_CAPACITY));
+            for index in 0..TRACE_CAPACITY {
+                trace
+                    .lock()
+                    .unwrap()
+                    .push(crate::filter::TraceFrame::new_frame(
+                        index as f64,
+                        1,
+                        100 + (index % MESSAGE_COUNT) as u32,
+                        false,
+                        true,
+                        vec![0],
+                    ));
+            }
+            let view_dirty = std::sync::atomic::AtomicBool::new(false);
+            let mut sample_nanos = Vec::with_capacity(SAMPLES_PER_RUN);
+
+            for index in 0..SAMPLES_PER_RUN {
+                let id_index = index % MESSAGE_COUNT;
+                let frame = crate::filter::TraceFrame::new_frame(
+                    (TRACE_CAPACITY + index) as f64,
+                    1,
+                    if bound { 100 + id_index as u32 } else { 500 },
+                    false,
+                    true,
+                    vec![index as u8],
+                );
+                let started = Instant::now();
+                if legacy {
+                    let has_binding = runtime
+                        .dbc_signal_values
+                        .lock()
+                        .unwrap()
+                        .get(&(ChannelId(1), frame.id))
+                        .map(|values| values.keys().cloned().collect::<Vec<_>>())
+                        .is_some();
+                    if has_binding {
+                        let dbc_guard = dbc.lock().unwrap();
+                        let bound_names = runtime
+                            .dbc_signal_values
+                            .lock()
+                            .unwrap()
+                            .get(&(ChannelId(1), frame.id))
+                            .map(|values| values.keys().cloned().collect::<Vec<_>>())
+                            .unwrap();
+                        runtime.update_from_frame_with_names(
+                            1,
+                            frame.id,
+                            frame.is_extended,
+                            &frame.data,
+                            &dbc_guard,
+                            &bound_names,
+                        );
+                    }
+                } else {
+                    runtime.update_from_frame_if_bound(
+                        1,
+                        frame.id,
+                        frame.is_extended,
+                        &frame.data,
+                        &dbc,
+                    );
+                }
+                trace.lock().unwrap().push(frame);
+                view_dirty.swap(true, Ordering::AcqRel);
+                sample_nanos.push(started.elapsed().as_nanos());
+            }
+
+            sample_nanos.sort_unstable();
+            let p95 = sample_nanos[(sample_nanos.len() * 95 / 100).saturating_sub(1)];
+            let mean = sample_nanos.iter().sum::<u128>() / sample_nanos.len() as u128;
+            (p95, mean)
+        }
+
+        let dbc_text = dbc_fixture();
+        for bound in [false, true] {
+            let mut legacy_runs = Vec::with_capacity(RUNS);
+            let mut optimized_runs = Vec::with_capacity(RUNS);
+            for run in 0..RUNS {
+                if run % 2 == 0 {
+                    legacy_runs.push(run_samples(&dbc_text, true, bound));
+                    optimized_runs.push(run_samples(&dbc_text, false, bound));
+                } else {
+                    optimized_runs.push(run_samples(&dbc_text, false, bound));
+                    legacy_runs.push(run_samples(&dbc_text, true, bound));
+                }
+            }
+            legacy_runs.sort_unstable_by_key(|run| run.0);
+            optimized_runs.sort_unstable_by_key(|run| run.0);
+            let legacy_p95 = legacy_runs[RUNS / 2].0;
+            let optimized_p95 = optimized_runs[RUNS / 2].0;
+            let mut legacy_means: Vec<_> = legacy_runs.iter().map(|run| run.1).collect();
+            let mut optimized_means: Vec<_> = optimized_runs.iter().map(|run| run.1).collect();
+            legacy_means.sort_unstable();
+            optimized_means.sort_unstable();
+            let legacy_mean = legacy_means[RUNS / 2];
+            let optimized_mean = optimized_means[RUNS / 2];
+            let p95_reduction =
+                (legacy_p95.saturating_sub(optimized_p95) as f64 / legacy_p95 as f64) * 100.0;
+            println!(
+                "M4 {}bound ingest (median of {RUNS} runs, {SAMPLES_PER_RUN} frames/run): \
+                 p95 {legacy_p95}ns -> {optimized_p95}ns ({p95_reduction:.1}% reduction), \
+                 mean {legacy_mean}ns -> {optimized_mean}ns; {MESSAGE_COUNT} bound widgets, \
+                 {TRACE_CAPACITY}-frame ring",
+                if bound { "" } else { "un" }
+            );
+        }
     }
 }

@@ -401,6 +401,7 @@ fn clear_all_traces(stats: &SharedStats, trace_ui: &Mutex<TraceUiState>) {
     if let Ok(mut trace) = stats.trace_frames.lock() {
         trace.clear();
     }
+    stats.notify_view_data_changed();
 }
 
 // ============================================================================

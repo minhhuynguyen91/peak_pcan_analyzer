@@ -900,6 +900,7 @@ impl SharedStats {
         if let Ok(mut start) = self.measurement_start.lock() {
             *start = Some(Instant::now());
         }
+        self.notify_view_data_changed();
     }
     pub fn set_error(&self, msg: Option<String>) {
         if let Ok(mut err) = self.last_error.lock() {
@@ -928,26 +929,19 @@ impl SharedStats {
         if frame.kind == TraceEventKind::Frame
             && frame.protocol == crate::filter::TraceProtocol::Can
         {
-            // One cache lock decides whether any panel cares about this
-            // message; unbound frames never touch the DBC database.
-            if let Some(bound_names) = self.panel_runtime.bound_signal_names(channel, id) {
-                let dbc = match channel {
-                    1 => Some(&self.dbc_can1),
-                    2 => Some(&self.dbc_can2),
-                    _ => None,
-                };
-                if let Some(dbc) = dbc {
-                    if let Ok(dbc) = dbc.lock() {
-                        self.panel_runtime.update_from_frame_with_names(
-                            channel,
-                            id,
-                            is_extended,
-                            &frame.data,
-                            &dbc,
-                            &bound_names,
-                        );
-                    }
-                }
+            let dbc = match channel {
+                1 => Some(&self.dbc_can1),
+                2 => Some(&self.dbc_can2),
+                _ => None,
+            };
+            if let Some(dbc) = dbc {
+                self.panel_runtime.update_from_frame_if_bound(
+                    channel,
+                    id,
+                    is_extended,
+                    &frame.data,
+                    dbc,
+                );
             }
         }
 
@@ -1049,6 +1043,7 @@ impl SharedStats {
         if let Ok(mut trace) = self.trace_frames.lock() {
             trace.set_capacity(max_frames);
         }
+        self.notify_view_data_changed();
     }
 
     pub fn max_trace_frames(&self) -> usize {
@@ -1346,6 +1341,28 @@ mod tests {
         assert!(stats.clear_view_dirty());
         assert!(!stats.view_dirty.load(Ordering::Acquire));
         assert!(!stats.clear_view_dirty());
+    }
+
+    #[test]
+    fn trace_clear_and_capacity_changes_notify_views() {
+        let stats = SharedStats::default();
+        stats.push_trace(crate::filter::TraceFrame::new_frame(
+            1.0,
+            1,
+            0x123,
+            false,
+            true,
+            vec![1],
+        ));
+        stats.clear_view_dirty();
+
+        stats.reset_counters();
+        assert!(stats.clear_view_dirty());
+        assert!(stats.trace_frames.lock().unwrap().is_empty());
+
+        stats.clear_view_dirty();
+        stats.set_max_trace_frames(1);
+        assert!(stats.clear_view_dirty());
     }
 
     #[test]
