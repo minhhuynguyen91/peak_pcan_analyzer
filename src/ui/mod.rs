@@ -449,6 +449,7 @@ pub struct PcanProFdApp {
     pub(crate) new_env_var_max: String,
     pub(crate) new_env_var_reset_on_restart: bool,
     pub(crate) new_env_var_error: String,
+    pub(crate) new_env_var_filter: String,
 }
 
 impl PcanProFdApp {
@@ -545,6 +546,7 @@ impl PcanProFdApp {
             new_env_var_max: String::new(),
             new_env_var_reset_on_restart: true,
             new_env_var_error: String::new(),
+            new_env_var_filter: String::new(),
         }
     }
 
