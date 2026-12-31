@@ -2,10 +2,15 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, RichText};
 
-use crate::script_engine::ScriptController;
+use crate::script_engine::{ScriptController, ScriptStatus};
 use crate::ui::theme::AppColors;
 
-pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool, hw_running: bool, ctx: &egui::Context) {
+pub(super) fn render_script_list(
+    script: &mut ScriptController,
+    dark_mode: bool,
+    hw_running: bool,
+    ctx: &egui::Context,
+) {
     egui::SidePanel::left("script_list_panel")
         .resizable(true)
         .default_width(190.0)
@@ -33,11 +38,10 @@ pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool,
                         let is_running = script.scripts[idx].is_running.load(Ordering::Relaxed);
                         let name = script.scripts[idx].name.clone();
                         let enabled = script.scripts[idx].enabled.load(Ordering::Relaxed);
+                        let status = script.scripts[idx].status();
 
                         ui.horizontal(|ui| {
-                            if is_running {
-                                ui.label(RichText::new("▶").color(AppColors::pass_green(dark_mode)));
-                            }
+                            render_status_badge(ui, &status, is_running, dark_mode);
                             let mut en = enabled;
                             let cb = ui.add_enabled(!hw_running, egui::Checkbox::new(&mut en, ""));
                             if cb.changed() {
@@ -48,10 +52,7 @@ pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool,
                                 script.active_idx = idx;
                             }
                             if can_remove
-                                && ui
-                                    .small_button("✖")
-                                    .on_hover_text("Close script")
-                                    .clicked()
+                                && ui.small_button("✖").on_hover_text("Close script").clicked()
                             {
                                 to_remove = Some(idx);
                             }
@@ -63,4 +64,45 @@ pub(super) fn render_script_list(script: &mut ScriptController, dark_mode: bool,
                 script.remove_script(idx);
             }
         });
+}
+
+/// Tab header status badge: green dot when running, red warning when the tab
+/// failed (e.g. inside a `@bus.on_message` callback), neutral otherwise.
+fn render_status_badge(
+    ui: &mut egui::Ui,
+    status: &ScriptStatus,
+    is_running: bool,
+    dark_mode: bool,
+) {
+    match status {
+        ScriptStatus::Failed(error) => {
+            let mut hover = error.summary();
+            let location = error.location_label();
+            if !location.is_empty() {
+                hover.push_str(&format!("\n{location}"));
+            }
+            ui.label(
+                RichText::new("⚠ Error")
+                    .small()
+                    .strong()
+                    .color(AppColors::stop_coral(dark_mode)),
+            )
+            .on_hover_text(hover);
+        }
+        ScriptStatus::Running => {
+            ui.label(RichText::new("●").color(AppColors::pass_green(dark_mode)))
+                .on_hover_text("Running");
+        }
+        _ if is_running => {
+            ui.label(RichText::new("●").color(AppColors::pass_green(dark_mode)))
+                .on_hover_text("Running");
+        }
+        _ => {
+            ui.label(
+                RichText::new("Stopped")
+                    .small()
+                    .color(AppColors::text_muted(dark_mode)),
+            );
+        }
+    }
 }

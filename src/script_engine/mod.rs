@@ -1,8 +1,14 @@
 mod bus;
 mod can_utils;
+mod error;
 mod isotp;
 
 pub(crate) use can_utils::can_utils::make_module;
+pub use error::{
+    check_syntax, panic_to_script_error, parse_error_to_script_error, py_exception_to_script_error,
+    run_guarded, script_frame_line_number, ScriptError, ScriptErrorKind, ScriptStatus,
+    PANIC_EXC_TYPE,
+};
 
 use std::cell::RefCell;
 use std::fs;
@@ -80,6 +86,8 @@ pub struct ScriptEntry {
     pub stop_flag: Arc<AtomicBool>,
     pub last_status: Arc<Mutex<String>>,
     pub enabled: Arc<AtomicBool>,
+    /// Structured lifecycle state (`Idle` / `Running` / `Stopped` / `Failed`).
+    pub state: Arc<Mutex<ScriptStatus>>,
 }
 
 impl ScriptEntry {
@@ -92,6 +100,29 @@ impl ScriptEntry {
             stop_flag: Arc::new(AtomicBool::new(false)),
             last_status: Arc::new(Mutex::new("Idle".to_string())),
             enabled: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(Mutex::new(ScriptStatus::Idle)),
+        }
+    }
+
+    /// Snapshot of the structured script state.
+    pub fn status(&self) -> ScriptStatus {
+        self.state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default()
+    }
+
+    /// The recorded failure, when this script tab is in `ScriptStatus::Failed`.
+    pub fn error(&self) -> Option<ScriptError> {
+        self.status().error().cloned()
+    }
+
+    /// Clears a recorded failure (used by the *Dismiss* button in the UI).
+    pub fn clear_error(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if matches!(*state, ScriptStatus::Failed(_)) {
+                *state = ScriptStatus::Idle;
+            }
         }
     }
 
@@ -105,104 +136,259 @@ impl ScriptEntry {
             return;
         }
 
+        self.stop_flag.store(false, Ordering::Relaxed);
+
+        // Pre-flight compile check: syntax errors are reported synchronously
+        // instead of spawning a VM thread that can only fail.
+        if let Err(err) = check_syntax(&self.code, &self.name) {
+            let sink = ErrorSink::new(
+                self.name.clone(),
+                String::new(),
+                Arc::clone(&self.last_status),
+                Arc::clone(&self.state),
+                Arc::clone(&stats),
+            );
+            sink.report_script_error(err);
+            self.is_running.store(false, Ordering::Relaxed);
+            return;
+        }
+
         let script = self.code.clone();
         let script_name = self.name.clone();
         let is_running = Arc::clone(&self.is_running);
         let stop_flag = Arc::clone(&self.stop_flag);
-        let status = Arc::clone(&self.last_status);
+        let last_status = Arc::clone(&self.last_status);
+        let state = Arc::clone(&self.state);
         let script_path = self.path.clone();
         let callback_active = Arc::new(AtomicBool::new(false));
 
-        stop_flag.store(false, Ordering::Relaxed);
         is_running.store(true, Ordering::Relaxed);
-        if let Ok(mut s) = status.lock() {
-            *s = format!("Running {script_name}...");
+        if let Ok(mut current) = last_status.lock() {
+            *current = format!("Running {script_name}...");
+        }
+        if let Ok(mut current) = state.lock() {
+            *current = ScriptStatus::Running;
         }
 
         thread::spawn(move || {
             let settings = build_vm_settings(script_path.as_deref());
             let import_path_hint = settings.path_list.join(", ");
-            let interp = Interpreter::with_init(settings, |vm| {
-                vm.add_native_modules(rustpython_stdlib::get_module_inits());
-                vm.add_frozen(rustpython_pylib::FROZEN_STDLIB);
-                vm.add_native_module("can_utils", Box::new(can_utils::can_utils::make_module));
+            let sink = ErrorSink::new(
+                script_name.clone(),
+                import_path_hint,
+                Arc::clone(&last_status),
+                Arc::clone(&state),
+                Arc::clone(&stats),
+            );
+
+            // A panic anywhere inside the VM (including inside `@bus.on_message`
+            // callbacks) is recovered here and stops only this script thread.
+            let outcome = run_guarded(|| {
+                let interp = Interpreter::with_init(settings, |vm| {
+                    vm.add_native_modules(rustpython_stdlib::get_module_inits());
+                    vm.add_frozen(rustpython_pylib::FROZEN_STDLIB);
+                    vm.add_native_module("can_utils", Box::new(can_utils::can_utils::make_module));
+                });
+
+                interp.enter(|vm| {
+                    execute_script_in_vm(
+                        vm,
+                        &script,
+                        &script_name,
+                        &cmd_tx,
+                        &stats,
+                        &stop_flag,
+                        &callback_active,
+                        &script_ctrl,
+                        &sink,
+                    )
+                })
             });
 
-            let result_msg = interp.enter(|vm| {
-                let scope = vm.new_scope_with_builtins();
-                let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
-                    Rc::new(RefCell::new(Vec::new()));
-                let env_var_callbacks: Rc<RefCell<Vec<(String, PyObjectRef)>>> =
-                    Rc::new(RefCell::new(Vec::new()));
-                let cyclic_tasks: Rc<RefCell<Vec<bus::CyclicTxTask>>> =
-                    Rc::new(RefCell::new(Vec::new()));
-
-                register_can_globals(
-                    vm,
-                    &scope,
-                    &cmd_tx,
-                    &stats,
-                    &stop_flag,
-                    &callback_active,
-                    Arc::clone(&script_ctrl),
-                );
-                register_print_global(vm, &scope, &script_name, &stats);
-
-                let message_class = match register_bus_module(
-                    vm,
-                    &scope,
-                    &callbacks,
-                    &env_var_callbacks,
-                    &cyclic_tasks,
-                    &stats,
-                    &stop_flag,
-                ) {
-                    Ok(cls) => cls,
-                    Err(exc) => return format_python_error(vm, &exc, &import_path_hint),
-                };
-
-                register_sleep_global(vm, &scope, &stop_flag);
-
-                match vm.run_code_string(scope.clone(), &script, script_name) {
-                    Err(exc) => format_python_error(vm, &exc, &import_path_hint),
-                    Ok(_) => {
-                        let main_loop = match scope.globals.get_item("main_loop", vm) {
-                            Ok(main_loop) if main_loop.is_callable() => Some(main_loop),
-                            Ok(_) => {
-                                let exc = vm.new_type_error(
-                                    "main_loop must be callable when defined".to_string(),
-                                );
-                                return format_python_error(vm, &exc, &import_path_hint);
-                            }
-                            Err(_) => None,
-                        };
-                        run_message_listener_loop(
-                            vm,
-                            &callbacks,
-                            &env_var_callbacks,
-                            &cyclic_tasks,
-                            &message_class,
-                            main_loop.as_ref(),
-                            &cmd_tx,
-                            &stats,
-                            &stop_flag,
-                            &callback_active,
-                            &status,
-                            &import_path_hint,
-                        )
-                    }
-                }
-            });
-
-            if let Ok(mut s) = status.lock() {
-                *s = result_msg;
+            if let Err(err) = outcome {
+                sink.report_script_error(err);
             }
+
+            // Keep a failure recorded by a callback / main_loop error instead of
+            // overwriting it with `Idle` or `Stopped`.
+            let next_state = match state.lock().map(|current| current.clone()) {
+                Ok(ScriptStatus::Failed(err)) => ScriptStatus::Failed(err),
+                _ if stop_flag.load(Ordering::Relaxed) => ScriptStatus::Stopped,
+                _ => ScriptStatus::Idle,
+            };
+            sink.set_state(next_state);
             is_running.store(false, Ordering::Relaxed);
         });
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Execute a script inside an initialized VM, reporting every failure through
+/// the shared [`ErrorSink`] so the UI, console and Control API all see it.
+#[allow(clippy::too_many_arguments)]
+fn execute_script_in_vm(
+    vm: &VirtualMachine,
+    script: &str,
+    script_name: &str,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    stats: &Arc<SharedStats>,
+    stop_flag: &Arc<AtomicBool>,
+    callback_active: &Arc<AtomicBool>,
+    script_ctrl: &Arc<Mutex<ScriptController>>,
+    sink: &ErrorSink,
+) -> Result<(), ScriptError> {
+    let scope = vm.new_scope_with_builtins();
+    let callbacks: Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let env_var_callbacks: Rc<RefCell<Vec<(String, PyObjectRef)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cyclic_tasks: Rc<RefCell<Vec<bus::CyclicTxTask>>> = Rc::new(RefCell::new(Vec::new()));
+
+    register_can_globals(
+        vm,
+        &scope,
+        cmd_tx,
+        stats,
+        stop_flag,
+        callback_active,
+        Arc::clone(script_ctrl),
+    );
+    register_print_global(vm, &scope, script_name, stats);
+
+    let message_class = match register_bus_module(
+        vm,
+        &scope,
+        &callbacks,
+        &env_var_callbacks,
+        &cyclic_tasks,
+        stats,
+        stop_flag,
+    ) {
+        Ok(message_class) => message_class,
+        Err(exc) => return Err(sink.report_python_error(vm, &exc)),
+    };
+
+    register_sleep_global(vm, &scope, stop_flag);
+
+    if let Err(exc) = vm.run_code_string(scope.clone(), script, script_name.to_string()) {
+        return Err(sink.report_python_error(vm, &exc));
+    }
+
+    let main_loop = match scope.globals.get_item("main_loop", vm) {
+        Ok(main_loop) if main_loop.is_callable() => Some(main_loop),
+        Ok(_) => {
+            let exc = vm.new_type_error("main_loop must be callable when defined".to_string());
+            return Err(sink.report_python_error(vm, &exc));
+        }
+        Err(_) => None,
+    };
+
+    let listener_status = run_message_listener_loop(
+        vm,
+        &callbacks,
+        &env_var_callbacks,
+        &cyclic_tasks,
+        &message_class,
+        main_loop.as_ref(),
+        cmd_tx,
+        stats,
+        stop_flag,
+        callback_active,
+        sink,
+    );
+    sink.set_status(listener_status);
+    Ok(())
+}
+
+/// Error reporting sink shared by the script thread, the listener loop and the
+/// UI / Control API status snapshots.
+#[derive(Clone)]
+pub(super) struct ErrorSink {
+    script_name: String,
+    import_path_hint: String,
+    last_status: Arc<Mutex<String>>,
+    state: Arc<Mutex<ScriptStatus>>,
+    stats: Arc<SharedStats>,
+}
+
+impl ErrorSink {
+    pub(super) fn new(
+        script_name: impl Into<String>,
+        import_path_hint: impl Into<String>,
+        last_status: Arc<Mutex<String>>,
+        state: Arc<Mutex<ScriptStatus>>,
+        stats: Arc<SharedStats>,
+    ) -> Self {
+        Self {
+            script_name: script_name.into(),
+            import_path_hint: import_path_hint.into(),
+            last_status,
+            state,
+            stats,
+        }
+    }
+
+    /// Updates the legacy single-line status text of the script tab.
+    pub(super) fn set_status(&self, message: impl Into<String>) {
+        if let Ok(mut status) = self.last_status.lock() {
+            *status = message.into();
+        }
+    }
+
+    pub(super) fn set_state(&self, state: ScriptStatus) {
+        if let Ok(mut current) = self.state.lock() {
+            *current = state;
+        }
+    }
+
+    /// Records a Python exception raised by the script, updates the legacy
+    /// status text and logs the formatted traceback to the console panel.
+    pub(super) fn report_python_error(
+        &self,
+        vm: &VirtualMachine,
+        exc: &PyBaseExceptionRef,
+    ) -> ScriptError {
+        let mut error = py_exception_to_script_error(vm, exc);
+        // Prefer the failing line inside the script itself over the innermost
+        // frame, which may live in a standard-library or helper module.
+        if let Some(line) = script_frame_line_number(vm, exc, &self.script_name) {
+            error.line = Some(line);
+        }
+        if error.kind == ScriptErrorKind::ImportError && !self.import_path_hint.is_empty() {
+            error.traceback.push_str(&format!(
+                "\n\nImport help: .py helpers are searched in these sys.path folders: {}. \
+                 C-extension packages (including numpy and cantools C backends) are not supported \
+                 by the embedded VM; use can_utils or standard-library modules such as struct, \
+                 json, math, and time.",
+                self.import_path_hint
+            ));
+        }
+        self.set_status(format_python_error(vm, exc, &self.import_path_hint));
+        self.publish(error.clone());
+        error
+    }
+
+    /// Records an already structured failure (syntax error, recovered panic...).
+    pub(super) fn report_script_error(&self, error: ScriptError) {
+        self.set_status(format!("Python Error:\n{}", error.traceback));
+        self.publish(error);
+    }
+
+    fn publish(&self, error: ScriptError) {
+        self.log_to_console(&error);
+        self.set_state(ScriptStatus::Failed(error));
+    }
+
+    fn log_to_console(&self, error: &ScriptError) {
+        self.stats.push_console_log(ConsoleLogEntry {
+            timestamp_sec: self.stats.elapsed_sec(),
+            kind: ConsoleLogKind::ScriptError,
+            source: format!("Script: {}", self.script_name),
+            message: format!("{}\n{}", error.summary(), error.traceback),
+        });
     }
 }
 
@@ -1541,5 +1727,211 @@ def main_loop():
         let env_vars = stats.env_vars.lock().unwrap();
         assert_eq!(env_vars["bounded"].value, EnvVarType::Int(5));
         assert_eq!(env_vars["observed"].value, EnvVarType::Int(7));
+    }
+
+    fn wait_for_error(script: &ScriptEntry) -> ScriptError {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(error) = script.error() {
+                return error;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "script did not report an error; state: {:?}, last_status: {:?}",
+            script.status(),
+            script.last_status.lock().map(|status| status.clone())
+        );
+    }
+
+    fn wait_until_finished(script: &ScriptEntry) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !script.is_running.load(Ordering::Relaxed),
+            "script thread did not finish"
+        );
+    }
+
+    #[test]
+    fn syntax_error_fails_the_tab_without_spawning_a_vm_thread() {
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new("syntax_error.py", None, "def foo(\n  pass");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let error = script
+            .error()
+            .expect("pre-flight compile check should fail synchronously");
+        assert_eq!(error.kind, ScriptErrorKind::SyntaxError);
+        assert_eq!(error.exc_type, "SyntaxError");
+        assert!(error.line.is_some(), "missing line number: {error:?}");
+        assert!(!error.message.is_empty());
+        assert!(error.traceback.contains("SyntaxError"));
+        assert!(!script.is_running.load(Ordering::Relaxed));
+        assert!(matches!(script.status(), ScriptStatus::Failed(_)));
+
+        let logs = stats.console_logs.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].kind, ConsoleLogKind::ScriptError);
+        assert!(logs[0].source.contains("syntax_error.py"));
+        assert!(logs[0].message.contains("SyntaxError"));
+    }
+
+    #[test]
+    fn runtime_exception_is_reported_with_traceback() {
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new("zero_division.py", None, "x = 1 / 0\n");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let error = wait_for_error(&script);
+        assert_eq!(error.kind, ScriptErrorKind::RuntimeError);
+        assert_eq!(error.exc_type, "ZeroDivisionError");
+        assert!(!error.message.is_empty());
+        assert!(!error.traceback.is_empty());
+        assert!(error.traceback.contains("ZeroDivisionError"));
+        assert_eq!(error.line, Some(1));
+
+        wait_until_finished(&script);
+        assert!(matches!(script.status(), ScriptStatus::Failed(_)));
+        let logs = stats.console_logs.lock().unwrap();
+        assert!(logs
+            .iter()
+            .any(|entry| entry.kind == ConsoleLogKind::ScriptError
+                && entry.message.contains("ZeroDivisionError")));
+    }
+
+    #[test]
+    fn runtime_error_inside_helper_module_points_at_the_script_call_site() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pcan_script_error_frame_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("boom_helper.py"),
+            "def explode():\n    return 1 / 0\n",
+        )
+        .unwrap();
+        let script_path = directory.join("main.py");
+        let code = "import boom_helper\n\nboom_helper.explode()\n";
+        fs::write(&script_path, code).unwrap();
+
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new("main.py", Some(script_path), code);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let error = wait_for_error(&script);
+        assert_eq!(error.exc_type, "ZeroDivisionError");
+        assert_eq!(
+            error.line,
+            Some(3),
+            "expected the call site in the script, got {error:?}"
+        );
+        wait_until_finished(&script);
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_module_import_is_reported_as_import_error() {
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new("missing_module.py", None, "import nonexistent_xyz\n");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let error = wait_for_error(&script);
+        assert_eq!(error.kind, ScriptErrorKind::ImportError);
+        assert!(
+            matches!(
+                error.exc_type.as_str(),
+                "ImportError" | "ModuleNotFoundError"
+            ),
+            "unexpected exception type: {}",
+            error.exc_type
+        );
+        assert!(error.traceback.contains("Import help:"));
+        wait_until_finished(&script);
+    }
+
+    #[test]
+    fn callback_failure_marks_tab_failed_while_listener_keeps_running() {
+        let stats = Arc::new(SharedStats::default());
+        let script = ScriptEntry::new(
+            "callback_error.py",
+            None,
+            r#"
+import bus
+
+@bus.on_message("*")
+def handle(message):
+    raise ValueError("bad payload")
+"#,
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        wait_for_status(&script, "Listening for CAN messages");
+        stats
+            .publish_script_message(CanMessage {
+                id: 0x123,
+                dlc: 1,
+                data: vec![0x01],
+                channel: 1,
+            })
+            .unwrap();
+
+        let error = wait_for_error(&script);
+        assert_eq!(error.kind, ScriptErrorKind::RuntimeError);
+        assert_eq!(error.exc_type, "ValueError");
+        assert!(error.message.contains("bad payload"));
+        assert!(error.traceback.contains("ValueError"));
+        assert_eq!(error.line, Some(6));
+        // The listener (and the shared CAN worker) keep running.
+        assert!(script.is_running.load(Ordering::Relaxed));
+        assert!(stats
+            .console_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == ConsoleLogKind::ScriptError
+                && entry.message.contains("bad payload")));
+
+        script.stop();
+        wait_until_finished(&script);
+        assert!(
+            matches!(script.status(), ScriptStatus::Failed(_)),
+            "failure must survive stopping the script, got {:?}",
+            script.status()
+        );
     }
 }

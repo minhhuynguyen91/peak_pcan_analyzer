@@ -3,6 +3,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, ControlApiState};
+use crate::script_engine::ScriptError;
 
 #[derive(Deserialize)]
 pub(super) struct RunScriptRequest {
@@ -13,10 +14,15 @@ pub(super) struct RunScriptRequest {
 
 #[derive(Serialize)]
 pub(super) struct RunScriptResponse {
+    script_id: String,
     name: String,
     path: Option<String>,
     is_running: bool,
+    /// `idle` | `running` | `stopped` | `failed`
+    status: String,
     last_status: String,
+    /// Structured failure details, present when `status == "failed"`.
+    error: Option<ScriptError>,
 }
 
 pub(super) async fn run_script(
@@ -71,13 +77,17 @@ pub(super) async fn run_script(
         state.backend.stats(),
         state.scripts.clone(),
     );
+    let script_state = script.status();
     let response = RunScriptResponse {
+        script_id: script_id_for(script_index),
         name: script.name.clone(),
         path: script
             .path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         is_running: script.is_running.load(std::sync::atomic::Ordering::Relaxed),
+        status: script_state.as_str().to_string(),
+        error: script_state.error().cloned(),
         last_status: script
             .last_status
             .lock()
@@ -85,6 +95,11 @@ pub(super) async fn run_script(
             .clone(),
     };
     Ok(Json(response))
+}
+
+/// Stable identifier for a script tab, used by external test suites.
+pub(super) fn script_id_for(index: usize) -> String {
+    format!("tab_{index}")
 }
 
 #[derive(Deserialize)]

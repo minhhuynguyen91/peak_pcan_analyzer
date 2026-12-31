@@ -10,6 +10,7 @@ use crate::state::{ConsoleLogEntry, ConsoleLogKind, SharedStats};
 #[derive(Clone)]
 struct ConsoleFilterState {
     show_script_print: bool,
+    show_script_errors: bool,
     show_can_errors: bool,
     search: String,
 }
@@ -18,6 +19,7 @@ impl Default for ConsoleFilterState {
     fn default() -> Self {
         Self {
             show_script_print: true,
+            show_script_errors: true,
             show_can_errors: true,
             search: String::new(),
         }
@@ -70,6 +72,7 @@ fn render_console_contents(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut filter.show_script_print, "🐍 Script print()");
+            ui.checkbox(&mut filter.show_script_errors, "❗ Script errors");
             ui.checkbox(&mut filter.show_can_errors, "⚠ CAN TxErr / RxErr");
 
             ui.separator();
@@ -107,6 +110,7 @@ fn render_console_contents(
             .iter()
             .filter(|entry| match entry.kind {
                 ConsoleLogKind::ScriptPrint => filter.show_script_print,
+                ConsoleLogKind::ScriptError => filter.show_script_errors,
                 ConsoleLogKind::CanRxErr | ConsoleLogKind::CanTxErr => filter.show_can_errors,
             })
             .filter(|entry| {
@@ -151,9 +155,11 @@ fn render_console_contents(
 fn render_log_row(entry: &ConsoleLogEntry, dark_mode: bool, ui: &mut egui::Ui) {
     let (badge, color) = match entry.kind {
         ConsoleLogKind::ScriptPrint => ("[PRINT]", AppColors::dbc_name(dark_mode)),
+        ConsoleLogKind::ScriptError => ("[ERROR]", AppColors::stop_coral(dark_mode)),
         ConsoleLogKind::CanRxErr => ("[RxErr]", AppColors::stop_coral(dark_mode)),
         ConsoleLogKind::CanTxErr => ("[TxErr]", AppColors::stop_coral(dark_mode)),
     };
+    let is_error = !matches!(entry.kind, ConsoleLogKind::ScriptPrint);
 
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -166,19 +172,19 @@ fn render_log_row(entry: &ConsoleLogEntry, dark_mode: bool, ui: &mut egui::Ui) {
             RichText::new(format!("{}:", entry.source))
                 .monospace()
                 .strong()
-                .color(if entry.kind == ConsoleLogKind::ScriptPrint {
-                    AppColors::text_muted(dark_mode)
-                } else {
+                .color(if is_error {
                     color
+                } else {
+                    AppColors::text_muted(dark_mode)
                 }),
         );
         ui.label(
             RichText::new(&entry.message)
                 .monospace()
-                .color(if entry.kind == ConsoleLogKind::ScriptPrint {
-                    AppColors::text_primary(dark_mode)
-                } else {
+                .color(if is_error {
                     AppColors::stop_coral(dark_mode)
+                } else {
+                    AppColors::text_primary(dark_mode)
                 }),
         );
     });

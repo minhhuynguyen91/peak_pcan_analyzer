@@ -171,7 +171,8 @@ fn render_launcher_bar(
                                 .filter(|e| {
                                     matches!(
                                         e.kind,
-                                        crate::state::ConsoleLogKind::CanRxErr
+                                        crate::state::ConsoleLogKind::ScriptError
+                                            | crate::state::ConsoleLogKind::CanRxErr
                                             | crate::state::ConsoleLogKind::CanTxErr
                                     )
                                 })

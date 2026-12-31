@@ -818,6 +818,8 @@ pub fn decode_uds_summary(pdu: &[u8], is_request: bool) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleLogKind {
     ScriptPrint,
+    /// Uncaught Python exception / syntax error / recovered VM panic in a script.
+    ScriptError,
     CanRxErr,
     CanTxErr,
 }
@@ -1122,6 +1124,8 @@ impl SharedStats {
             }
             logs.push(entry);
         }
+        // Wake the UI so script errors and print() output show up immediately.
+        self.notify_view_data_changed();
     }
 
     pub fn clear_console_logs(&self) {

@@ -2,7 +2,7 @@ use std::fs;
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::script_engine::ScriptController;
+use crate::script_engine::{ScriptController, ScriptStatus};
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_toolbar(
@@ -67,11 +67,14 @@ pub(super) fn render_toolbar(
         });
 
         if let Some(active) = script.active_script() {
+            let failed = matches!(active.status(), ScriptStatus::Failed(_));
             if let Ok(status) = active.last_status.lock() {
-                ui.label(
-                    RichText::new(format!("[{}] Status: {status}", active.name))
-                        .color(AppColors::dbc_name(dark_mode)),
-                );
+                let color = if failed {
+                    AppColors::stop_coral(dark_mode)
+                } else {
+                    AppColors::dbc_name(dark_mode)
+                };
+                ui.label(RichText::new(format!("[{}] Status: {status}", active.name)).color(color));
             }
         }
         ui.add_space(4.0);
