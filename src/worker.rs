@@ -375,6 +375,7 @@ mod windows_pcan {
     use crate::pcan_basic as pcan;
     use crate::plin::{LinManager, LinReceivedMessage};
     use crate::state::{CanMessage, ChannelProtocol, SharedStats, WorkerCommand};
+    use crate::tx_generator::fault::OutboundCanFrame;
 
     const CH1_HANDLE: u16 = pcan::PCAN_USBBUS1 as u16;
     const CH2_HANDLE: u16 = pcan::PCAN_USBBUS2 as u16;
@@ -414,10 +415,25 @@ mod windows_pcan {
                     .unwrap_or_default();
 
                 for (ch, id, is_ext, is_fd, data) in due_frames {
-                    if ch == 1 && ch1_open {
-                        send_fd_frame(CH1_HANDLE, 1, id, is_ext, is_fd, true, &data, &stats);
-                    } else if ch == 2 && ch2_open {
-                        send_fd_frame(CH2_HANDLE, 2, id, is_ext, is_fd, true, &data, &stats);
+                    let open_channels = [ch1_open, ch2_open];
+                    let plan = stats.plan_outbound_tx(
+                        OutboundCanFrame::new(ch, id, is_ext, is_fd, data).with_brs(true),
+                        open_channels,
+                    );
+                    for tx in plan.frames {
+                        if let Some(handle) = can_handle(tx.channel, ch1_open, ch2_open) {
+                            send_fd_frame_tagged(
+                                handle,
+                                tx.channel,
+                                tx.can_id,
+                                tx.is_extended,
+                                tx.is_fd,
+                                tx.brs,
+                                &tx.data,
+                                &stats,
+                                plan.fault_tagged,
+                            );
+                        }
                     }
                 }
 
@@ -516,12 +532,32 @@ mod windows_pcan {
                                 }
                             }
                             WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, brs, data } => {
-                                if let Some(handle) = can_handle(channel, ch1_open, ch2_open) {
-send_fd_frame(
-                                        handle, channel, id, is_extended, is_fd, brs, &data, &stats,
-                                    );
-                                } else {
-                                    report_channel_not_can(channel, &stats);
+                                let plan = stats.plan_outbound_tx(
+                                    OutboundCanFrame::new(channel, id, is_extended, is_fd, data)
+                                        .with_brs(brs),
+                                    [ch1_open, ch2_open],
+                                );
+                                if plan.is_dropped() {
+                                    continue;
+                                }
+                                for tx in plan.frames {
+                                    if let Some(handle) =
+                                        can_handle(tx.channel, ch1_open, ch2_open)
+                                    {
+                                        send_fd_frame_tagged(
+                                            handle,
+                                            tx.channel,
+                                            tx.can_id,
+                                            tx.is_extended,
+                                            tx.is_fd,
+                                            tx.brs,
+                                            &tx.data,
+                                            &stats,
+                                            plan.fault_tagged,
+                                        );
+                                    } else {
+                                        report_channel_not_can(tx.channel, &stats);
+                                    }
                                 }
                             }
                             WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, brs, pdu, transport } => {
@@ -797,6 +833,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn send_fd_frame(
         handle: u16,
         channel: u8,
@@ -806,6 +843,31 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         brs: bool,
         data: &[u8],
         stats: &SharedStats,
+    ) {
+        send_fd_frame_tagged(
+            handle,
+            channel,
+            id,
+            is_extended,
+            is_fd,
+            brs,
+            data,
+            stats,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_fd_frame_tagged(
+        handle: u16,
+        channel: u8,
+        id: u32,
+        is_extended: bool,
+        is_fd: bool,
+        brs: bool,
+        data: &[u8],
+        stats: &SharedStats,
+        fault_tagged: bool,
     ) {
         let mut msg: pcan::TPCANMsgFD = unsafe { std::mem::zeroed() };
         msg.ID = id;
@@ -830,15 +892,18 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 } else {
                     stats.can2_tx.fetch_add(1, Ordering::Relaxed);
                 }
-                stats.push_trace(TraceFrame::new_can_frame(
-                    stats.elapsed_sec(),
-                    channel,
-                    id,
-                    is_extended,
-                    is_fd,
-                    false,
-                    data[..copy_len].to_vec(),
-                ));
+                stats.push_trace(
+                    TraceFrame::new_can_frame(
+                        stats.elapsed_sec(),
+                        channel,
+                        id,
+                        is_extended,
+                        is_fd,
+                        false,
+                        data[..copy_len].to_vec(),
+                    )
+                    .with_fault_tag(fault_tagged),
+                );
                 let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
                 if let Ok(mut bs) = stats.bus_stats.lock() {
                     if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
@@ -946,6 +1011,7 @@ mod unix_automotive {
     use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
     use crate::state::CanMessage;
     use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
+    use crate::tx_generator::fault::OutboundCanFrame;
     use automotive::{
         adapters::get_adapter,
         can::{AsyncCanAdapter, Frame, Identifier},
@@ -970,7 +1036,27 @@ mod unix_automotive {
                     .map(|mut g| g.collect_due_cyclic(Instant::now()))
                     .unwrap_or_default();
                 for (ch, id, is_ext, is_fd, data) in due_frames {
-                    send_unix_frame(adapter, ch, id, is_ext, is_fd, true, &data, &stats).await;
+                    let plan = stats.plan_outbound_tx(
+                        OutboundCanFrame::new(ch, id, is_ext, is_fd, data).with_brs(true),
+                        active_channels,
+                    );
+                    for tx in plan.frames {
+                        if !active_channels[(tx.channel.clamp(1, 2) - 1) as usize] {
+                            continue;
+                        }
+                        send_unix_frame_tagged(
+                            adapter,
+                            tx.channel,
+                            tx.can_id,
+                            tx.is_extended,
+                            tx.is_fd,
+                            tx.brs,
+                            &tx.data,
+                            &stats,
+                            plan.fault_tagged,
+                        )
+                        .await;
+                    }
                 }
 
                 let due_lin = stats
@@ -1053,7 +1139,28 @@ mod unix_automotive {
                                 send_unix_frame(adapter, channel, raw_id, false, true, true, &payload, &stats).await;
                             }
                             WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, brs, data } => {
-                                send_unix_frame(adapter, channel, id, is_extended, is_fd, brs, &data, &stats).await;
+                                let plan = stats.plan_outbound_tx(
+                                    OutboundCanFrame::new(channel, id, is_extended, is_fd, data)
+                                        .with_brs(brs),
+                                    active_channels,
+                                );
+                                for tx in plan.frames {
+                                    if !active_channels[(tx.channel.clamp(1, 2) - 1) as usize] {
+                                        continue;
+                                    }
+                                    send_unix_frame_tagged(
+                                        adapter,
+                                        tx.channel,
+                                        tx.can_id,
+                                        tx.is_extended,
+                                        tx.is_fd,
+                                        tx.brs,
+                                        &tx.data,
+                                        &stats,
+                                        plan.fault_tagged,
+                                    )
+                                    .await;
+                                }
                             }
                             WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, brs, pdu, transport } => {
                                 record_uds_request(&stats, channel, req_id, &pdu);
@@ -1242,6 +1349,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         )));
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_unix_frame(
         adapter: &mut AsyncCanAdapter,
         channel: u8,
@@ -1251,6 +1359,32 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         brs: bool,
         payload: &[u8],
         stats: &SharedStats,
+    ) {
+        send_unix_frame_tagged(
+            adapter,
+            channel,
+            raw_id,
+            is_extended,
+            is_fd,
+            brs,
+            payload,
+            stats,
+            false,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_unix_frame_tagged(
+        adapter: &mut AsyncCanAdapter,
+        channel: u8,
+        raw_id: u32,
+        is_extended: bool,
+        is_fd: bool,
+        brs: bool,
+        payload: &[u8],
+        stats: &SharedStats,
+        fault_tagged: bool,
     ) {
         let ident = if is_extended {
             Identifier::extended(raw_id)
@@ -1268,15 +1402,18 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 } else {
                     stats.can2_tx.fetch_add(1, Ordering::Relaxed);
                 }
-                stats.push_trace(TraceFrame::new_can_frame(
-                    stats.elapsed_sec(),
-                    channel,
-                    raw_id,
-                    is_extended,
-                    is_fd,
-                    false,
-                    payload.to_vec(),
-                ));
+                stats.push_trace(
+                    TraceFrame::new_can_frame(
+                        stats.elapsed_sec(),
+                        channel,
+                        raw_id,
+                        is_extended,
+                        is_fd,
+                        false,
+                        payload.to_vec(),
+                    )
+                    .with_fault_tag(fault_tagged),
+                );
                 let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
                 if let Ok(mut bs) = stats.bus_stats.lock() {
                     if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {

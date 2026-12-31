@@ -5,7 +5,7 @@ mod toolbar;
 
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, RichText, Stroke};
+use eframe::egui::{self, Color32, RichText, Stroke};
 
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, Toast, TraceUiState};
@@ -221,6 +221,29 @@ fn render_launcher_bar(
                     ui.toggle_value(&mut script.show_window, "🐍 Script")
                         .on_hover_text("Python Script");
                 }
+                let active_faults = app.stats.fault_active_count();
+                let fault_label = if active_faults > 0 {
+                    RichText::new(format!("⚠ Faults ({active_faults})"))
+                        .strong()
+                        .color(Color32::from_rgb(255, 183, 77))
+                } else {
+                    RichText::new("⚡ Faults")
+                };
+                let fault_hover = if active_faults > 0 {
+                    format!(
+                        "Fault & Error Injection popup ({active_faults} armed rule(s) active)"
+                    )
+                } else {
+                    "Fault & Error Injection popup".to_string()
+                };
+                if ui
+                    .toggle_value(&mut app.show_fault_panel, fault_label)
+                    .on_hover_text(fault_hover)
+                    .changed()
+                    && app.show_fault_panel
+                {
+                    app.focus_fault_panel = true;
+                }
             });
 
             // 5. Diagnostics
@@ -279,7 +302,7 @@ fn render_launcher_bar(
     });
 }
 
-const LAUNCHER_CARD_WIDTH: f32 = 320.0;
+const LAUNCHER_CARD_WIDTH: f32 = 370.0;
 const LAUNCHER_CARD_HEIGHT: f32 = 60.0;
 const LAUNCHER_CARD_GAP: f32 = 12.0;
 

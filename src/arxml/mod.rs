@@ -123,6 +123,45 @@ impl ArxmlDatabase {
         self.message_names.get(&(id, is_extended)).map(|s| s.as_str())
     }
 
+    /// Returns all loaded ARXML messages in order for the Fault Injector target list.
+    pub fn messages(&self) -> Vec<crate::dbc::DbcMessage> {
+        self.message_order
+            .iter()
+            .filter_map(|key| {
+                let name = self.message_names.get(key)?.clone();
+                let signals = self
+                    .message_signals
+                    .get(key)
+                    .map(|sigs| {
+                        sigs.iter()
+                            .map(|s| crate::dbc::DbcMessageSignal {
+                                name: s.name.clone(),
+                                start_bit: s.start_bit,
+                                bit_length: s.size,
+                                factor: s.factor,
+                                offset: s.offset,
+                                min: 0.0,
+                                max: 0.0,
+                                init_raw_value: None,
+                                is_big_endian: s.big_endian,
+                                is_signed: s.signed,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(crate::dbc::DbcMessage {
+                    id: key.0,
+                    is_extended: key.1,
+                    is_fd: false,
+                    dlc: 8,
+                    name,
+                    cycle_time_ms: None,
+                    signals,
+                })
+            })
+            .collect()
+    }
+
     pub fn editable_message(&self, id: u32, is_extended: bool) -> Option<(String, Vec<EditableArxmlSignal>)> {
         let key = (id, is_extended);
         let msg_name = self.message_names.get(&key)?.clone();

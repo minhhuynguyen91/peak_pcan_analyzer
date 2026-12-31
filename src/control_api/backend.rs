@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 
 use super::validate_frame;
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
+use crate::tx_generator::fault::OutboundCanFrame;
 
 const MAX_CAPTURED_MESSAGES: usize = 10_000;
 
@@ -216,81 +217,146 @@ fn spawn_virtual_worker(
             .build()
             .expect("Failed to build virtual CAN runtime");
         runtime.block_on(async move {
-            while let Some(command) = command_rx.recv().await {
-                if let WorkerCommand::SendCustomFrame {
-                    channel,
-                    id,
-                    is_fd,
-                    data,
-                    ..
-                } = command
-                {
-                    if VirtualCanBackend::validate_frame(channel, id, is_fd, &data).is_err() {
-                        continue;
-                    }
-                    let Ok(mut state) = state.lock() else {
-                        continue;
-                    };
-                    if !state.sim_running {
-                        continue;
-                    }
-
-                    state.tx_frames += 1;
-                    state.rx_frames += 1;
-                    let timestamp_ms = state
-                        .started_at
-                        .map_or(0, |started_at| started_at.elapsed().as_millis() as u64);
-                    let frame = CapturedCanFrame {
-                        timestamp_ms,
-                        channel,
-                        id,
-                        is_fd,
-                        dlc: data.len(),
-                        data: data.clone(),
-                        direction: "loopback",
-                    };
-                    if state.messages.len() == MAX_CAPTURED_MESSAGES {
-                        state.messages.pop_front();
-                    }
-                    state.messages.push_back(frame);
-                    match channel {
-                        1 => {
-                            stats
-                                .can1_tx
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            stats
-                                .can1_rx
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    command = command_rx.recv() => {
+                        let Some(command) = command else { break };
+                        if let WorkerCommand::SendCustomFrame {
+                            channel,
+                            id,
+                            is_extended,
+                            is_fd,
+                            brs,
+                            data,
+                        } = command
+                        {
+                            let plan = stats.plan_outbound_tx(
+                                OutboundCanFrame::new(channel, id, is_extended, is_fd, data)
+                                    .with_brs(brs),
+                                [true, true],
+                            );
+                            for tx in plan.frames {
+                                publish_virtual_outbound(&state, &stats, tx, plan.fault_tagged);
+                            }
                         }
-                        2 => {
-                            stats
-                                .can2_tx
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            stats
-                                .can2_rx
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        _ => continue,
                     }
-                    let _ = stats.publish_script_message(CanMessage {
-                        id,
-                        dlc: data.len(),
-                        data: data.clone(),
-                        channel,
-                    });
-                    stats.push_trace(crate::filter::TraceFrame::new_can_frame(
-                        timestamp_ms as f64 / 1000.0,
-                        channel,
-                        id,
-                        id > 0x7FF,
-                        is_fd,
-                        true,
-                        data,
-                    ));
+                    _ = ticker.tick() => {
+                        // Pump the Interactive Generator's cyclic TX list through
+                        // the same fault pipeline so virtual-mode runs/tests can
+                        // arm fault rules on cyclic frames too.
+                        let sim_running = state
+                            .lock()
+                            .map(|sim| sim.sim_running)
+                            .unwrap_or(false);
+                        if !sim_running {
+                            continue;
+                        }
+                        let due_frames = stats
+                            .tx_list
+                            .lock()
+                            .map(|mut guard| guard.collect_due_cyclic(Instant::now()))
+                            .unwrap_or_default();
+                        for (channel, id, is_extended, is_fd, data) in due_frames {
+                            let plan = stats.plan_outbound_tx(
+                                OutboundCanFrame::new(channel, id, is_extended, is_fd, data)
+                                    .with_brs(true),
+                                [true, true],
+                            );
+                            for tx in plan.frames {
+                                publish_virtual_outbound(&state, &stats, tx, plan.fault_tagged);
+                            }
+                        }
+                    }
                 }
             }
         });
     });
+}
+
+fn publish_virtual_outbound(
+    state: &Arc<Mutex<SimulationState>>,
+    stats: &SharedStats,
+    frame: OutboundCanFrame,
+    fault_tagged: bool,
+) {
+    if VirtualCanBackend::validate_frame(
+        frame.channel,
+        frame.can_id,
+        frame.is_fd,
+        &frame.data,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let Ok(mut state) = state.lock() else {
+        return;
+    };
+    if !state.sim_running {
+        return;
+    }
+
+    let channel = frame.channel;
+    let id = frame.can_id;
+    let is_fd = frame.is_fd;
+    let data = frame.data;
+    state.tx_frames += 1;
+    state.rx_frames += 1;
+    let timestamp_ms = state
+        .started_at
+        .map_or(0, |started_at| started_at.elapsed().as_millis() as u64);
+    let captured = CapturedCanFrame {
+        timestamp_ms,
+        channel,
+        id,
+        is_fd,
+        dlc: data.len(),
+        data: data.clone(),
+        direction: "loopback",
+    };
+    if state.messages.len() == MAX_CAPTURED_MESSAGES {
+        state.messages.pop_front();
+    }
+    state.messages.push_back(captured);
+    match channel {
+        1 => {
+            stats
+                .can1_tx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stats
+                .can1_rx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        2 => {
+            stats
+                .can2_tx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stats
+                .can2_rx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => return,
+    }
+    let _ = stats.publish_script_message(CanMessage {
+        id,
+        dlc: data.len(),
+        data: data.clone(),
+        channel,
+    });
+    stats.push_trace(
+        crate::filter::TraceFrame::new_can_frame(
+            timestamp_ms as f64 / 1000.0,
+            channel,
+            id,
+            id > 0x7FF,
+            is_fd,
+            true,
+            data,
+        )
+        .with_fault_tag(fault_tagged),
+    );
 }
 
 #[cfg(test)]

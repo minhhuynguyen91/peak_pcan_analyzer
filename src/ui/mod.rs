@@ -1,6 +1,7 @@
 pub mod bus_stats;
 mod cdd_panel;
 mod console_panel;
+mod fault_panel;
 mod lin_panel;
 mod panel_panel;
 mod script_panel;
@@ -413,6 +414,12 @@ pub struct PcanProFdApp {
     pub(crate) stats: Arc<SharedStats>,
     pub(crate) start_time: Option<Instant>,
     pub(crate) show_test_suite_window: bool,
+    /// Fault & Error Injection popup window visibility.
+    pub(crate) show_fault_panel: bool,
+    /// Pending frame selection for the Fault Injector rule builder.
+    pub(crate) pending_fault_target: Option<fault_panel::FaultTargetRequest>,
+    /// Brings the Fault Injector window to the front on next render.
+    pub(crate) focus_fault_panel: bool,
     pub bus_stats_window: bus_stats::BusStatsWindowState,
     pub(crate) can1_enabled: bool,
     pub(crate) can2_enabled: bool,
@@ -463,6 +470,9 @@ impl PcanProFdApp {
             stats,
             start_time: None,
             show_test_suite_window: false,
+            show_fault_panel: false,
+            pending_fault_target: None,
+            focus_fault_panel: false,
             bus_stats_window: bus_stats::BusStatsWindowState::default(),
             can1_enabled: true,
             can2_enabled: true,
@@ -669,6 +679,8 @@ impl eframe::App for PcanProFdApp {
             // Low-frequency heartbeat only for the elapsed-time label; live data
             // views are woken by SharedStats::notify_view_data_changed.
             ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.stats.fault_active_count() > 0 {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         toolbar::render_toolbar(self, ctx, is_running);
@@ -676,6 +688,7 @@ impl eframe::App for PcanProFdApp {
         workspace::render_workspace(self, ctx);
         workspace::render_test_suite_window(self, ctx);
         tx_panel::render_tx_generator_window(self, ctx);
+        fault_panel::render_fault_window(self, ctx);
         lin_panel::render_lin_generator_window(self, ctx);
         script_panel::render_script_window(self, ctx);
         cdd_panel::render_diag_window(self, ctx);
