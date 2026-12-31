@@ -69,6 +69,34 @@ already-built executable, or override `CAN_APP_CONTROL_PORT` and
 | `POST` | `/scripts/run` | `{ "name": "test.py", "code": "...", "path": "..." }` | Loads/reloads a Python script (`code` optional if `path` is readable on disk) and runs it on the virtual backend. |
 | `POST` | `/scripts/stop` | `{ "name": "test.py" }` (or `"*"`) | Stops the named running script, or all running scripts with `"*"`. |
 
+Both `POST /scripts/run` and every entry of `GET /status` return structured script
+diagnostics. A syntax error is detected by the pre-flight compile check, so it is
+already reported in the `/scripts/run` response; runtime exceptions and recovered
+VM panics are recorded while the script runs (the process keeps running):
+
+```json
+{
+  "script_id": "tab_1",
+  "name": "broken.py",
+  "path": null,
+  "is_running": false,
+  "status": "failed",
+  "last_status": "Python Error:\n  File \"broken.py\", line 12, column 5\nSyntaxError: invalid syntax",
+  "error": {
+    "kind": "SyntaxError",
+    "exc_type": "SyntaxError",
+    "message": "invalid syntax",
+    "line": 12,
+    "column": 5,
+    "traceback": "  File \"broken.py\", line 12, column 5\nSyntaxError: invalid syntax"
+  }
+}
+```
+
+`status` is one of `idle`, `running`, `stopped` or `failed`; `error` is `null` unless
+`status == "failed"`. `kind` is one of `SyntaxError`, `ImportError`, `RuntimeError`
+or `PanicRecovered`.
+
 ---
 
 ### 3. CAN & Wait (`src/control_api/can.rs`)

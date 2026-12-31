@@ -2,14 +2,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc as std_mpsc, Arc, Mutex,
+    mpsc as std_mpsc, Arc,
 };
 use std::time::{Duration, Instant};
 
 use rustpython_vm as vm;
 use vm::{function::OptionalArg, PyObjectRef, VirtualMachine};
 
-use super::{extract_byte_list, format_python_error};
+use super::{extract_byte_list, ErrorSink};
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
 
 const DEFAULT_CYCLIC_INTERVAL_MS: f64 = 100.0;
@@ -234,8 +234,7 @@ pub(super) fn run_message_listener_loop(
     stats: &SharedStats,
     stop_flag: &AtomicBool,
     callback_active: &AtomicBool,
-    status: &Mutex<String>,
-    import_path_hint: &str,
+    errors: &ErrorSink,
 ) -> String {
     let handler_count = callbacks.borrow().len();
     let env_var_handler_count = env_var_callbacks.borrow().len();
@@ -266,19 +265,17 @@ pub(super) fn run_message_listener_loop(
         None
     };
 
-    if let Ok(mut current_status) = status.lock() {
-        let listening = match (handler_count, env_var_handler_count) {
-            (0, 0) => String::new(),
-            (0, env) => format!("Listening for Env Var changes ({env} handler(s))"),
-            (can, 0) => format!("Listening for CAN messages ({can} handler(s))"),
-            (can, env) => format!("Listening ({can} CAN + {env} Env Var handler(s))"),
-        };
-        *current_status = match (listening.is_empty(), cyclic_count) {
-            (true, cyclic) => format!("Running cyclic TX ({cyclic} task(s))"),
-            (false, 0) => listening,
-            (false, cyclic) => format!("{listening} & cyclic TX ({cyclic} task(s))"),
-        };
-    }
+    let listening = match (handler_count, env_var_handler_count) {
+        (0, 0) => String::new(),
+        (0, env) => format!("Listening for Env Var changes ({env} handler(s))"),
+        (can, 0) => format!("Listening for CAN messages ({can} handler(s))"),
+        (can, env) => format!("Listening ({can} CAN + {env} Env Var handler(s))"),
+    };
+    errors.set_status(match (listening.is_empty(), cyclic_count) {
+        (true, cyclic) => format!("Running cyclic TX ({cyclic} task(s))"),
+        (false, 0) => listening,
+        (false, cyclic) => format!("{listening} & cyclic TX ({cyclic} task(s))"),
+    });
 
     let mut listener_status = "Stopped by user".to_string();
     while !stop_flag.load(Ordering::Relaxed) {
@@ -289,11 +286,9 @@ pub(super) fn run_message_listener_loop(
                 Ok(message) => {
                     let dropped = dropped_frames.swap(0, Ordering::Relaxed);
                     if dropped > 0 {
-                        if let Ok(mut current_status) = status.lock() {
-                            *current_status = format!(
-                                "Listening for CAN messages ({dropped} queued frame(s) dropped)"
-                            );
-                        }
+                        errors.set_status(format!(
+                            "Listening for CAN messages ({dropped} queued frame(s) dropped)"
+                        ));
                     }
 
                     let handlers: Vec<PyObjectRef> = callbacks
@@ -311,18 +306,14 @@ pub(super) fn run_message_listener_loop(
                                     let result = callback.call((message_object.clone(),), vm);
                                     callback_active.store(false, Ordering::Relaxed);
                                     if let Err(exc) = result {
-                                        if let Ok(mut current_status) = status.lock() {
-                                            *current_status =
-                                                format_python_error(vm, &exc, import_path_hint);
-                                        }
+                                        // The listener keeps running: a failing
+                                        // handler only records the failure.
+                                        errors.report_python_error(vm, &exc);
                                     }
                                 }
                             }
                             Err(exc) => {
-                                if let Ok(mut current_status) = status.lock() {
-                                    *current_status =
-                                        format_python_error(vm, &exc, import_path_hint);
-                                }
+                                errors.report_python_error(vm, &exc);
                             }
                         }
                     }
@@ -363,7 +354,7 @@ pub(super) fn run_message_listener_loop(
                     match super::env_var_to_pyobj(vm, &var.value) {
                         Ok(value) => value,
                         Err(exc) => {
-                            listener_status = format_python_error(vm, &exc, import_path_hint);
+                            errors.report_python_error(vm, &exc);
                             continue;
                         }
                     }
@@ -374,27 +365,17 @@ pub(super) fn run_message_listener_loop(
                     let result = callback.call((py_name.clone(), value.clone()), vm);
                     callback_active.store(false, Ordering::Relaxed);
                     if let Err(exc) = result {
-                        if let Ok(mut current_status) = status.lock() {
-                            *current_status = format_python_error(vm, &exc, import_path_hint);
-                        }
+                        errors.report_python_error(vm, &exc);
                     }
                 }
             }
         }
 
-        run_due_cyclic_tasks(
-            vm,
-            &mut cyclic_tasks.borrow_mut(),
-            cmd_tx,
-            status,
-            import_path_hint,
-        );
+        run_due_cyclic_tasks(vm, &mut cyclic_tasks.borrow_mut(), cmd_tx, errors);
 
         if let Some(main_loop) = main_loop {
             if let Err(exc) = main_loop.call((), vm) {
-                if let Ok(mut current_status) = status.lock() {
-                    *current_status = format_python_error(vm, &exc, import_path_hint);
-                }
+                errors.report_python_error(vm, &exc);
             }
         }
     }
@@ -691,8 +672,7 @@ fn run_due_cyclic_tasks(
     vm: &VirtualMachine,
     tasks: &mut [CyclicTxTask],
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
-    status: &Mutex<String>,
-    import_path_hint: &str,
+    errors: &ErrorSink,
 ) {
     let now = Instant::now();
     for task in tasks.iter_mut() {
@@ -739,22 +719,16 @@ fn run_due_cyclic_tasks(
                             new_data.len(),
                             max_len
                         ));
-                        if let Ok(mut current_status) = status.lock() {
-                            *current_status = format_python_error(vm, &exc, import_path_hint);
-                        }
+                        errors.report_python_error(vm, &exc);
                     }
                     Err(exc) => {
-                        if let Ok(mut current_status) = status.lock() {
-                            *current_status = format_python_error(vm, &exc, import_path_hint);
-                        }
+                        errors.report_python_error(vm, &exc);
                     }
                 }
             }
             Ok(_) => {}
             Err(exc) => {
-                if let Ok(mut current_status) = status.lock() {
-                    *current_status = format_python_error(vm, &exc, import_path_hint);
-                }
+                errors.report_python_error(vm, &exc);
             }
         }
 

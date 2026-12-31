@@ -180,6 +180,67 @@ class ControlApiSmokeTest(unittest.TestCase):
 
         self.assertFalse(client.get_status()["sim_running"])
 
+    def test_invalid_script_reports_structured_error_without_crashing(self):
+        client = self.client
+        client.start_sim()
+        try:
+            # Syntax errors are caught by the pre-flight compile check, so the
+            # run response already carries the structured failure.
+            response = client.run_inline_script(
+                "def broken(\n    pass\n",
+                name="broken_syntax.py",
+            )
+            self.assertEqual(response["name"], "broken_syntax.py")
+            self.assertFalse(response["is_running"])
+            self.assertEqual(response["status"], "failed")
+            error = response["error"]
+            self.assertIsNotNone(error)
+            self.assertEqual(error["kind"], "SyntaxError")
+            self.assertEqual(error["exc_type"], "SyntaxError")
+            self.assertTrue(error["message"])
+            self.assertIsNotNone(error["line"])
+            self.assertIn("SyntaxError", error["traceback"])
+
+            status = client.get_status()
+            script = next(
+                item
+                for item in status["scripts"]
+                if item["name"] == "broken_syntax.py"
+            )
+            self.assertTrue(script["script_id"].startswith("tab_"))
+            self.assertEqual(script["status"], "failed")
+            self.assertEqual(script["error"]["kind"], "SyntaxError")
+
+            # Runtime exceptions surface the same way once the script runs.
+            client.run_inline_script("x = 1 / 0\n", name="runtime_error.py")
+            deadline = time.monotonic() + 5.0
+            runtime_script = None
+            while time.monotonic() < deadline:
+                status = client.get_status()
+                runtime_script = next(
+                    item
+                    for item in status["scripts"]
+                    if item["name"] == "runtime_error.py"
+                )
+                if runtime_script["status"] == "failed":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"Runtime error was not reported: {runtime_script}")
+
+            runtime_error = runtime_script["error"]
+            self.assertEqual(runtime_error["kind"], "RuntimeError")
+            self.assertEqual(runtime_error["exc_type"], "ZeroDivisionError")
+            self.assertEqual(runtime_error["line"], 1)
+            self.assertIn("ZeroDivisionError", runtime_error["traceback"])
+
+            # The process is still healthy and can run valid scripts.
+            self.assertTrue(client._request("GET", "/health")["ok"])
+            client.run_inline_script("send_can1(0x324, [0x01])", name="after_error.py")
+            client.wait_for_frame(0x324, timeout_s=5.0, channel=1, data=[0x01])
+        finally:
+            client.stop_sim()
+
     def test_health_is_fast_and_requires_bearer_token(self):
         started = time.monotonic()
         health = self.client._request("GET", "/health")

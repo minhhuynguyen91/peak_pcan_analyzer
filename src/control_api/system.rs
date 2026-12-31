@@ -2,8 +2,9 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+use super::scripts::script_id_for;
 use super::{ApiError, ControlApiState, SimulationSnapshot};
-use crate::script_engine::ScriptEntry;
+use crate::script_engine::{ScriptEntry, ScriptError};
 
 #[derive(Serialize)]
 pub(super) struct HealthResponse {
@@ -20,10 +21,15 @@ pub(super) async fn health() -> Json<HealthResponse> {
 
 #[derive(Serialize)]
 pub(super) struct ScriptStatus {
+    script_id: String,
     name: String,
     path: Option<String>,
     is_running: bool,
+    /// `idle` | `running` | `stopped` | `failed`
+    status: String,
     last_status: String,
+    /// Structured failure details, present when `status == "failed"`.
+    error: Option<ScriptError>,
 }
 
 #[derive(Serialize)]
@@ -33,19 +39,23 @@ pub(super) struct StatusResponse {
     scripts: Vec<ScriptStatus>,
 }
 
-fn script_status(entry: &ScriptEntry) -> Result<ScriptStatus, ApiError> {
+fn script_status(index: usize, entry: &ScriptEntry) -> Result<ScriptStatus, ApiError> {
     let last_status = entry
         .last_status
         .lock()
         .map_err(|_| ApiError::internal("script status lock is poisoned"))?
         .clone();
+    let state = entry.status();
     Ok(ScriptStatus {
+        script_id: script_id_for(index),
         name: entry.name.clone(),
         path: entry
             .path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         is_running: entry.is_running.load(std::sync::atomic::Ordering::Relaxed),
+        status: state.as_str().to_string(),
+        error: state.error().cloned(),
         last_status,
     })
 }
@@ -60,7 +70,8 @@ pub(super) async fn status(
         .map_err(|_| ApiError::internal("script controller lock is poisoned"))?
         .scripts
         .iter()
-        .map(script_status)
+        .enumerate()
+        .map(|(index, entry)| script_status(index, entry))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(StatusResponse {
         sim_running: bus_stats.sim_running,

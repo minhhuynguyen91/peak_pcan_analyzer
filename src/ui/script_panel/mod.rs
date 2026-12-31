@@ -1,4 +1,5 @@
 mod editor;
+mod error_banner;
 mod sidebar;
 mod toolbar;
 
@@ -57,8 +58,11 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             toolbar::render_help_window(&mut script, popup_ctx);
             sidebar::render_script_list(&mut script, dark_mode, hw_running, popup_ctx);
 
+            // Diagnostics card for the active tab, rendered as a bottom panel
+            // so the editor above it shrinks instead of overlapping.
+            let jump_line = error_banner::render_error_banner(&mut script, dark_mode, popup_ctx);
             if let Some(active) = script.active_script_mut() {
-                editor::render_code_editor(&mut active.code, popup_ctx);
+                editor::render_code_editor(active, jump_line, dark_mode, popup_ctx);
             }
         },
     );
@@ -76,5 +80,61 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
         if let Some(active) = script.active_script() {
             active.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script_engine::{ScriptController, ScriptError, ScriptErrorKind, ScriptStatus};
+
+    fn failed_controller() -> ScriptController {
+        let mut controller = ScriptController::default();
+        let active = controller
+            .active_script_mut()
+            .expect("controller always has a script");
+        active.code = "x = 1\nraise ValueError('bad payload')\n".to_string();
+        *active.state.lock().unwrap() = ScriptStatus::Failed(ScriptError {
+            kind: ScriptErrorKind::RuntimeError,
+            exc_type: "ValueError".to_string(),
+            message: "bad payload".to_string(),
+            line: Some(2),
+            column: Some(1),
+            traceback: "  File \"gateway_test.py\", line 2\nValueError: bad payload".to_string(),
+        });
+        controller
+    }
+
+    #[test]
+    fn error_banner_and_editor_render_a_failed_script() {
+        let ctx = egui::Context::default();
+        let mut controller = failed_controller();
+
+        for jump in [None, Some(2)] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                let pending_jump = error_banner::render_error_banner(&mut controller, true, ctx);
+                assert_eq!(pending_jump, None, "no badge click was simulated");
+                let active = controller
+                    .active_script_mut()
+                    .expect("controller always has a script");
+                editor::render_code_editor(active, jump, true, ctx);
+            });
+        }
+
+        // The failure itself is never cleared by rendering.
+        assert!(matches!(
+            controller.active_script().unwrap().status(),
+            ScriptStatus::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn dismissing_the_banner_resets_the_status_to_idle() {
+        let controller = failed_controller();
+        controller.active_script().unwrap().clear_error();
+        assert!(matches!(
+            controller.active_script().unwrap().status(),
+            ScriptStatus::Idle
+        ));
     }
 }
