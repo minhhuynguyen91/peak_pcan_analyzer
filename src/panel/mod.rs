@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub mod runtime;
@@ -81,6 +81,45 @@ impl PanelExportFile {
         let new_id = panel.id;
         existing_panels.push(Arc::new(Mutex::new(panel)));
         new_id
+    }
+}
+
+/// Portable export envelope for the workspace environment variables.
+///
+/// Uses a `BTreeMap` so exported files list variables in alphabetical order
+/// and serialize deterministically. Each value uses the same `EnvVar` JSON
+/// shape as `referenced_env_vars` in [`PanelExportFile`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvVarsExportFile {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
+    pub env_vars: BTreeMap<String, EnvVar>,
+}
+
+impl EnvVarsExportFile {
+    /// Snapshot every variable in the workspace store, sorted by name.
+    pub fn from_store(env_store: &EnvVarStore) -> Self {
+        Self {
+            format_version: 1,
+            env_vars: env_store
+                .iter()
+                .map(|(name, var)| (name.clone(), var.clone()))
+                .collect(),
+        }
+    }
+
+    /// Insert every exported variable into `env_store`, overwriting any
+    /// existing variable with the same name. Current values are clamped to
+    /// the imported bounds. Returns the imported names (sorted) so callers
+    /// can emit change notifications.
+    pub fn into_store_overwriting(self, env_store: &mut EnvVarStore) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.env_vars.len());
+        for (name, mut var) in self.env_vars {
+            var.value = var.clamp_typed_value(var.value.clone());
+            env_store.insert(name.clone(), var);
+            names.push(name);
+        }
+        names
     }
 }
 
@@ -505,6 +544,91 @@ mod tests {
                 .collect();
             env_names.sort_unstable();
             assert_eq!(env_names, vec!["ignition", "status", "target_speed"]);
+        }
+
+        #[test]
+        fn env_vars_export_round_trips_and_sorts_names() {
+            let mut store = EnvVarStore::new();
+            let mut bounded = EnvVar::new(EnvVarType::Float(50.0));
+            bounded.min_value = Some(EnvVarBound::Float(0.0));
+            bounded.max_value = Some(EnvVarBound::Float(100.0));
+            bounded.initial_value = EnvVarType::Float(10.0);
+            bounded.reset_on_restart = false;
+            store.insert("zeta".to_string(), bounded);
+            store.insert("alpha".to_string(), EnvVar::new(EnvVarType::Bool(true)));
+            store.insert(
+                "mid".to_string(),
+                EnvVar::new(EnvVarType::String("hi".to_string())),
+            );
+
+            let export = EnvVarsExportFile::from_store(&store);
+            assert_eq!(export.format_version, 1);
+            let names: Vec<&str> = export.env_vars.keys().map(String::as_str).collect();
+            assert_eq!(names, vec!["alpha", "mid", "zeta"]);
+            assert_eq!(export.env_vars["zeta"].max_value, Some(EnvVarBound::Float(100.0)));
+            assert!(!export.env_vars["zeta"].reset_on_restart);
+
+            let json = serde_json::to_string_pretty(&export).unwrap();
+            let parsed: EnvVarsExportFile = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, export);
+        }
+
+        #[test]
+        fn env_vars_import_overwrites_existing_and_clamps_to_bounds() {
+            let mut store = EnvVarStore::new();
+            store.insert("keep".to_string(), EnvVar::new(EnvVarType::Int(1)));
+            store.insert(
+                "replaced".to_string(),
+                EnvVar::new(EnvVarType::Float(9.0)),
+            );
+
+            let mut export_store = EnvVarStore::new();
+            let mut bounded = EnvVar::new(EnvVarType::Float(200.0));
+            bounded.min_value = Some(EnvVarBound::Float(0.0));
+            bounded.max_value = Some(EnvVarBound::Float(100.0));
+            export_store.insert("replaced".to_string(), bounded);
+            export_store.insert("new".to_string(), EnvVar::new(EnvVarType::Bool(false)));
+
+            let export = EnvVarsExportFile::from_store(&export_store);
+            let json = serde_json::to_string(&export).unwrap();
+            let parsed: EnvVarsExportFile = serde_json::from_str(&json).unwrap();
+
+            let names = parsed.into_store_overwriting(&mut store);
+            assert_eq!(names, vec!["new".to_string(), "replaced".to_string()]);
+            assert_eq!(store.len(), 3);
+            assert_eq!(store["keep"].value, EnvVarType::Int(1));
+            // Overwritten, and the out-of-bounds current value was clamped.
+            assert_eq!(store["replaced"].value, EnvVarType::Float(100.0));
+            assert_eq!(store["replaced"].max_value, Some(EnvVarBound::Float(100.0)));
+            assert_eq!(store["new"].value, EnvVarType::Bool(false));
+        }
+
+        #[test]
+        fn env_vars_import_accepts_legacy_bare_map() {
+            let raw = r#"{
+                "ignition": {
+                    "value": { "Bool": true },
+                    "initial_value": { "Bool": false },
+                    "min_value": null,
+                    "max_value": null,
+                    "reset_on_restart": true,
+                    "metadata": { "min": 0.0, "max": 1.0, "initial": { "Bool": false }, "unit": "" }
+                }
+            }"#;
+            let parsed: BTreeMap<String, EnvVar> =
+                serde_json::from_str(raw).expect("bare env var map parses");
+            assert_eq!(parsed["ignition"].value, EnvVarType::Bool(true));
+
+            let mut store = EnvVarStore::new();
+            store.insert("ignition".to_string(), EnvVar::new(EnvVarType::Bool(false)));
+            let export = EnvVarsExportFile {
+                format_version: 1,
+                env_vars: parsed,
+            };
+            let names = export.into_store_overwriting(&mut store);
+            assert_eq!(names, vec!["ignition".to_string()]);
+            assert_eq!(store["ignition"].value, EnvVarType::Bool(true));
+            assert_eq!(store["ignition"].initial_value, EnvVarType::Bool(false));
         }
     }
 }

@@ -5,8 +5,8 @@ use crate::dbc::DbcDatabase;
 use crate::panel::runtime::PanelValueSnapshot;
 use crate::panel::{
     ChannelId, DataBinding, EnvVar, EnvVarBound, EnvVarMetadata, EnvVarStore, EnvVarType,
-    Orientation, PanelDefinition, PanelExportFile, PanelRuntimeState, PanelWidget,
-    PanelWindowState, WidgetKind,
+    EnvVarsExportFile, Orientation, PanelDefinition, PanelExportFile, PanelRuntimeState,
+    PanelWidget, PanelWindowState, WidgetKind,
 };
 use crate::state::WorkerCommand;
 use crate::ui::theme;
@@ -1305,6 +1305,8 @@ fn render_env_vars_editor(
 
     // 2. Search Filter & Global Actions Bar
     let mut reset_all = false;
+    let mut export_requested = false;
+    let mut import_requested = false;
     ui.horizontal(|ui| {
         ui.label("Filter:");
         ui.add(
@@ -1316,11 +1318,86 @@ fn render_env_vars_editor(
             filter.clear();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Import JSON...").clicked() {
+                import_requested = true;
+            }
+            if ui.button("Export JSON").clicked() {
+                export_requested = true;
+            }
             if ui.button("Reset All to Initial").clicked() {
                 reset_all = true;
             }
         });
     });
+
+    if export_requested {
+        // Snapshot the store (lock dropped before the modal file dialog runs).
+        let snapshot = {
+            let guard = match env_vars.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            EnvVarsExportFile::from_store(&guard)
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Env Vars JSON", &["env.json", "json"])
+            .set_file_name("env_vars.json")
+            .save_file()
+        {
+            let result = serde_json::to_string_pretty(&snapshot)
+                .map_err(|e| e.to_string())
+                .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()));
+            if let Err(e) = result {
+                stats.set_error(Some(format!(
+                    "Failed to export env vars to {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    if import_requested {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Env Vars JSON", &["env.json", "json"])
+            .pick_file()
+        {
+            let import_result =
+                std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|contents| {
+                    // Accept the envelope or a legacy bare { "name": variable } map.
+                    serde_json::from_str::<EnvVarsExportFile>(&contents)
+                        .or_else(|_| {
+                            serde_json::from_str::<std::collections::BTreeMap<String, EnvVar>>(
+                                &contents,
+                            )
+                            .map(|env_vars| EnvVarsExportFile {
+                                format_version: 1,
+                                env_vars,
+                            })
+                        })
+                        .map(|export| {
+                            // Imported variables overwrite existing ones.
+                            let mut guard = match env_vars.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            export.into_store_overwriting(&mut guard)
+                        })
+                        .map_err(|e| e.to_string())
+                });
+            match import_result {
+                Ok(names) => {
+                    for name in names {
+                        if let Err(e) = stats.notify_env_var_changed(&name) {
+                            stats.set_error(Some(e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    *error = format!("Failed to import env vars from {}: {e}", path.display());
+                }
+            }
+        }
+    }
 
     ui.add_space(4.0);
 

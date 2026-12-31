@@ -179,6 +179,32 @@ panel.
 - Edit the current and initial values inline, configure numeric bounds and
   **Reset on Restart**, and use **Reset** or **Reset All to Initial** to reset
   values immediately. Click **Delete** to remove a variable.
+- **Export JSON** — writes every workspace variable (name, current value,
+  initial value, typed bounds, and **Reset on Restart** flag) to a portable
+  `env_vars.json` file. Names are sorted alphabetically and each variable uses
+  the same JSON shape as `referenced_env_vars` in panel exports:
+
+  ```json
+  {
+    "format_version": 1,
+    "env_vars": {
+      "target_speed": {
+        "value": { "Float": 42.5 },
+        "metadata": { "min": 0.0, "max": 100.0, "initial": { "Float": 40.0 }, "unit": "" },
+        "initial_value": { "Float": 40.0 },
+        "min_value": { "Float": 0.0 },
+        "max_value": { "Float": 100.0 },
+        "reset_on_restart": true
+      }
+    }
+  }
+  ```
+
+- **Import JSON...** — loads variables from such a file (a legacy bare
+  `{ "name": variable, ... }` map is also accepted). Imported variables
+  **overwrite** any existing variable with the same name; current values are
+  clamped to the imported bounds, and `@bus.on_env_var` script handlers are
+  notified for every imported variable.
 - Slider, Numeric Input, Switch, Button, and other interactive numeric
   bindings clamp writes to the Env Var's bounds. Slider and Gauge limits inherit
   the bound variable's Min/Max in Auto mode.
