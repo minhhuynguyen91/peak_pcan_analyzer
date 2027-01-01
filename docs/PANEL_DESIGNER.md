@@ -354,6 +354,50 @@ for `main_loop()`, including changes made by a restart reset. On run/simulation
 restart, variables with **Reset on Restart** enabled return to
 `initial_value`; unchecked variables retain their current values.
 
+### Triggering a script from a canvas button
+
+Canvas buttons communicate with scripts through a workspace Environment
+Variable; the button does not call Python directly.
+
+1. In **Env Vars**, create an **Int** variable named `run_demo`, with initial
+   value `0` and bounds `0` to `1`.
+2. In **Design Mode**, add a **Button** and set its **Press value** to `1` and
+   **Release value** to `0`.
+3. In the button's **Binding** tab, choose **Environment Variable** and select
+   `run_demo`.
+4. Open the example [08_canvas_button_env.py](scripts/08_canvas_button_env.py)
+   in the app's Script Engine and start it. Switch the panel to **Preview
+   Mode**, then click the button. The script's `@bus.on_env_var` handler queues
+   the request; `main_loop()` performs the CAN action outside the callback.
+
+```python
+pending_commands = []
+
+
+@bus.on_env_var("run_demo")
+def on_run_demo_changed(name, value):
+    if value == 1:
+        # Queue the request; do not transmit from this listener callback.
+        pending_commands.append("send")
+
+
+def main_loop():
+    # Script Engine calls this repeatedly after dispatching listener events.
+    # Drain queued work here, where the script can safely send CAN frames.
+    while pending_commands:
+        pending_commands.pop(0)
+        send_can1(0x321, [0x01])
+        print("Canvas button sent the demo command")
+```
+
+The script must be running in the app's Script Engine to receive changes.
+`@bus.on_env_var` receives the variable name and its typed current value;
+updates are dispatched before `main_loop()` runs. The callback is for handling
+the notification and queuing work; `main_loop()` is the repeated script
+execution hook for processing that work. Keep CAN transmission in
+`main_loop()` rather than the callback, because transmissions are not allowed
+while a listener callback is active.
+
 ## Panel export format
 
 **Export Panel** writes pretty-printed JSON with this envelope:
