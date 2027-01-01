@@ -24,6 +24,7 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
+use crate::panel::editor::PanelClipboard;
 use crate::panel::{
     DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind,
 };
@@ -339,6 +340,7 @@ mod tests {
                         name: "mode".to_string(),
                     },
                     kind: WidgetKind::default(),
+                    hidden: false,
                 }],
             },
             &HashMap::from([(
@@ -447,6 +449,8 @@ pub struct PcanProFdApp {
     /// Per-panel popup window state (open/closed + Design/Preview mode).
     pub(crate) panel_windows: HashMap<u64, Arc<Mutex<PanelWindowState>>>,
     pub(crate) panel_editor_transient: HashMap<u64, Arc<Mutex<PanelEditorTransientState>>>,
+    /// Shared in-process clipboard for panel widgets/styles/bindings.
+    pub(crate) panel_clipboard: Arc<Mutex<PanelClipboard>>,
     pub(crate) active_panel_idx: usize,
     pub(crate) show_env_vars_window: bool,
     pub(crate) new_env_var_name: String,
@@ -511,8 +515,8 @@ impl PcanProFdApp {
                                 on_value: 1.0,
                                 off_value: 0.0,
                                 label: "Switch".to_string(),
-                                send_on_change: true,
                             },
+                            hidden: false,
                         },
                         PanelWidget {
                             id: 2,
@@ -526,6 +530,7 @@ impl PcanProFdApp {
                                 off_color: [80, 80, 80, 255],
                                 label: "LED".to_string(),
                             },
+                            hidden: false,
                         },
                         PanelWidget {
                             id: 3,
@@ -540,6 +545,7 @@ impl PcanProFdApp {
                                 label: "Value".to_string(),
                                 send_on_change: false,
                             },
+                            hidden: false,
                         },
                     ],
                 };
@@ -548,6 +554,7 @@ impl PcanProFdApp {
             panel_windows: HashMap::from([(1, Arc::new(Mutex::new(PanelWindowState::new(1))))]),
             active_panel_idx: 0,
             panel_editor_transient: HashMap::new(),
+            panel_clipboard: Arc::new(Mutex::new(PanelClipboard::default())),
             show_env_vars_window: false,
             new_env_var_name: String::new(),
             new_env_var_type: 0,

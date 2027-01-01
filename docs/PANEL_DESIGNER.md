@@ -44,23 +44,28 @@ In Design Mode the toolbar also shows:
 - **Title** — editable panel name (used as the window title and export file
   name).
 - **Grid** — grid spacing in canvas units, 4–64 (default 16).
+- **Undo / Redo** — step through the panel's edit history (up to 100 steps).
 - **Snap** — snap widget positions/sizes to the grid while dragging, resizing,
   and nudging.
 - **Export Panel** — writes a self-contained `.panel.json` file (see
   [Panel export format](#panel-export-format)).
 - **Env Vars** — shortcut button in the panel toolbar. Environment variables
-  are workspace-global; open the editor from the main toolbar's **Env Vars**
-  button (the Design Mode shortcut currently does not open the window itself).
+  are workspace-global, so this opens the same global Environment Variables
+  editor as the main toolbar's **Env Vars** button.
 - **Delete Panel** — removes the panel after confirmation. Deleting a panel
   does not remove environment variables it referenced.
 
 ### Canvas controls
 
 - Click a widget to select it (blue outline with a resize handle in the
-  bottom-right corner).
-- Drag a widget to move it; drag the corner handle to resize it. Positions and
-  sizes are clamped (position ≥ 0, size ≥ 24) and snapped to the grid when
-  **Snap** is on.
+  bottom-right corner). **Shift+click** or **Cmd/Ctrl+click** adds to the
+  selection; Cmd/Ctrl+click toggles an individual widget.
+- Drag on empty canvas to draw a rubber-band marquee and select every widget
+  it intersects. Hold Shift or Cmd/Ctrl while marquee-dragging to add to the
+  existing selection, or Cmd/Ctrl to toggle intersecting widgets.
+- Drag a selected widget to move the whole selection; drag the corner handle
+  of a single selection to resize it. Positions and sizes are clamped
+  (position ≥ 0, size ≥ 24) and snapped to the grid when **Snap** is on.
 - Middle-mouse drag, or hold **Space** and drag with the left mouse button, to
   pan the scrollable canvas.
 - Widget coordinates stay anchored to the canvas origin, so resizing the OS
@@ -72,17 +77,20 @@ In Design Mode the toolbar also shows:
 
 ### Keyboard shortcuts (Design Mode)
 
-Shortcuts apply when a widget is selected and the panel popup has focus and no
-text field is active:
+Shortcuts apply when the panel popup has focus and no text field is active:
 
 | Shortcut | Action |
 | --- | --- |
-| Arrow keys | Move selected widget by one grid step (8 px if grid is 0) |
-| Shift + Arrow keys | Move selected widget by 1 px |
-| Cmd/Ctrl + Arrow keys | Resize selected widget by one grid step (minimum 24 px) |
-| Delete / Backspace | Delete selected widget |
-| Cmd/Ctrl + D | Duplicate selected widget, offset by one grid step |
-| Escape | Deselect widget |
+| Arrow keys | Move selected widget(s) by one grid step (8 px if grid is 0) |
+| Shift + Arrow keys | Move selected widget(s) by 1 px |
+| Cmd/Ctrl + Arrow keys | Resize the selected widget by one grid step (minimum 24 px) |
+| Delete / Backspace | Delete selected widget(s) |
+| Cmd/Ctrl + A | Select all widgets |
+| Cmd/Ctrl + C / X / V | Copy, cut, or paste widgets (works across panels and windows) |
+| Cmd/Ctrl + D | Duplicate selected widget(s), offset by one grid step |
+| Cmd/Ctrl + Z | Undo |
+| Cmd/Ctrl + Shift + Z (or Ctrl + Y) | Redo |
+| Escape | Deselect widgets |
 
 ## Widgets
 
@@ -93,7 +101,7 @@ listed below.
 | Widget | Purpose | Properties |
 | --- | --- | --- |
 | **LED** | Two-state indicator lit when the bound value equals `On value` | Label, On value, Off value, colors (defaults in JSON) |
-| **Switch** | Toggle control that writes `On value` or `Off value` | Label, On value, Off value, Send on change |
+| **Switch** | Toggle control that writes `On value` or `Off value` | Label, On value, Off value |
 | **Odometer** | Roller-style numeric readout | Label, Digits (1–10), Decimals (0–6), Unit |
 | **Numeric Display** | Plain numeric readout | Label, Decimals (0–6), Unit |
 | **Numeric Input** | Editable numeric field clamped to range | Label, Min, Max, Step, Unit, Send on change |
@@ -104,12 +112,12 @@ listed below.
 | **Text Output** | Displays bound text with prefix/suffix | Label, Prefix, Suffix, Monospace |
 | **Gauge** | Analog-style gauge with warning/danger coloring | Label, Min, Max, Warn threshold, Danger threshold, Major ticks (1–20), Unit |
 | **Progress Bar** | Horizontal or vertical fill bar | Label, Min, Max, Orientation, Fill color, Warn color, Warn threshold, Show percentage, Unit |
-| **Enum ComboBox** | Drop-down mapping integer values to labels | Label, Options (value + label, add/remove), Send on change; **Import from Bound DBC Signal** fills options from the signal's value descriptions |
+| **Enum ComboBox** | Drop-down mapping integer values to labels | Label, Options (value + label, add/remove); **Import from Bound DBC Signal** fills options from the signal's value descriptions |
 | **Hex Display** | Displays the bound numeric value as hexadecimal | Label, Byte width (1/2/4/8), Uppercase, Show prefix |
 | **Multi-State LED** | Maps integer values to colored states | Label, Default color, States (value + color + label, add/remove); **Import from Bound DBC Signal** fills states from the signal's value descriptions |
 | **Group Box** | Background container for grouping widgets | Title, Border color |
-| **Checkbox** | Square two-state toggle that writes `On value` or `Off value` | Label, On value, Off value, Send on change |
-| **Radio Group** | Vertically stacked radio buttons mapping integer values to labels | Label, Options (value + label, add/remove), Send on change; **Import from Bound DBC Signal** fills options from the signal's value descriptions |
+| **Checkbox** | Square two-state toggle that writes `On value` or `Off value` | Label, On value, Off value |
+| **Radio Group** | Vertically stacked radio buttons mapping integer values to labels | Label, Options (value + label, add/remove); **Import from Bound DBC Signal** fills options from the signal's value descriptions |
 | **Dial** | Rotary knob input; drag vertically to sweep the range | Label, Min, Max, Unit |
 | **Thermometer** | Bulb-style temperature readout colored by thresholds | Label, Min, Max, Warn threshold, Danger threshold, Unit |
 | **Tank Level** | Vertical tank fill indicator with quarter-level markers | Label, Min, Max, Fill color, Show percentage, Unit |
@@ -119,16 +127,52 @@ Group boxes are always drawn beneath other widgets regardless of insertion
 order.
 
 > **Note:** Interactive widgets write their bound value whenever the user
-> changes them in Preview Mode. The `Send on change` flag on Switch, Checkbox,
-> Numeric Input, Enum ComboBox, and Radio Group is stored and editable but does
-> not currently gate transmission. For Text Input, `Send on Enter` does control
-> commit timing: when enabled, text is committed on Enter or when focus leaves
-> the field; when disabled, text is committed as it changes.
+> changes them in Preview Mode. Switch, Checkbox, Enum ComboBox, Radio Group,
+> Slider, Button, and similar controls commit immediately because each click or
+> drag is one atomic interaction.
+>
+> **Numeric Input** has a `Send on change` property. When enabled, every edit
+> (typing or dragging the value) is transmitted immediately. When disabled,
+> edits are held in a temporary buffer and committed on Enter, focus loss, or
+> pointer release.
+>
+> **Text Input** has a `Send on Enter` property. When enabled, text is
+> committed on Enter or when focus leaves the field; when disabled, text is
+> committed as it changes.
+
+### Multi-selection and Property Inspector actions
+
+When more than one widget is selected, the Property Inspector shows bulk
+actions:
+
+- **Delete Selected**, **Duplicate Selected**
+- **Copy Style** / **Paste Style** — copies the widget kind/type-specific
+  properties (colors, labels, ranges, options, etc.) from the primary
+  selection and applies them to selected widgets of the same type; other
+  widget types are skipped with a status message.
+- **Copy Binding** / **Paste Binding** — copies the data binding and applies it
+  to compatible selected widgets. Text Label widgets are skipped, and Text
+  Input/Text Output only accept environment-variable bindings.
+- **Align** — left, right, top, bottom, center horizontally, or center
+  vertically relative to the selection bounding box.
+- **Z-Order** — bring to front, bring forward, send backward, or send to back.
+
+All of these actions, along with moving/resizing, adding/deleting widgets,
+property edits, paste, and nudging, are covered by the per-panel Undo/Redo
+history.
+
+### Visibility
+
+The **Visibility** inspector tab has a **Hide widget in Preview** checkbox.
+Hidden widgets are omitted in Preview Mode and shown as a faint ghost outline
+labeled "Hidden" in Design Mode; they can still be selected, moved, resized,
+and edited. Hidden widgets are preserved in exports.
 
 ## Data bindings
 
-Open the Property Inspector for a selected widget and choose **Data Binding →
-Source**:
+Open the Property Inspector for a selected widget. Its **Widget**, **Binding**,
+and **Visibility** tabs let you focus on one property group at a time. Under
+**Binding**, choose **Source**:
 
 - **None** — widget displays/edits without a backing store.
 - **DBC Signal** — choose **Channel** (`CAN 1` or `CAN 2`), then browse or
@@ -262,10 +306,10 @@ restart, variables with **Reset on Restart** enabled return to
           "Switch": {
             "on_value": 1.0,
             "off_value": 0.0,
-            "label": "Ignition",
-            "send_on_change": true
+            "label": "Ignition"
           }
-        }
+        },
+        "hidden": false
       }
     ]
   },

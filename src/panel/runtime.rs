@@ -1213,6 +1213,7 @@ BO_ 256 TestFd: 16 Node
             size: [80.0, 30.0],
             binding,
             kind: crate::panel::WidgetKind::default(),
+            hidden: false,
         }
     }
 

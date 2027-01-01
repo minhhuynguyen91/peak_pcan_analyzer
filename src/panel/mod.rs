@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+pub mod editor;
 pub mod runtime;
 
 pub use runtime::PanelRuntimeState;
@@ -143,6 +144,7 @@ mod tests {
                     off_color: [80, 80, 80, 255],
                     label: "LED".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 2,
@@ -153,8 +155,8 @@ mod tests {
                     on_value: 1.0,
                     off_value: 0.0,
                     label: "Switch".to_string(),
-                    send_on_change: true,
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 3,
@@ -167,6 +169,7 @@ mod tests {
                     unit: "km".to_string(),
                     label: "Odo".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 4,
@@ -178,6 +181,7 @@ mod tests {
                     unit: "V".to_string(),
                     label: "Voltage".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 5,
@@ -192,6 +196,7 @@ mod tests {
                     label: "Current".to_string(),
                     send_on_change: true,
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 6,
@@ -204,6 +209,7 @@ mod tests {
                     orientation: Orientation::Horizontal,
                     label: "Slider".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 7,
@@ -215,6 +221,7 @@ mod tests {
                     release_value: Some(0.0),
                     label: "Btn".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 8,
@@ -225,6 +232,7 @@ mod tests {
                     text: "Hello".to_string(),
                     font_size: 14.0,
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 9,
@@ -240,6 +248,7 @@ mod tests {
                     unit: "rpm".to_string(),
                     label: "RPM".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 10,
@@ -257,6 +266,7 @@ mod tests {
                     unit: "%".to_string(),
                     label: "Progress".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 11,
@@ -275,8 +285,8 @@ mod tests {
                         },
                     ],
                     label: "Mode".to_string(),
-                    send_on_change: true,
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 12,
@@ -289,6 +299,7 @@ mod tests {
                     show_prefix: true,
                     label: "Hex".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 13,
@@ -304,6 +315,7 @@ mod tests {
                     default_color: [128, 128, 128, 255],
                     label: "State".to_string(),
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 14,
@@ -314,6 +326,7 @@ mod tests {
                     title: "Group".to_string(),
                     border_color: [100, 100, 100, 255],
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 15,
@@ -328,6 +341,7 @@ mod tests {
                     send_on_enter: true,
                     max_len: 128,
                 },
+                hidden: false,
             },
             PanelWidget {
                 id: 16,
@@ -342,6 +356,7 @@ mod tests {
                     label: "Output".to_string(),
                     monospace: true,
                 },
+                hidden: false,
             },
         ];
 
@@ -373,6 +388,7 @@ mod tests {
                 size: [80.0, 40.0],
                 binding,
                 kind: WidgetKind::default(),
+                hidden: false,
             }
         }
 
@@ -565,7 +581,10 @@ mod tests {
             assert_eq!(export.format_version, 1);
             let names: Vec<&str> = export.env_vars.keys().map(String::as_str).collect();
             assert_eq!(names, vec!["alpha", "mid", "zeta"]);
-            assert_eq!(export.env_vars["zeta"].max_value, Some(EnvVarBound::Float(100.0)));
+            assert_eq!(
+                export.env_vars["zeta"].max_value,
+                Some(EnvVarBound::Float(100.0))
+            );
             assert!(!export.env_vars["zeta"].reset_on_restart);
 
             let json = serde_json::to_string_pretty(&export).unwrap();
@@ -577,10 +596,7 @@ mod tests {
         fn env_vars_import_overwrites_existing_and_clamps_to_bounds() {
             let mut store = EnvVarStore::new();
             store.insert("keep".to_string(), EnvVar::new(EnvVarType::Int(1)));
-            store.insert(
-                "replaced".to_string(),
-                EnvVar::new(EnvVarType::Float(9.0)),
-            );
+            store.insert("replaced".to_string(), EnvVar::new(EnvVarType::Float(9.0)));
 
             let mut export_store = EnvVarStore::new();
             let mut bounded = EnvVar::new(EnvVarType::Float(200.0));
@@ -1039,7 +1055,6 @@ pub enum WidgetKind {
         on_value: f64,
         off_value: f64,
         label: String,
-        send_on_change: bool,
     },
     Odometer {
         digits: u8,
@@ -1102,7 +1117,6 @@ pub enum WidgetKind {
     EnumComboBox {
         options: Vec<EnumOption>,
         label: String,
-        send_on_change: bool,
     },
     HexDisplay {
         byte_width: u8,
@@ -1135,12 +1149,10 @@ pub enum WidgetKind {
         on_value: f64,
         off_value: f64,
         label: String,
-        send_on_change: bool,
     },
     RadioGroup {
         options: Vec<EnumOption>,
         label: String,
-        send_on_change: bool,
     },
     Dial {
         #[serde(default)]
@@ -1222,7 +1234,6 @@ impl WidgetKind {
         WidgetKind::EnumComboBox {
             options: Vec::new(),
             label: label.into(),
-            send_on_change: true,
         }
     }
 
@@ -1262,6 +1273,10 @@ pub struct PanelWidget {
     pub size: [f32; 2],
     pub binding: DataBinding,
     pub kind: WidgetKind,
+    /// Hidden widgets are omitted from Preview Mode and render as a faint
+    /// ghost outline in Design Mode.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// A single drag-and-drop HMI panel definition.

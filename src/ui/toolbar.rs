@@ -229,7 +229,7 @@ pub(super) fn render_panels_selector(app: &mut PcanProFdApp, ui: &mut egui::Ui) 
             if ui.button("+ Create New Panel").clicked() {
                 let new_id = app.create_panel(true);
                 if let Some(transient) = app.panel_editor_transient.get(&new_id) {
-                    transient.lock().unwrap().selected_widget = None;
+                    transient.lock().unwrap().selected_widgets.clear();
                 }
             }
             if ui.button("Import Panel...").clicked() {
