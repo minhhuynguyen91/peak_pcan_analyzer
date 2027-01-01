@@ -50,6 +50,14 @@ fn canvas_virtual_size(panel: &PanelDefinition, available: egui::Vec2) -> egui::
     )
 }
 
+/// Edge/corner handle used to resize the nominal panel canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasResizeHandle {
+    Right,
+    Bottom,
+    Corner,
+}
+
 /// Active tab of the Property Inspector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InspectorTab {
@@ -95,6 +103,10 @@ pub struct PanelEditorTransientState {
     active_snap_y: Option<f32>,
     /// Index into `panel.guides` for a guide being dragged from a ruler.
     active_guide_drag: Option<usize>,
+    /// Canvas edge/corner drag state (like resizing an OS window).
+    canvas_resize_handle: Option<CanvasResizeHandle>,
+    canvas_resize_origin: Option<[f32; 2]>,
+    canvas_resize_accumulated: egui::Vec2,
     window_rect: Option<egui::Rect>,
     focused: bool,
     env_vars_requested: bool,
@@ -155,6 +167,9 @@ impl Default for PanelEditorTransientState {
             active_snap_x: None,
             active_snap_y: None,
             active_guide_drag: None,
+            canvas_resize_handle: None,
+            canvas_resize_origin: None,
+            canvas_resize_accumulated: egui::Vec2::ZERO,
             window_rect: None,
             focused: false,
             env_vars_requested: false,
@@ -653,13 +668,14 @@ fn render_panel_canvas(
             ctx.set_cursor_icon(egui::CursorIcon::Grab);
         }
 
+        let panel_rect = egui::Rect::from_min_size(
+            canvas_origin,
+            egui::vec2(panel.canvas_size[0] * zoom, panel.canvas_size[1] * zoom),
+        );
+
         // background grid and nominal panel bounds in design mode
         if design_mode {
             painter.rect_filled(canvas_rect, 0.0, egui::Color32::from_gray(30));
-            let panel_rect = egui::Rect::from_min_size(
-                canvas_origin,
-                egui::vec2(panel.canvas_size[0] * zoom, panel.canvas_size[1] * zoom),
-            );
             painter.rect_filled(panel_rect, 0.0, egui::Color32::from_gray(40));
             let step = grid_size * zoom;
             if step >= 3.0 && visible_rect.is_positive() {
@@ -989,6 +1005,184 @@ fn render_panel_canvas(
                         transient.marquee_base.clear();
                     }
                 }
+            }
+        }
+
+        // Canvas edge/corner resize handles (like window borders). The
+        // nominal panel bounds are anchored at the canvas origin, so dragging
+        // the right edge changes width, the bottom edge changes height, and
+        // the bottom-right corner changes both.
+        if design_mode {
+            const EDGE_HANDLE: f32 = 10.0;
+            const CORNER_HANDLE: f32 = 16.0;
+            let right_edge = egui::Rect::from_min_max(
+                egui::pos2(
+                    panel_rect.right() - EDGE_HANDLE * 0.5,
+                    panel_rect.top() + CORNER_HANDLE.min(panel_rect.height() * 0.3),
+                ),
+                egui::pos2(
+                    panel_rect.right() + EDGE_HANDLE * 0.5,
+                    panel_rect.bottom() - CORNER_HANDLE.min(panel_rect.height() * 0.3),
+                ),
+            );
+            let bottom_edge = egui::Rect::from_min_max(
+                egui::pos2(
+                    panel_rect.left() + CORNER_HANDLE.min(panel_rect.width() * 0.3),
+                    panel_rect.bottom() - EDGE_HANDLE * 0.5,
+                ),
+                egui::pos2(
+                    panel_rect.right() - CORNER_HANDLE.min(panel_rect.width() * 0.3),
+                    panel_rect.bottom() + EDGE_HANDLE * 0.5,
+                ),
+            );
+            let corner_edge = egui::Rect::from_min_max(
+                egui::pos2(
+                    panel_rect.right() - CORNER_HANDLE,
+                    panel_rect.bottom() - CORNER_HANDLE,
+                ),
+                egui::pos2(panel_rect.right(), panel_rect.bottom()),
+            );
+            let handles = [
+                (
+                    CanvasResizeHandle::Right,
+                    right_edge,
+                    egui::CursorIcon::ResizeHorizontal,
+                    "Drag to resize canvas width",
+                ),
+                (
+                    CanvasResizeHandle::Bottom,
+                    bottom_edge,
+                    egui::CursorIcon::ResizeVertical,
+                    "Drag to resize canvas height",
+                ),
+                (
+                    CanvasResizeHandle::Corner,
+                    corner_edge,
+                    egui::CursorIcon::ResizeNwSe,
+                    "Drag to resize canvas width and height",
+                ),
+            ];
+            let accent = egui::Color32::from_rgb(0, 190, 255);
+            let idle_handle = egui::Color32::from_rgba_unmultiplied(0, 180, 255, 150);
+            let mut canvas_resize_active = false;
+
+            for (kind, hit_rect, cursor, hint) in handles {
+                let id_salt = match kind {
+                    CanvasResizeHandle::Right => 0u8,
+                    CanvasResizeHandle::Bottom => 1,
+                    CanvasResizeHandle::Corner => 2,
+                };
+                let resp = ui
+                    .interact(
+                        hit_rect,
+                        ui.id().with(("canvas_resize", panel.id, id_salt)),
+                        egui::Sense::drag(),
+                    )
+                    .on_hover_text(hint);
+                let hot =
+                    resp.hovered() || resp.dragged() || resp.drag_started() || resp.drag_stopped();
+                if hot {
+                    canvas_resize_active = true;
+                    ctx.set_cursor_icon(cursor);
+                }
+                if resp.drag_started() {
+                    transient
+                        .history
+                        .begin_transaction(panel, &transient.selected_widgets);
+                    transient.canvas_resize_handle = Some(kind);
+                    transient.canvas_resize_origin = Some(panel.canvas_size);
+                    transient.canvas_resize_accumulated = egui::Vec2::ZERO;
+                }
+                if resp.dragged() {
+                    transient.canvas_resize_accumulated += resp.drag_delta() / zoom;
+                    if let (Some(origin), Some(active_handle)) = (
+                        transient.canvas_resize_origin,
+                        transient.canvas_resize_handle,
+                    ) {
+                        let delta = transient.canvas_resize_accumulated;
+                        let mut new_size = origin;
+                        if matches!(
+                            active_handle,
+                            CanvasResizeHandle::Right | CanvasResizeHandle::Corner
+                        ) {
+                            new_size[0] = (origin[0] + delta.x).clamp(240.0, 4096.0).round();
+                        }
+                        if matches!(
+                            active_handle,
+                            CanvasResizeHandle::Bottom | CanvasResizeHandle::Corner
+                        ) {
+                            new_size[1] = (origin[1] + delta.y).clamp(240.0, 4096.0).round();
+                        }
+                        panel.canvas_size = new_size;
+                    }
+                }
+                if resp.drag_stopped() {
+                    transient.canvas_resize_handle = None;
+                    transient.canvas_resize_origin = None;
+                    transient.canvas_resize_accumulated = egui::Vec2::ZERO;
+                    transient
+                        .history
+                        .commit_transaction(panel, &transient.selected_widgets);
+                }
+
+                let handle_color = if hot { accent } else { idle_handle };
+                match kind {
+                    CanvasResizeHandle::Right => {
+                        if hot {
+                            painter.line_segment(
+                                [panel_rect.right_top(), panel_rect.right_bottom()],
+                                egui::Stroke::new(2.0_f32, accent),
+                            );
+                        }
+                        let grip = egui::Rect::from_center_size(
+                            egui::pos2(panel_rect.right() - 2.0, panel_rect.center().y),
+                            egui::vec2(3.0, 34.0),
+                        );
+                        painter.rect_filled(grip, 1.5, handle_color);
+                    }
+                    CanvasResizeHandle::Bottom => {
+                        if hot {
+                            painter.line_segment(
+                                [panel_rect.left_bottom(), panel_rect.right_bottom()],
+                                egui::Stroke::new(2.0_f32, accent),
+                            );
+                        }
+                        let grip = egui::Rect::from_center_size(
+                            egui::pos2(panel_rect.center().x, panel_rect.bottom() - 2.0),
+                            egui::vec2(34.0, 3.0),
+                        );
+                        painter.rect_filled(grip, 1.5, handle_color);
+                    }
+                    CanvasResizeHandle::Corner => {
+                        if hot {
+                            painter.rect_filled(
+                                corner_edge,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(0, 180, 255, 35),
+                            );
+                            painter.rect_stroke(
+                                corner_edge,
+                                0.0,
+                                egui::Stroke::new(1.5_f32, accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let corner = panel_rect.right_bottom();
+                        for i in 0..3 {
+                            let offset = 5.0 + i as f32 * 4.0;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(corner.x - offset, corner.y - 3.0),
+                                    egui::pos2(corner.x - 3.0, corner.y - offset),
+                                ],
+                                egui::Stroke::new(1.5_f32, handle_color),
+                            );
+                        }
+                    }
+                }
+            }
+            if canvas_resize_active {
+                widget_interaction_this_frame = true;
             }
         }
 
@@ -2081,11 +2275,18 @@ pub fn show_panel_popup(
         (guard.title.clone(), guard.canvas_size)
     };
 
+    let popup_viewport_id = egui::ViewportId::from_hash_of(("panel_popup", panel_id));
+    // Only apply the canvas size as the initial OS window size. Passing it on
+    // every frame would make eframe resize the panel window whenever the
+    // canvas is resized with its edge/corner grips, shifting the palette and
+    // inspector side panels.
+    let mut popup_builder = egui::ViewportBuilder::default().with_title(title);
+    if !ctx.input(|i| i.raw.viewports.contains_key(&popup_viewport_id)) {
+        popup_builder = popup_builder.with_inner_size(canvas_size);
+    }
     ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of(("panel_popup", panel_id)),
-        egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size(canvas_size),
+        popup_viewport_id,
+        popup_builder,
         move |popup_ctx, _class| {
             let frame_start = std::time::Instant::now();
             theme::apply_theme(popup_ctx, dark_mode);
