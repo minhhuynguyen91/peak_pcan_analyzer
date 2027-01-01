@@ -215,13 +215,61 @@ pcan_pro_fd_analysis.exe --control-port 8080
 
 ## Building from Source
 
+PCAN-Basic is loaded dynamically at runtime with `libloading`, so no compile-time
+linker dependency on `PCANBasic.lib` is required on any platform. The application
+still builds and runs offline (trace replay, DBC/ARXML/LDF decoding, Python
+automation, and the virtual Control API) when no PEAK driver is installed.
+
+Runtime PCAN-Basic lookup order:
+* **Windows:** `PCANBasic.dll` beside the executable, then the system search path (`C:\Windows\System32`).
+* **Linux:** `libpcanbasic.so` beside the executable or `./`, `/usr/lib`, `/usr/local/lib`, architecture library directories, then the dynamic loader path.
+* **macOS:** `libPCBUSB.dylib` beside the executable (or `.app/Contents/Frameworks`), `/usr/local/lib`, `/opt/homebrew/lib`, then the dynamic loader path.
+
+### Linux native build and packaging
+
+**Prerequisites:**
+* Rust toolchain and Cargo
+* Linux desktop build dependencies for `eframe`/`egui` (X11/Wayland development libraries)
+* `xdg-desktop-portal` at runtime for native file dialogs (`rfd` uses the `xdg-portal` backend)
+* PEAK PCAN-Linux driver and `libpcanbasic.so` for live hardware capture (not bundled with the package)
+* PEAK PLIN-Linux (`/dev/plin0`, `/dev/plin1`, and `libplin.so`) for live LIN hardware capture
+
+```bash
+chmod +x package_linux.sh
+./package_linux.sh v0.1.0
+```
+
+The package script creates:
+* `dist/pcan_pro_fd_analysis-v0.1.0-linux-<arch>/` containing the stripped executable, `install_desktop.sh`, `pcan_pro_fd_analysis.desktop`, `README.md`, and `docs/`
+* `dist/pcan_pro_fd_analysis-v0.1.0-linux-<arch>.tar.gz`
+
+The binary does not link against or bundle `libpcanbasic.so`; install the PEAK driver and shared library separately, then run `./install_desktop.sh` to install the binary and desktop entry under `~/.local`.
+
+### macOS native build and packaging
+
+**Prerequisites:**
+* Rust toolchain and Cargo with `aarch64-apple-darwin` and/or `x86_64-apple-darwin` targets
+* PEAK MacCAN `libPCBUSB.dylib` for live CAN/CAN FD capture (not bundled with the package)
+
+```bash
+chmod +x package_macos.sh
+./package_macos.sh v0.1.0
+```
+
+The package script builds the installed macOS target(s), uses `lipo` to create a
+universal binary when both targets are installed, generates `AppIcon.icns` with
+`iconutil`, ad-hoc signs the bundle, and zips it with `ditto`. It creates:
+* `dist/PCAN-USB Pro FD Analysis.app` (with `NSHighResolutionCapable=true` and bundled docs)
+* `dist/pcan_pro_fd_analysis-v0.1.0-macos-universal.zip` when both architectures are available, otherwise `...-macos-arm64.zip` (or the host architecture)
+
+On macOS, MacCAN `libPCBUSB` supports Channel A CAN/CAN FD only. Channel B and live LIN hardware are not supported; offline LDF decoding, LIN trace replay, and offline CAN/CAN FD analysis remain available.
+
 ### Windows cross-build from macOS or Linux
 
 **Prerequisites:**
 * Rust toolchain and Cargo
 * `cargo-xwin`
 * The `x86_64-pc-windows-msvc` Rust target
-* PEAK 64-bit `lib/x64/PCANBasic.lib`
 * Optional `lib/x64/PCANBasic.dll`
 * Optional `lib/x64/PLinApi.dll`
 
@@ -238,11 +286,20 @@ The package script creates:
 
 ### Native development
 
-Physical PEAK APIs are Windows-specific. Run the native build in an environment with the required PEAK drivers and hardware support:
+Run the native build in an environment with the required PEAK drivers and hardware support for live capture:
 
 ```bash
 cargo run
 ```
+
+### Platform Notes & Known Deviations
+
+- **Dynamic PCAN-Basic loading:** PEAK PCAN-Basic is loaded at runtime via `libloading` on all platforms, so no compile-time `PCANBasic.lib` link is required. When the shared library is missing, Startup/Start reports a clear hardware error in the status banner and Console, while offline trace replay, decoding, Python automation, and the virtual Control API remain functional.
+- **macOS live capture is Channel A only:** MacCAN `libPCBUSB` supports Channel A CAN/CAN FD only. Channel B is not supported for live capture, and live LIN hardware capture is not supported. The UI does not display a persistent platform note; the limitation is documented here. Selecting Channel B for live capture reports an error at Start. Offline CAN/CAN FD trace replay, DBC/ARXML decoding, offline LDF decoding, LIN trace replay, and virtual bus workflows remain available.
+- **Linux live capture requires external PEAK components:** The Linux package does not bundle `libpcanbasic.so`; install PEAK PCAN-Linux separately (the binary also fails its packaging check if linked against `libpcanbasic.so`). Live LIN requires the PEAK PLIN-Linux devices (`/dev/plin0`, `/dev/plin1`) and `libplin.so`; otherwise live LIN reports a clear unsupported/missing-driver error while offline LDF/replay remains available.
+- **Linux file dialogs:** `rfd` uses the `xdg-portal` + `async-std` backend on Linux, so an `xdg-desktop-portal` service is required at runtime for native open/save dialogs.
+- **macOS packaging arch selection:** `package_macos.sh` creates a universal binary with `lipo` when both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets are installed; otherwise it emits an architecture-specific zip (`-macos-arm64.zip` on Apple Silicon).
+- **Host-limited cross packaging:** `package_all.sh` packages platforms buildable on the current host (`macos` + `windows` on macOS, `linux` + `windows` on Linux, `windows` on Windows). Use `./package_all.sh v0.1.0 all` to request all platforms; incompatible hosts are skipped with a warning.
 
 ## Tests
 
@@ -277,9 +334,12 @@ python docs/tests/test_e2e_headless.py
 
 ```text
 .
-├── build.rs                     # Windows PEAK linker setup
+├── build.rs                     # Build script (PCAN-Basic is loaded dynamically at runtime)
 ├── Cargo.toml                   # Rust dependencies and package metadata
 ├── package_windows.sh           # Windows x64 cross-build and zip packaging
+├── package_linux.sh             # Linux release package and desktop installer
+├── package_macos.sh             # macOS .app bundle, icon, ad-hoc signing, and zip
+├── assets/                      # Bundled fonts and AppIcon.png
 ├── lib/x64/                     # PEAK .lib/.dll inputs
 ├── docs/
 │   ├── CONTROL_API.md           # HTTP control API reference
@@ -297,8 +357,8 @@ python docs/tests/test_e2e_headless.py
     ├── state.rs                 # Shared statistics, console logs, and diagnostic state
     ├── replay.rs                # ASC/CSV/BLF offline trace parsing
     ├── ecu_responder.rs         # Software ECU responder for virtual/hardware tests
-    ├── pcan_basic/              # PEAK PCAN-Basic FFI bindings
-    ├── plin/                    # PEAK PLIN-API dynamic bindings
+    ├── pcan_basic/              # Runtime-loaded PEAK PCAN-Basic FFI bindings
+    ├── plin/                    # Platform-aware PEAK PLIN-API dynamic bindings
     ├── filter/                  # Trace frame model and analysis filters
     ├── dbc/                     # DBC parser and symbol lookup
     ├── arxml/                   # ARXML database support

@@ -12,6 +12,7 @@ struct ConsoleFilterState {
     show_script_print: bool,
     show_script_errors: bool,
     show_can_errors: bool,
+    show_hardware_errors: bool,
     show_fault_events: bool,
     search: String,
 }
@@ -22,6 +23,7 @@ impl Default for ConsoleFilterState {
             show_script_print: true,
             show_script_errors: true,
             show_can_errors: true,
+            show_hardware_errors: true,
             show_fault_events: true,
             search: String::new(),
         }
@@ -76,6 +78,7 @@ fn render_console_contents(
             ui.checkbox(&mut filter.show_script_print, "🐍 Script print()");
             ui.checkbox(&mut filter.show_script_errors, "❗ Script errors");
             ui.checkbox(&mut filter.show_can_errors, "⚠ CAN TxErr / RxErr");
+            ui.checkbox(&mut filter.show_hardware_errors, "🔌 Hardware / driver");
             ui.checkbox(&mut filter.show_fault_events, "⚡ [FAULT] injections");
 
             ui.separator();
@@ -115,6 +118,7 @@ fn render_console_contents(
                 ConsoleLogKind::ScriptPrint => filter.show_script_print,
                 ConsoleLogKind::ScriptError => filter.show_script_errors,
                 ConsoleLogKind::CanRxErr | ConsoleLogKind::CanTxErr => filter.show_can_errors,
+                ConsoleLogKind::HardwareError => filter.show_hardware_errors,
                 ConsoleLogKind::FaultInjection => filter.show_fault_events,
             })
             .filter(|entry| {
@@ -162,11 +166,15 @@ fn render_log_row(entry: &ConsoleLogEntry, dark_mode: bool, ui: &mut egui::Ui) {
         ConsoleLogKind::ScriptError => ("[ERROR]", AppColors::stop_coral(dark_mode)),
         ConsoleLogKind::CanRxErr => ("[RxErr]", AppColors::stop_coral(dark_mode)),
         ConsoleLogKind::CanTxErr => ("[TxErr]", AppColors::stop_coral(dark_mode)),
+        ConsoleLogKind::HardwareError => ("[HW]", AppColors::stop_coral(dark_mode)),
         ConsoleLogKind::FaultInjection => ("[FAULT]", Color32::from_rgb(255, 183, 77)),
     };
     let is_error = matches!(
         entry.kind,
-        ConsoleLogKind::ScriptError | ConsoleLogKind::CanRxErr | ConsoleLogKind::CanTxErr
+        ConsoleLogKind::ScriptError
+            | ConsoleLogKind::CanRxErr
+            | ConsoleLogKind::CanTxErr
+            | ConsoleLogKind::HardwareError
     );
     let message_color = if is_error {
         AppColors::stop_coral(dark_mode)

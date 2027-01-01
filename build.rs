@@ -1,8 +1,10 @@
 fn main() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" {
-        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        println!("cargo::rustc-link-search=native={manifest_dir}/lib/x64");
-        println!("cargo::rustc-link-lib=PCANBasic");
+    // PCAN-Basic is loaded dynamically at runtime via `libloading`
+    // (`PCANBasic.dll`, `libpcanbasic.so`, or `libPCBUSB.dylib`), so no
+    // compile-time linker dependency on `PCANBasic.lib` is required.
+    #[cfg(target_os = "windows")]
+    {
+        // Reserve this block for Windows-only build resources (for example
+        // `.rc` icon compilation). No PCAN-Basic linker directives belong here.
     }
 }

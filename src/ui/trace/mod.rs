@@ -174,6 +174,7 @@ fn render_launcher_bar(
                                         crate::state::ConsoleLogKind::ScriptError
                                             | crate::state::ConsoleLogKind::CanRxErr
                                             | crate::state::ConsoleLogKind::CanTxErr
+                                            | crate::state::ConsoleLogKind::HardwareError
                                     )
                                 })
                                 .count()

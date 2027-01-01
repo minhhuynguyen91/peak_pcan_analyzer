@@ -14,7 +14,7 @@
 //  ------------------------------------------------------------------
 //
 //  Copyright (C) 1999-2026  PEAK-System Technik GmbH, Darmstadt
-//  more Info at http://www.peak-system.com 
+//  more Info at http://www.peak-system.com
 //
 
 use std::ffi::c_char;
@@ -81,9 +81,9 @@ pub const PCAN_LANBUS14: u16 = 0x80E;   // PCAN-LAN interface, channel 14
 pub const PCAN_LANBUS15: u16 = 0x80F;   // PCAN-LAN interface, channel 15
 pub const PCAN_LANBUS16: u16 = 0x810;   // PCAN-LAN interface, channel 16
 
-// Represent the PCAN error and status codes 
+// Represent the PCAN error and status codes
 //
-pub const PCAN_ERROR_OK: u32 = 0x00000;                         // No error 
+pub const PCAN_ERROR_OK: u32 = 0x00000;                         // No error
 pub const PCAN_ERROR_XMTFULL: u32 = 0x00001;                    // Transmit buffer in CAN controller is full
 pub const PCAN_ERROR_OVERRUN: u32 = 0x00002;                    // CAN controller was read too late
 pub const PCAN_ERROR_BUSLIGHT: u32 = 0x00004;                   // Bus error: an error counter reached the 'light' limit
@@ -137,7 +137,7 @@ pub const PCAN_LOG_TEXT: u8 = 0x0C;                     // Custom insertion of t
 pub const PCAN_CHANNEL_CONDITION: u8 = 0x0D;            // Availability status of a PCAN-Channel
 pub const PCAN_HARDWARE_NAME: u8 = 0x0E;                // PCAN hardware name parameter
 pub const PCAN_RECEIVE_STATUS: u8 = 0x0F;               // Message reception status of a PCAN-Channel
-pub const PCAN_CONTROLLER_NUMBER: u8 = 0x10;            // CAN-Controller number of a PCAN-Channel 
+pub const PCAN_CONTROLLER_NUMBER: u8 = 0x10;            // CAN-Controller number of a PCAN-Channel
 pub const PCAN_TRACE_LOCATION: u8 = 0x11;               // Directory path for PCAN trace files
 pub const PCAN_TRACE_STATUS: u8 = 0x12;                 // CAN tracing activation status
 pub const PCAN_TRACE_SIZE: u8 = 0x13;                   // Configuration of the maximum file size of a CAN trace
@@ -176,8 +176,8 @@ pub const PCAN_BUSSPEED_XL: u8 = 0x33;                  // Configured CAN XL Bus
 
 // DEPRECATED parameters
 //
-pub const PCAN_BUSSPEED_DATA: u8 = PCAN_BUSSPEED_FD;  // Deprecated parameter. Use PCAN_BUSSPEED_FD instead 
-pub const PCAN_BITRATE_INFO: u8 = PCAN_BITRATE_INFO_BTR;  // Deprecated parameter. Use PCAN_BITRATE_INFO_BTR instead 
+pub const PCAN_BUSSPEED_DATA: u8 = PCAN_BUSSPEED_FD;  // Deprecated parameter. Use PCAN_BUSSPEED_FD instead
+pub const PCAN_BITRATE_INFO: u8 = PCAN_BITRATE_INFO_BTR;  // Deprecated parameter. Use PCAN_BITRATE_INFO_BTR instead
 
 // PCAN parameter values
 //
@@ -192,9 +192,9 @@ pub const PCAN_CHANNEL_OCCUPIED: u8 = 0x02;         // The PCAN-Channel handle i
 pub const PCAN_CHANNEL_PCANVIEW: u8 = (PCAN_CHANNEL_AVAILABLE | PCAN_CHANNEL_OCCUPIED);  // The PCAN-Channel handle is already being used by a PCAN-View application, but is available to connect
 
 pub const LOG_FUNCTION_DEFAULT: u8 = 0x00;          // Logs system exceptions / errors
-pub const LOG_FUNCTION_ENTRY: u8 = 0x01;            // Logs the entries to the PCAN-Basic API functions 
-pub const LOG_FUNCTION_PARAMETERS: u8 = 0x02;       // Logs the parameters passed to the PCAN-Basic API functions 
-pub const LOG_FUNCTION_LEAVE: u8 = 0x04;            // Logs the exits from the PCAN-Basic API functions 
+pub const LOG_FUNCTION_ENTRY: u8 = 0x01;            // Logs the entries to the PCAN-Basic API functions
+pub const LOG_FUNCTION_PARAMETERS: u8 = 0x02;       // Logs the parameters passed to the PCAN-Basic API functions
+pub const LOG_FUNCTION_LEAVE: u8 = 0x04;            // Logs the exits from the PCAN-Basic API functions
 pub const LOG_FUNCTION_WRITE: u8 = 0x08;            // Logs the CAN messages passed to the CAN_Write function
 pub const LOG_FUNCTION_READ: u8 = 0x10;             // Logs the CAN messages received within the CAN_Read function
 pub const LOG_FUNCTION_ALL: u16 = 0xFFFF;           // Logs all possible information within the PCAN-Basic API functions
@@ -216,7 +216,7 @@ pub const SERVICE_STATUS_RUNNING: u8 = 0x04;        // The service is running
 
 pub const LAN_DIRECTION_READ: u8 = 0x01;            // The PCAN-Channel is limited to incoming communication only
 pub const LAN_DIRECTION_WRITE: u8 = 0x02;           // The PCAN-Channel is limited to outgoing communication only
-pub const LAN_DIRECTION_READ_WRITE: u8 = (LAN_DIRECTION_READ | LAN_DIRECTION_WRITE);  // The PCAN-Channel communication is bidirectional 
+pub const LAN_DIRECTION_READ_WRITE: u8 = (LAN_DIRECTION_READ | LAN_DIRECTION_WRITE);  // The PCAN-Channel communication is bidirectional
 
 // Other constants
 //
@@ -255,8 +255,8 @@ pub const LOOKUP_DEVICE_GUID: &str = "deviceguid";              // Lookup channe
 
 // Frame Type / Initialization Mode
 //
-pub const PCAN_MODE_STANDARD: u8 = PCAN_MESSAGE_STANDARD;  
-pub const PCAN_MODE_EXTENDED: u8 = PCAN_MESSAGE_EXTENDED;  
+pub const PCAN_MODE_STANDARD: u8 = PCAN_MESSAGE_STANDARD;
+pub const PCAN_MODE_EXTENDED: u8 = PCAN_MESSAGE_EXTENDED;
 
 // Baud rate codes = BTR0/BTR1 register values for the CAN controller.
 //
@@ -276,9 +276,9 @@ pub const PCAN_BAUD_10K: u16 = 0x672F;      //  10 kBit/s
 pub const PCAN_BAUD_5K: u16 = 0x7F7F;       //   5 kBit/s
 
 // Represents the configuration for a CAN bit rate
-// Note: 
+// Note:
 //    * Each parameter and its value must be separated with a '='.
-//    * Each pair of parameter/value must be separated using ','. 
+//    * Each pair of parameter/value must be separated using ','.
 //
 // Example:
 //    f_clock=80000000,nom_brp=10,nom_tseg1=5,nom_tseg2=2,nom_sjw=1,data_brp=4,data_tseg1=7,data_tseg2=2,data_sjw=1
@@ -377,7 +377,7 @@ pub struct TPCANMsgFD {
 
 // Represents a PCAN message from a XL capable hardware
 // REMARKS:
-// CAN-CC/CAN-FD: only the fields PID, MSGTYPE, DLC,and DATA are used. 
+// CAN-CC/CAN-FD: only the fields PID, MSGTYPE, DLC,and DATA are used.
 // Additonal CAN-XL related fields are ignored
 //
 #[repr(C)]
@@ -387,7 +387,7 @@ pub struct TPCANMsgXL {
                                         // CAN-CC/CAN-FD: 11/29-bit message identifier
     pub VCID: u8,                       // Virtual CAN network ID
     pub MSGTYPE: TPCANMessageTypeXL,    // Type of the message
-    pub DLC: u16,                       // Data Length Code of the message (0..2047)  
+    pub DLC: u16,                       // Data Length Code of the message (0..2047)
     pub SDT: u8,                        // Service Data unit(SDU) protocol Type
     pub AF: u32,                        // Acceptance Field, SDU - specific high - layer ID
     pub RRS: u8,                        // Remote Request Substitution flag (0..1)
@@ -400,347 +400,322 @@ pub struct TPCANMsgXL {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TPCANChannelInformation {
-    pub channel_handle: TPCANHandle,                        // PCAN channel handle   
+    pub channel_handle: TPCANHandle,                        // PCAN channel handle
     pub device_type: TPCANDevice,                           // Kind of PCAN device
     pub controller_number: u8,                              // CAN-Controller number
     pub device_features: u32,                               // Device capabilities flag (see FEATURE_*)
     pub device_name: [c_char; MAX_LENGTH_HARDWARE_NAME],    // Device name
-    pub device_id: u32,                                     // Device number   
-    pub channel_condition: u32,                             // Availability status of a PCAN-Channel          
+    pub device_id: u32,                                     // Device number
+    pub channel_condition: u32,                             // Availability status of a PCAN-Channel
 }
 
 // /////////////////////////////////////////////////////////
 // PCAN-Basic API function declarations
 // /////////////////////////////////////////////////////////
 
-unsafe extern "system" {
-    /// Initializes a PCAN Channel 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `Btr0Btr1` - The speed for the communication (BTR0BTR1 code)
-    /// * `deprecated1` - Deprecated. Parameter is ignored
-    /// * `deprecated2` - Deprecated. Parameter is ignored
-    /// * `deprecated3` - Deprecated. Parameter is ignored
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_Initialize(
-        Channel: TPCANHandle, 
-        Btr0Btr1: TPCANBaudrate, 
-        deprecated1: u8,
-        deprecated2: u32,
-        deprecated3: u16) -> TPCANStatus;
+use libloading::Library;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-    /// Initializes a FD capable PCAN Channel  
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a FD capable PCAN Channel
-    /// * `BitrateFD` - The speed for the communication (FD bit rate string)
-    ///
-    /// # Remarks
-    ///
-    /// See PCAN_BR_* values
-    /// * Parameter and values must be separated by '='
-    /// * Couples of Parameter/value must be separated by ','
-    /// * Following Parameter must be filled out: f_clock, data_brp, data_sjw, data_tseg1, data_tseg2,
-    /// nom_brp, nom_sjw, nom_tseg1, nom_tseg2.
-    /// * Following Parameters are optional (not used yet): data_ssp_offset, nom_sam
-    ///
-    /// # Examples
-    ///
-    /// f_clock=80000000,nom_brp=10,nom_tseg1=5,nom_tseg2=2,nom_sjw=1,data_brp=4,data_tseg1=7,data_tseg2=2,data_sjw=1
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_InitializeFD(
-        Channel: TPCANHandle,
-        BitrateFD: *const c_char) -> TPCANStatus;
-
-    
-
-    /// Initializes a XL capable PCAN Channel  
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a XL capable PCAN Channel
-    /// * `BitrateXL` - The speed for the communication (XL bit rate string)
-    ///
-    /// # Remarks
-    ///
-    /// See PCAN_BR_* values
-    /// * Parameter and values must be separated by '='
-    /// * Couples of Parameter/value must be separated by ','
-    /// * Following Parameter must be filled out: f_clock, brp, nom_brp, nom_sjw, nom_tseg1, nom_tseg2. 
-    /// If xl_transceiver_mode_switch is active, also the parameters xl_sjw, xl_tseg1, and xl_tseg2, must be present.
-    /// If error_signaling is active, also the parameters fd_sjw, fd_tseg1, and fd_tseg2, must be present. 
-    /// * Following Parameters are optional: fd_ssp_offset, xl_ssp_offset, xl_transceiver_mode_switch, error_signaling,
-    /// xl_pwm_offset, xl_pwm_short, and xl_pwm_long
-    ///
-    /// # Examples
-    ///
-    /// f_clock=160000000,brp=1,nom_tseg1=255,nom_tseg2=64,nom_sjw=64,fd_tseg1=63,fd_tseg2=16,fd_sjw=16,fd_ssp_offset=0,xl_tseg1=10,
-    /// xl_tseg2=9,xl_sjw=9,xl_ssp_offset=10,xl_error_signaling=1,xl_transceiver_mode_switch=0
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_InitializeXL(
-        Channel: TPCANHandle,
-        BitrateXL: *const c_char) -> TPCANStatus;
-
-    /// Uninitializes one or all PCAN Channels initialized by CAN_Initialize
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    ///
-    /// # Remarks
-    ///
-    /// Giving the TPCANHandle value "PCAN_NONEBUS", 
-    /// uninitialize all initialized channels
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_Uninitialize(Channel: TPCANHandle) -> TPCANStatus;
-
-    /// Resets the receive and transmit queues of the PCAN Channel  
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    ///
-    /// # Remarks
-    ///
-    /// A reset of the CAN controller is not performed.
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_Reset(Channel: TPCANHandle) -> TPCANStatus;
-
-    /// Gets the current status of a PCAN Channel 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_GetStatus(Channel: TPCANHandle) -> TPCANStatus;
-
-    /// Reads a CAN message from the receive queue of a PCAN Channel 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsg structure buffer to store the CAN message
-    /// * `TimestampBuffer` - A TPCANTimestamp structure buffer to get 
-    ///   the reception time of the message. If this value is not desired, this parameter
-    ///   should be passed as NULL
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_Read(
-        Channel: TPCANHandle, 
-        MessageBuffer: *mut TPCANMsg, 
-        TimestampBuffer: *mut TPCANTimestamp) -> TPCANStatus;
-
-    /// Reads a CAN message from the receive queue of a FD capable PCAN Channel 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a FD capable PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsgFD structure buffer to store the CAN message
-    /// * `TimestampBuffer` - A TPCANTimestampFD buffer to get 
-    ///   the reception time of the message. If this value is not desired, this parameter
-    ///   should be passed as NULL
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_ReadFD(
-        Channel: TPCANHandle,
-        MessageBuffer: *mut TPCANMsgFD, 
-        TimestampBuffer: *mut TPCANTimestampFD) -> TPCANStatus;
-
-    /// Reads a CAN message from the receive queue of a XL capable PCAN Channel 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a XL capable PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsgXL structure buffer to store the CAN message
-    /// * `TimestampBuffer` - A TPCANTimestampXL buffer to get 
-    ///   the reception time of the message. If this value is not desired, this parameter
-    ///   should be passed as NULL
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_ReadXL(
-        Channel: TPCANHandle,
-        MessageBuffer: *mut TPCANMsgXL,
-        TimestampBuffer: *mut TPCANTimestampXL) -> TPCANStatus;
-
-    /// Transmits a CAN message 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsg buffer with the message to be sent
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_Write(
-        Channel: TPCANHandle, 
-        MessageBuffer: *mut TPCANMsg) -> TPCANStatus;
-
-    /// Transmits a CAN message over a FD capable PCAN Channel
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a FD capable PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsgFD buffer with the message to be sent
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_WriteFD(
-        Channel: TPCANHandle,
-        MessageBuffer: *mut TPCANMsgFD) -> TPCANStatus;
-
-    /// Transmits a CAN message over a XL capable PCAN Channel
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a XL capable PCAN Channel
-    /// * `MessageBuffer` - A TPCANMsgXL buffer with the message to be sent
-    fn CAN_WriteXL(
-        Channel: TPCANHandle,
-        MessageBuffer: *mut TPCANMsgXL) -> TPCANStatus;
-
-    /// Configures the reception filter. 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `FromID` - The lowest CAN ID to be received
-    /// * `ToID` - The highest CAN ID to be received
-    /// * `Mode` - Message type, Standard (11-bit identifier) or 
-    ///   Extended (29-bit identifier)
-    ///
-    /// # Remarks
-    ///
-    /// The message filter will be expanded with every call to 
-    /// this function. If it is desired to reset the filter, please use 
-    /// the CAN_SetValue function
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_FilterMessages(
-        Channel: TPCANHandle, 
-        FromID: u32, 
-        ToID: u32, 
-        Mode: TPCANMode) -> TPCANStatus;
-
-    /// Retrieves a PCAN Channel value
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `Parameter` - The TPCANParameter parameter to get
-    /// * `Buffer` - Buffer for the parameter value
-    /// * `BufferLength` - Size in bytes of the buffer
-    ///
-    /// # Remarks
-    ///
-    /// Parameters can be present or not according with the kind 
-    /// of Hardware (PCAN Channel) being used. If a parameter is not available,
-    /// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_GetValue(
-        Channel: TPCANHandle, 
-        Parameter: TPCANParameter,  
-        Buffer: *mut c_void, 
-        BufferLength: u32) -> TPCANStatus;
-
-    /// Configures or sets a PCAN Channel value 
-    ///
-    /// # Arguments
-    ///
-    /// * `Channel` - The handle of a PCAN Channel
-    /// * `Parameter` - The TPCANParameter parameter to set
-    /// * `Buffer` - Buffer with the value to be set
-    /// * `BufferLength` - Size in bytes of the buffer
-    ///
-    /// # Remarks
-    ///
-    /// Parameters can be present or not according with the kind 
-    /// of Hardware (PCAN Channel) being used. If a parameter is not available,
-    /// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_SetValue(
-        Channel: TPCANHandle,
-        Parameter: TPCANParameter,
-        Buffer: *mut c_void,
-        BufferLength: u32) -> TPCANStatus;
-
-    /// Returns a descriptive text of a given TPCANStatus error 
-    /// code, in any desired language
-    ///
-    /// # Arguments
-    ///
-    /// * `Error` - A TPCANStatus error code
-    /// * `Language` - Indicates a 'Primary language ID'
-    /// * `Buffer` - Buffer for a null terminated char array
-    ///
-    /// # Remarks
-    ///
-    /// The current languages available for translation are: 
-    /// Neutral (0x00), German (0x07), English (0x09), Spanish (0x0A),
-    /// Italian (0x10) and French (0x0C)
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_GetErrorText(
-        Error: TPCANStatus, 
-        Language: u16, 
-        Buffer: *mut c_char) -> TPCANStatus;
-
-    /// Finds a PCAN-Basic channel that matches with the given parameters
-    ///
-    /// # Arguments
-    ///
-    /// * `Parameters` - A comma separated string contained pairs of 
-    ///   parameter-name/value to be matched within a PCAN-Basic channel
-    /// * `FoundChannel` - Buffer for returning the PCAN-Basic channel, 
-    ///   when found
-    ///
-    /// # Returns
-    ///
-    /// A TPCANStatus error code
-    fn CAN_LookUpChannel(
-        Parameters: *const c_char, 
-        FoundChannel: *mut TPCANHandle) -> TPCANStatus;
+/// Error returned by the dynamic PCAN-Basic API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PcanError {
+    /// The PCAN-Basic shared library could not be found or loaded.
+    DriverNotInstalled(String),
+    /// A required symbol could not be resolved from the loaded library.
+    MissingSymbol(String),
+    /// PCAN-Basic returned a non-zero `TPCANStatus` error code.
+    Status(TPCANStatus),
 }
 
-/// Initializes a PCAN Channel 
+impl PcanError {
+    /// Returns the raw PCAN-Basic status code when the failure came from an
+    /// API call (`PCAN_ERROR_*`).
+    pub fn status(&self) -> Option<TPCANStatus> {
+        match self {
+            Self::Status(status) => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// True when the shared library was not available on this machine.
+    pub fn is_driver_not_installed(&self) -> bool {
+        matches!(self, Self::DriverNotInstalled(_))
+    }
+}
+
+impl fmt::Display for PcanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DriverNotInstalled(message) => write!(f, "{message}"),
+            Self::MissingSymbol(message) => write!(f, "{message}"),
+            Self::Status(status) => write!(f, "PCAN-Basic error 0x{status:X}"),
+        }
+    }
+}
+
+impl std::error::Error for PcanError {}
+
+impl From<TPCANStatus> for PcanError {
+    fn from(status: TPCANStatus) -> Self {
+        Self::Status(status)
+    }
+}
+
+type CanInitializeFn =
+    unsafe extern "system" fn(TPCANHandle, TPCANBaudrate, u8, u32, u16) -> TPCANStatus;
+type CanInitializeFdFn = unsafe extern "system" fn(TPCANHandle, *const c_char) -> TPCANStatus;
+type CanInitializeXlFn = unsafe extern "system" fn(TPCANHandle, *const c_char) -> TPCANStatus;
+type CanUninitializeFn = unsafe extern "system" fn(TPCANHandle) -> TPCANStatus;
+type CanResetFn = unsafe extern "system" fn(TPCANHandle) -> TPCANStatus;
+type CanGetStatusFn = unsafe extern "system" fn(TPCANHandle) -> TPCANStatus;
+type CanReadFn =
+    unsafe extern "system" fn(TPCANHandle, *mut TPCANMsg, *mut TPCANTimestamp) -> TPCANStatus;
+type CanReadFdFn = unsafe extern "system" fn(
+    TPCANHandle,
+    *mut TPCANMsgFD,
+    *mut TPCANTimestampFD,
+) -> TPCANStatus;
+type CanReadXlFn = unsafe extern "system" fn(
+    TPCANHandle,
+    *mut TPCANMsgXL,
+    *mut TPCANTimestampXL,
+) -> TPCANStatus;
+type CanWriteFn = unsafe extern "system" fn(TPCANHandle, *mut TPCANMsg) -> TPCANStatus;
+type CanWriteFdFn = unsafe extern "system" fn(TPCANHandle, *mut TPCANMsgFD) -> TPCANStatus;
+type CanWriteXlFn = unsafe extern "system" fn(TPCANHandle, *mut TPCANMsgXL) -> TPCANStatus;
+type CanFilterMessagesFn =
+    unsafe extern "system" fn(TPCANHandle, u32, u32, TPCANMode) -> TPCANStatus;
+type CanGetValueFn = unsafe extern "system" fn(
+    TPCANHandle,
+    TPCANParameter,
+    *mut c_void,
+    u32,
+) -> TPCANStatus;
+type CanSetValueFn = unsafe extern "system" fn(
+    TPCANHandle,
+    TPCANParameter,
+    *mut c_void,
+    u32,
+) -> TPCANStatus;
+type CanGetErrorTextFn =
+    unsafe extern "system" fn(TPCANStatus, u16, *mut c_char) -> TPCANStatus;
+type CanLookUpChannelFn =
+    unsafe extern "system" fn(*const c_char, *mut TPCANHandle) -> TPCANStatus;
+
+/// Resolved function pointers for the dynamically loaded PCAN-Basic library.
+struct PcanApi {
+    _library: Library,
+    loaded_path: PathBuf,
+    can_initialize: CanInitializeFn,
+    can_initialize_fd: CanInitializeFdFn,
+    can_initialize_xl: Option<CanInitializeXlFn>,
+    can_uninitialize: CanUninitializeFn,
+    can_reset: Option<CanResetFn>,
+    can_get_status: CanGetStatusFn,
+    can_read: CanReadFn,
+    can_read_fd: CanReadFdFn,
+    can_read_xl: Option<CanReadXlFn>,
+    can_write: CanWriteFn,
+    can_write_fd: CanWriteFdFn,
+    can_write_xl: Option<CanWriteXlFn>,
+    can_filter_messages: Option<CanFilterMessagesFn>,
+    can_get_value: CanGetValueFn,
+    can_set_value: CanSetValueFn,
+    can_get_error_text: CanGetErrorTextFn,
+    can_look_up_channel: Option<CanLookUpChannelFn>,
+}
+
+impl PcanApi {
+    unsafe fn load(library: Library, loaded_path: PathBuf) -> Result<Self, PcanError> {
+        unsafe fn required<T: Copy>(library: &Library, name: &'static [u8]) -> Result<T, PcanError> {
+            library
+                .get::<T>(name)
+                .map(|symbol| *symbol)
+                .map_err(|error| {
+                    PcanError::MissingSymbol(format!(
+                        "PCAN-Basic library is missing required export {}: {error}",
+                        String::from_utf8_lossy(&name[..name.len() - 1])
+                    ))
+                })
+        }
+
+        unsafe fn optional<T: Copy>(library: &Library, name: &'static [u8]) -> Option<T> {
+            library.get::<T>(name).map(|symbol| *symbol).ok()
+        }
+
+        Ok(Self {
+            can_initialize: required(&library, b"CAN_Initialize\0")?,
+            can_initialize_fd: required(&library, b"CAN_InitializeFD\0")?,
+            can_initialize_xl: optional(&library, b"CAN_InitializeXL\0"),
+            can_uninitialize: required(&library, b"CAN_Uninitialize\0")?,
+            can_reset: optional(&library, b"CAN_Reset\0"),
+            can_get_status: required(&library, b"CAN_GetStatus\0")?,
+            can_read: required(&library, b"CAN_Read\0")?,
+            can_read_fd: required(&library, b"CAN_ReadFD\0")?,
+            can_read_xl: optional(&library, b"CAN_ReadXL\0"),
+            can_write: required(&library, b"CAN_Write\0")?,
+            can_write_fd: required(&library, b"CAN_WriteFD\0")?,
+            can_write_xl: optional(&library, b"CAN_WriteXL\0"),
+            can_filter_messages: optional(&library, b"CAN_FilterMessages\0"),
+            can_get_value: required(&library, b"CAN_GetValue\0")?,
+            can_set_value: required(&library, b"CAN_SetValue\0")?,
+            can_get_error_text: required(&library, b"CAN_GetErrorText\0")?,
+            can_look_up_channel: optional(&library, b"CAN_LookUpChannel\0"),
+            _library: library,
+            loaded_path,
+        })
+    }
+
+    fn missing_optional(&self, symbol: &str) -> PcanError {
+        PcanError::MissingSymbol(format!(
+            "{symbol} is not exported by {}",
+            self.loaded_path.display()
+        ))
+    }
+}
+
+fn library_extension() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "PCANBasic.dll"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "libpcanbasic.so"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libPCBUSB.dylib"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        "libpcanbasic.so"
+    }
+}
+
+fn install_hint() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Install the PEAK PCAN-Basic driver and place PCANBasic.dll beside the application or in C:\\Windows\\System32."
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Install PEAK PCAN-Linux (libpcanbasic.so) and the peak_usb/pcan kernel driver for your running kernel."
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Install MacCAN libPCBUSB.dylib (for example /usr/local/lib/libPCBUSB.dylib or /opt/homebrew/lib/libPCBUSB.dylib)."
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        "Install the PEAK PCAN-Basic shared library for this platform."
+    }
+}
+
+/// Candidate shared-library paths in lookup order: beside the executable
+/// first, then well-known system locations, then the dynamic loader search
+/// path by bare library name.
+pub fn candidate_library_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            push(directory.join(library_extension()));
+            #[cfg(target_os = "macos")]
+            {
+                // `.app/Contents/MacOS/<exe>` -> `.app/Contents/Frameworks/...`
+                if let Some(contents) = directory.parent() {
+                    push(contents.join("Frameworks").join(library_extension()));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        push(PathBuf::from("PCANBasic.dll"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        push(PathBuf::from("./libpcanbasic.so"));
+        push(PathBuf::from("/usr/lib/libpcanbasic.so"));
+        push(PathBuf::from("/usr/local/lib/libpcanbasic.so"));
+        push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libpcanbasic.so"));
+        push(PathBuf::from("/usr/lib/aarch64-linux-gnu/libpcanbasic.so"));
+        push(PathBuf::from("libpcanbasic.so"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push(PathBuf::from("./libPCBUSB.dylib"));
+        push(PathBuf::from("/usr/local/lib/libPCBUSB.dylib"));
+        push(PathBuf::from("/opt/homebrew/lib/libPCBUSB.dylib"));
+        push(PathBuf::from("libPCBUSB.dylib"));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        push(PathBuf::from(library_extension()));
+    }
+
+    candidates
+}
+
+fn load_api() -> Result<PcanApi, PcanError> {
+    let candidates = candidate_library_paths();
+    let mut failures = Vec::new();
+
+    for path in &candidates {
+        match unsafe { Library::new(path) } {
+            Ok(library) => {
+                let api = unsafe { PcanApi::load(library, path.clone()) }?;
+                return Ok(api);
+            }
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+
+    Err(PcanError::DriverNotInstalled(format!(
+        "PCAN-Basic shared library '{}' is not available. Tried: {}. {}",
+        library_extension(),
+        failures.join("; "),
+        install_hint()
+    )))
+}
+
+fn api() -> Result<&'static PcanApi, PcanError> {
+    static API: OnceLock<Result<PcanApi, PcanError>> = OnceLock::new();
+    match API.get_or_init(load_api) {
+        Ok(api) => Ok(api),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// Returns true when the PCAN-Basic shared library can be loaded on this
+/// machine. Does not require any hardware to be attached.
+pub fn is_driver_installed() -> bool {
+    api().is_ok()
+}
+
+/// Returns the path of the loaded PCAN-Basic shared library, if available.
+pub fn loaded_library_path() -> Option<PathBuf> {
+    api().ok().map(|api| api.loaded_path.clone())
+}
+
+fn status_result(status: TPCANStatus) -> Result<(), PcanError> {
+    if status == PCAN_ERROR_OK {
+        Ok(())
+    } else {
+        Err(PcanError::Status(status))
+    }
+}
+
+/// Initializes a PCAN Channel
 ///
 /// # Arguments
 ///
@@ -749,82 +724,53 @@ unsafe extern "system" {
 ///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn Initialize(Channel: TPCANHandle, Btr0Btr1: TPCANBaudrate) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_Initialize(Channel, Btr0Btr1, 0, 0, 0) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn Initialize(Channel: TPCANHandle, Btr0Btr1: TPCANBaudrate) -> Result<(), PcanError> {
+    let status = unsafe { (api()?.can_initialize)(Channel, Btr0Btr1, 0, 0, 0) };
+    status_result(status)
 }
 
-/// Initializes a FD capable PCAN Channel  
+/// Initializes a FD capable PCAN Channel
 ///
 /// # Arguments
 ///
 /// * `Channel` - The handle of a FD capable PCAN Channel
 /// * `BitrateFD` - The speed for the communication (FD bit rate string)
 ///
-/// # Remarks
-///
-/// See PCAN_BR_* values
-/// * Parameter and values must be separated by '='
-/// * Couples of Parameter/value must be separated by ','
-/// * Following Parameter must be filled out: f_clock, data_brp, data_sjw, data_tseg1, data_tseg2,
-/// nom_brp, nom_sjw, nom_tseg1, nom_tseg2.
-/// * Following Parameters are optional (not used yet): data_ssp_offset, nom_sam
-///
-/// # Examples
-///
-/// f_clock=80000000,nom_brp=10,nom_tseg1=5,nom_tseg2=2,nom_sjw=1,data_brp=4,data_tseg1=7,data_tseg2=2,data_sjw=1
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn InitializeFD(Channel: TPCANHandle, BitrateFD: &TPCANBitrateFD) -> Result<(), TPCANStatus> {
+/// Ok on success, or a [`PcanError`]
+pub fn InitializeFD(Channel: TPCANHandle, BitrateFD: &TPCANBitrateFD) -> Result<(), PcanError> {
     let c_string = match CString::new(BitrateFD) {
         Ok(s) => s,
-        Err(_) => return Err(PCAN_ERROR_UNKNOWN),
+        Err(_) => return Err(PcanError::Status(PCAN_ERROR_UNKNOWN)),
     };
 
-    let status = unsafe { CAN_InitializeFD(Channel, c_string.as_ptr()) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+    let status = unsafe { (api()?.can_initialize_fd)(Channel, c_string.as_ptr()) };
+    status_result(status)
 }
 
-/// Initializes a XL capable PCAN Channel  
+/// Initializes a XL capable PCAN Channel
 ///
 /// # Arguments
 ///
 /// * `Channel` - The handle of a XL capable PCAN Channel
 /// * `BitrateXL` - The speed for the communication (XL bit rate string)
 ///
-/// # Remarks
-///
-/// See PCAN_BR_* values
-/// * Parameter and values must be separated by '='
-/// * Couples of Parameter/value must be separated by ','
-/// * Following Parameter must be filled out: f_clock, brp, nom_brp, nom_sjw, nom_tseg1, nom_tseg2. 
-/// If xl_transceiver_mode_switch is active, also the parameters xl_sjw, xl_tseg1, and xl_tseg2, must be present.
-/// If error_signaling is active, also the parameters fd_sjw, fd_tseg1, and fd_tseg2, must be present. 
-/// * Following Parameters are optional: fd_ssp_offset, xl_ssp_offset, xl_transceiver_mode_switch, error_signaling,
-/// xl_pwm_offset, xl_pwm_short, and xl_pwm_long
-///
-/// # Examples
-///
-/// f_clock=160000000,brp=1,nom_tseg1=255,nom_tseg2=64,nom_sjw=64,fd_tseg1=63,fd_tseg2=16,fd_sjw=16,fd_ssp_offset=0,xl_tseg1=10,
-/// xl_tseg2=9,xl_sjw=9,xl_ssp_offset=10,xl_error_signaling=1,xl_transceiver_mode_switch=0
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn InitializeXL(Channel: TPCANHandle, BitrateXL: &TPCANBitrateXL) -> Result<(), TPCANStatus> {
+/// Ok on success, or a [`PcanError`]
+pub fn InitializeXL(Channel: TPCANHandle, BitrateXL: &TPCANBitrateXL) -> Result<(), PcanError> {
     let c_string = match CString::new(BitrateXL) {
         Ok(s) => s,
-        Err(_) => return Err(PCAN_ERROR_UNKNOWN),
+        Err(_) => return Err(PcanError::Status(PCAN_ERROR_UNKNOWN)),
     };
 
-    let status = unsafe { CAN_InitializeXL(Channel, c_string.as_ptr()) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+    let api = api()?;
+    let Some(initialize_xl) = api.can_initialize_xl else {
+        return Err(api.missing_optional("CAN_InitializeXL"));
+    };
+    status_result(unsafe { initialize_xl(Channel, c_string.as_ptr()) })
 }
 
 /// Uninitializes one or all PCAN Channels initialized by CAN_Initialize
@@ -833,40 +779,15 @@ pub fn InitializeXL(Channel: TPCANHandle, BitrateXL: &TPCANBitrateXL) -> Result<
 ///
 /// * `Channel` - The handle of a PCAN Channel
 ///
-/// # Remarks
-///
-/// Giving the TPCANHandle value "PCAN_NONEBUS", 
-/// uninitialize all initialized channels
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn Uninitialize(Channel: TPCANHandle) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_Uninitialize(Channel) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn Uninitialize(Channel: TPCANHandle) -> Result<(), PcanError> {
+    let status = unsafe { (api()?.can_uninitialize)(Channel) };
+    status_result(status)
 }
 
-/// Resets the receive and transmit queues of the PCAN Channel  
-///
-/// # Arguments
-///
-/// * `Channel` - The handle of a PCAN Channel
-///
-/// # Remarks
-///
-/// A reset of the CAN controller is not performed.
-///
-/// # Returns
-///
-/// Ok on success, or a TPCANStatus error code
-pub fn Reset(Channel: TPCANHandle) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_Reset(Channel) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
-}
-
-/// Gets the current status of a PCAN Channel 
+/// Resets the receive and transmit queues of the PCAN Channel
 ///
 /// # Arguments
 ///
@@ -874,14 +795,16 @@ pub fn Reset(Channel: TPCANHandle) -> Result<(), TPCANStatus> {
 ///
 /// # Returns
 ///
-/// Ok with the current status on success, or a TPCANStatus error code
-pub fn GetStatus(Channel: TPCANHandle) -> Result<TPCANStatus, TPCANStatus> {
-    let status = unsafe { CAN_GetStatus(Channel) };
-
-    if status == PCAN_ERROR_OK { Ok(status) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn Reset(Channel: TPCANHandle) -> Result<(), PcanError> {
+    let api = api()?;
+    let Some(reset) = api.can_reset else {
+        return Err(api.missing_optional("CAN_Reset"));
+    };
+    status_result(unsafe { reset(Channel) })
 }
 
-/// Reads a CAN message from the receive queue of a PCAN Channel 
+/// Gets the current status of a PCAN Channel
 ///
 /// # Arguments
 ///
@@ -889,8 +812,22 @@ pub fn GetStatus(Channel: TPCANHandle) -> Result<TPCANStatus, TPCANStatus> {
 ///
 /// # Returns
 ///
-/// Ok with a CAN message and timestamp on success, or a TPCANStatus error code
-pub fn Read(Channel: TPCANHandle) -> Result<(TPCANMsg, TPCANTimestamp), TPCANStatus> {
+/// Ok with the current status on success, or a [`PcanError`]
+pub fn GetStatus(Channel: TPCANHandle) -> Result<TPCANStatus, PcanError> {
+    let status = unsafe { (api()?.can_get_status)(Channel) };
+    status_result(status).map(|()| status)
+}
+
+/// Reads a CAN message from the receive queue of a PCAN Channel
+///
+/// # Arguments
+///
+/// * `Channel` - The handle of a PCAN Channel
+///
+/// # Returns
+///
+/// Ok with a CAN message and timestamp on success, or a [`PcanError`]
+pub fn Read(Channel: TPCANHandle) -> Result<(TPCANMsg, TPCANTimestamp), PcanError> {
     let mut message_buffer: TPCANMsg = TPCANMsg {
         ID: 0,
         MSGTYPE: 0,
@@ -904,12 +841,18 @@ pub fn Read(Channel: TPCANHandle) -> Result<(TPCANMsg, TPCANTimestamp), TPCANSta
         micros: 0,
     };
 
-    let status = unsafe { CAN_Read(Channel, &mut message_buffer as *mut TPCANMsg, &mut timestamp as *mut TPCANTimestamp) };
+    let status = unsafe {
+        (api()?.can_read)(
+            Channel,
+            &mut message_buffer as *mut TPCANMsg,
+            &mut timestamp as *mut TPCANTimestamp,
+        )
+    };
 
-    if status == PCAN_ERROR_OK { Ok((message_buffer, timestamp)) } else { Err(status) }
+    status_result(status).map(|()| (message_buffer, timestamp))
 }
 
-/// Reads a CAN message from the receive queue of a FD capable PCAN Channel 
+/// Reads a CAN message from the receive queue of a FD capable PCAN Channel
 ///
 /// # Arguments
 ///
@@ -917,8 +860,8 @@ pub fn Read(Channel: TPCANHandle) -> Result<(TPCANMsg, TPCANTimestamp), TPCANSta
 ///
 /// # Returns
 ///
-/// Ok with a CAN message and timestamp on success, or a TPCANStatus error code
-pub fn ReadFD(Channel: TPCANHandle) -> Result<(TPCANMsgFD, TPCANTimestampFD), TPCANStatus> {
+/// Ok with a CAN message and timestamp on success, or a [`PcanError`]
+pub fn ReadFD(Channel: TPCANHandle) -> Result<(TPCANMsgFD, TPCANTimestampFD), PcanError> {
     let mut message_buffer: TPCANMsgFD = TPCANMsgFD {
         ID: 0,
         MSGTYPE: 0,
@@ -927,12 +870,18 @@ pub fn ReadFD(Channel: TPCANHandle) -> Result<(TPCANMsgFD, TPCANTimestampFD), TP
     };
 
     let mut timestamp: TPCANTimestampFD = 0;
-    let status = unsafe { CAN_ReadFD(Channel, &mut message_buffer as *mut TPCANMsgFD, &mut timestamp as *mut TPCANTimestampFD) };
+    let status = unsafe {
+        (api()?.can_read_fd)(
+            Channel,
+            &mut message_buffer as *mut TPCANMsgFD,
+            &mut timestamp as *mut TPCANTimestampFD,
+        )
+    };
 
-    if status == PCAN_ERROR_OK { Ok((message_buffer, timestamp)) } else { Err(status) }
+    status_result(status).map(|()| (message_buffer, timestamp))
 }
 
-/// Reads a CAN message from the receive queue of a XL capable PCAN Channel 
+/// Reads a CAN message from the receive queue of a XL capable PCAN Channel
 ///
 /// # Arguments
 ///
@@ -940,12 +889,12 @@ pub fn ReadFD(Channel: TPCANHandle) -> Result<(TPCANMsgFD, TPCANTimestampFD), TP
 ///
 /// # Returns
 ///
-/// Ok with a CAN message and timestamp on success, or a TPCANStatus error code
-pub fn ReadXL(Channel: TPCANHandle) -> Result<(TPCANMsgXL, TPCANTimestampXL), TPCANStatus> {
+/// Ok with a CAN message and timestamp on success, or a [`PcanError`]
+pub fn ReadXL(Channel: TPCANHandle) -> Result<(TPCANMsgXL, TPCANTimestampXL), PcanError> {
     let mut message_buffer: TPCANMsgXL = TPCANMsgXL {
         PID: 0,
         VCID: 0,
-        AF : 0,
+        AF: 0,
         RRS: 0,
         SEC: 0,
         SDT: 0,
@@ -955,12 +904,22 @@ pub fn ReadXL(Channel: TPCANHandle) -> Result<(TPCANMsgXL, TPCANTimestampXL), TP
     };
 
     let mut timestamp: TPCANTimestampXL = 0;
-    let status = unsafe { CAN_ReadXL(Channel, &mut message_buffer as *mut TPCANMsgXL, &mut timestamp as *mut TPCANTimestampXL) };
+    let api = api()?;
+    let Some(read_xl) = api.can_read_xl else {
+        return Err(api.missing_optional("CAN_ReadXL"));
+    };
+    let status = unsafe {
+        read_xl(
+            Channel,
+            &mut message_buffer as *mut TPCANMsgXL,
+            &mut timestamp as *mut TPCANTimestampXL,
+        )
+    };
 
-    if status == PCAN_ERROR_OK { Ok((message_buffer, timestamp)) } else { Err(status) }
+    status_result(status).map(|()| (message_buffer, timestamp))
 }
 
-/// Transmits a CAN message 
+/// Transmits a CAN message
 ///
 /// # Arguments
 ///
@@ -969,11 +928,10 @@ pub fn ReadXL(Channel: TPCANHandle) -> Result<(TPCANMsgXL, TPCANTimestampXL), TP
 ///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn Write(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsg) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_Write(Channel, MessageBuffer as *mut TPCANMsg) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn Write(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsg) -> Result<(), PcanError> {
+    let status = unsafe { (api()?.can_write)(Channel, MessageBuffer as *mut TPCANMsg) };
+    status_result(status)
 }
 
 /// Transmits a CAN message over a FD capable PCAN Channel
@@ -985,11 +943,10 @@ pub fn Write(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsg) -> Result<(), T
 ///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn WriteFD(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsgFD) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_WriteFD(Channel, MessageBuffer as *mut TPCANMsgFD) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn WriteFD(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsgFD) -> Result<(), PcanError> {
+    let status = unsafe { (api()?.can_write_fd)(Channel, MessageBuffer as *mut TPCANMsgFD) };
+    status_result(status)
 }
 
 /// Transmits a CAN message over a XL capable PCAN Channel
@@ -1001,36 +958,38 @@ pub fn WriteFD(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsgFD) -> Result<(
 ///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn WriteXL(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsgXL) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_WriteXL(Channel, MessageBuffer as *mut TPCANMsgXL) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn WriteXL(Channel: TPCANHandle, MessageBuffer: &mut TPCANMsgXL) -> Result<(), PcanError> {
+    let api = api()?;
+    let Some(write_xl) = api.can_write_xl else {
+        return Err(api.missing_optional("CAN_WriteXL"));
+    };
+    status_result(unsafe { write_xl(Channel, MessageBuffer as *mut TPCANMsgXL) })
 }
 
-/// Configures the reception filter. 
+/// Configures the reception filter.
 ///
 /// # Arguments
 ///
 /// * `Channel` - The handle of a PCAN Channel
 /// * `FromID` - The lowest CAN ID to be received
 /// * `ToID` - The highest CAN ID to be received
-/// * `Mode` - Message type, Standard (11-bit identifier) or 
-///   Extended (29-bit identifier)
-///
-/// # Remarks
-///
-/// The message filter will be expanded with every call to 
-/// this function. If it is desired to reset the filter, please use 
-/// the SetValue function
+/// * `Mode` - Message type, Standard (11-bit identifier) or Extended (29-bit identifier)
 ///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn FilterMessages(Channel: TPCANHandle, FromID: u32, ToID: u32, Mode: TPCANMode) -> Result<(), TPCANStatus> {
-    let status = unsafe { CAN_FilterMessages(Channel, FromID, ToID, Mode) };
-
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+/// Ok on success, or a [`PcanError`]
+pub fn FilterMessages(
+    Channel: TPCANHandle,
+    FromID: u32,
+    ToID: u32,
+    Mode: TPCANMode,
+) -> Result<(), PcanError> {
+    let api = api()?;
+    let Some(filter_messages) = api.can_filter_messages else {
+        return Err(api.missing_optional("CAN_FilterMessages"));
+    };
+    status_result(unsafe { filter_messages(Channel, FromID, ToID, Mode) })
 }
 
 /// Retrieves a PCAN Channel value
@@ -1040,27 +999,22 @@ pub fn FilterMessages(Channel: TPCANHandle, FromID: u32, ToID: u32, Mode: TPCANM
 /// * `Channel` - The handle of a PCAN Channel
 /// * `Parameter` - The TPCANParameter parameter to get
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok with the parameter value on success, or a TPCANStatus error code
-pub fn GetValueInt32(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<u32, TPCANStatus> {
+/// Ok with the parameter value on success, or a [`PcanError`]
+pub fn GetValueInt32(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<u32, PcanError> {
     let mut buffer: u32 = 0;
 
     let status = unsafe {
-        CAN_GetValue(
+        (api()?.can_get_value)(
             Channel,
             Parameter,
             &mut buffer as *mut u32 as *mut c_void,
-            std::mem::size_of::<u32>() as u32)
+            std::mem::size_of::<u32>() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK { Ok(buffer) } else { Err(status) }
+    status_result(status).map(|()| buffer)
 }
 
 /// Retrieves a PCAN Channel value
@@ -1070,27 +1024,22 @@ pub fn GetValueInt32(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<
 /// * `Channel` - The handle of a PCAN Channel
 /// * `Parameter` - The TPCANParameter parameter to get
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok with the parameter value on success, or a TPCANStatus error code
-pub fn GetValueInt64(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<u64, TPCANStatus> {
+/// Ok with the parameter value on success, or a [`PcanError`]
+pub fn GetValueInt64(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<u64, PcanError> {
     let mut buffer: u64 = 0;
 
     let status = unsafe {
-        CAN_GetValue(
+        (api()?.can_get_value)(
             Channel,
             Parameter,
             &mut buffer as *mut u64 as *mut c_void,
-            std::mem::size_of::<u64>() as u32)
+            std::mem::size_of::<u64>() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK { Ok(buffer) } else { Err(status) }
+    status_result(status).map(|()| buffer)
 }
 
 /// Retrieves a PCAN Channel value
@@ -1100,35 +1049,29 @@ pub fn GetValueInt64(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<
 /// * `Channel` - The handle of a PCAN Channel
 /// * `Parameter` - The TPCANParameter parameter to get
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok with the parameter value on success, or a TPCANStatus error code
-pub fn GetValueString(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<String, TPCANStatus> {
+/// Ok with the parameter value on success, or a [`PcanError`]
+pub fn GetValueString(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result<String, PcanError> {
     let mut buffer: [c_char; 256] = [0; 256];
 
     let status = unsafe {
-        CAN_GetValue(
+        (api()?.can_get_value)(
             Channel,
             Parameter,
             buffer.as_mut_ptr() as *mut c_void,
-            buffer.len() as u32)
+            buffer.len() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK {
-        let c_str = unsafe { CStr::from_ptr(buffer.as_ptr()) };
-        match c_str.to_str() {
-            Ok(s) => Ok(s.to_string()),
-            Err(_) => Err(PCAN_ERROR_UNKNOWN),
-        }
-    } else {
-        Err(status)
+    if status != PCAN_ERROR_OK {
+        return Err(PcanError::Status(status));
     }
+    let c_str = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+    c_str
+        .to_str()
+        .map(|s| s.to_string())
+        .map_err(|_| PcanError::Status(PCAN_ERROR_UNKNOWN))
 }
 
 /// Retrieves a PCAN Channel value
@@ -1139,20 +1082,18 @@ pub fn GetValueString(Channel: TPCANHandle, Parameter: TPCANParameter) -> Result
 /// * `Parameter` - The TPCANParameter parameter to get
 /// * `Size` - The number of TPCANChannelInformation entries to retrieve
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok with a vector of channel information on success, or a TPCANStatus error code
-pub fn GetValueVector(Channel: TPCANHandle, Parameter: TPCANParameter, Size: usize) -> Result<Vec<TPCANChannelInformation>, TPCANStatus> {
+/// Ok with a vector of channel information on success, or a [`PcanError`]
+pub fn GetValueVector(
+    Channel: TPCANHandle,
+    Parameter: TPCANParameter,
+    Size: usize,
+) -> Result<Vec<TPCANChannelInformation>, PcanError> {
     let mut buffer: Vec<TPCANChannelInformation> = Vec::with_capacity(Size);
 
     let status = unsafe {
-        CAN_GetValue(
+        (api()?.can_get_value)(
             Channel,
             Parameter,
             buffer.as_mut_ptr() as *mut c_void,
@@ -1164,11 +1105,11 @@ pub fn GetValueVector(Channel: TPCANHandle, Parameter: TPCANParameter, Size: usi
         unsafe { buffer.set_len(Size) };
         Ok(buffer)
     } else {
-        Err(status)
+        Err(PcanError::Status(status))
     }
 }
 
-/// Configures or sets a PCAN Channel value 
+/// Configures or sets a PCAN Channel value
 ///
 /// # Arguments
 ///
@@ -1176,28 +1117,27 @@ pub fn GetValueVector(Channel: TPCANHandle, Parameter: TPCANParameter, Size: usi
 /// * `Parameter` - The TPCANParameter parameter to set
 /// * `Buffer` - Buffer with the value to be set
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn SetValueInt32(Channel: TPCANHandle, Parameter: TPCANParameter, Buffer: &u32) -> Result<(), TPCANStatus> {
+/// Ok on success, or a [`PcanError`]
+pub fn SetValueInt32(
+    Channel: TPCANHandle,
+    Parameter: TPCANParameter,
+    Buffer: &u32,
+) -> Result<(), PcanError> {
     let status = unsafe {
-        CAN_SetValue(
+        (api()?.can_set_value)(
             Channel,
             Parameter,
             Buffer as *const u32 as *mut c_void,
-            std::mem::size_of::<u32>() as u32)
+            std::mem::size_of::<u32>() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+    status_result(status)
 }
 
-/// Configures or sets a PCAN Channel value 
+/// Configures or sets a PCAN Channel value
 ///
 /// # Arguments
 ///
@@ -1205,28 +1145,27 @@ pub fn SetValueInt32(Channel: TPCANHandle, Parameter: TPCANParameter, Buffer: &u
 /// * `Parameter` - The TPCANParameter parameter to set
 /// * `Buffer` - Buffer with the value to be set
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn SetValueInt64(Channel: TPCANHandle, Parameter: TPCANParameter, Buffer: &u64) -> Result<(), TPCANStatus> {
+/// Ok on success, or a [`PcanError`]
+pub fn SetValueInt64(
+    Channel: TPCANHandle,
+    Parameter: TPCANParameter,
+    Buffer: &u64,
+) -> Result<(), PcanError> {
     let status = unsafe {
-        CAN_SetValue(
+        (api()?.can_set_value)(
             Channel,
             Parameter,
             Buffer as *const u64 as *mut c_void,
-            std::mem::size_of::<u64>() as u32)
+            std::mem::size_of::<u64>() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+    status_result(status)
 }
 
-/// Configures or sets a PCAN Channel value 
+/// Configures or sets a PCAN Channel value
 ///
 /// # Arguments
 ///
@@ -1234,83 +1173,109 @@ pub fn SetValueInt64(Channel: TPCANHandle, Parameter: TPCANParameter, Buffer: &u
 /// * `Parameter` - The TPCANParameter parameter to set
 /// * `Buffer` - Buffer with the value to be set
 ///
-/// # Remarks
-///
-/// Parameters can be present or not according with the kind 
-/// of Hardware (PCAN Channel) being used. If a parameter is not available,
-/// a PCAN_ERROR_ILLPARAMTYPE error will be returned
-///
 /// # Returns
 ///
-/// Ok on success, or a TPCANStatus error code
-pub fn SetValueString(Channel: TPCANHandle, Parameter: TPCANParameter, Buffer: &str) -> Result<(), TPCANStatus> {
+/// Ok on success, or a [`PcanError`]
+pub fn SetValueString(
+    Channel: TPCANHandle,
+    Parameter: TPCANParameter,
+    Buffer: &str,
+) -> Result<(), PcanError> {
     let c_string = match CString::new(Buffer) {
         Ok(s) => s,
-        Err(_) => return Err(PCAN_ERROR_UNKNOWN),
+        Err(_) => return Err(PcanError::Status(PCAN_ERROR_UNKNOWN)),
     };
 
     let status = unsafe {
-        CAN_SetValue(
+        (api()?.can_set_value)(
             Channel,
             Parameter,
             c_string.as_ptr() as *mut c_void,
-            (c_string.as_bytes_with_nul().len()) as u32)
+            c_string.as_bytes_with_nul().len() as u32,
+        )
     };
 
-    if status == PCAN_ERROR_OK { Ok(()) } else { Err(status) }
+    status_result(status)
 }
 
-/// Returns a descriptive text of a given TPCANStatus error 
-/// code, in any desired language
+/// Returns a descriptive text of a given TPCANStatus error code
 ///
 /// # Arguments
 ///
 /// * `Error` - A TPCANStatus error code
 /// * `Language` - Indicates a 'Primary language ID'
 ///
-/// # Remarks
-///
-/// The current languages available for translation are: 
-/// Neutral (0x00), German (0x07), English (0x09), Spanish (0x0A),
-/// Italian (0x10) and French (0x0C)
-///
 /// # Returns
 ///
-/// Ok with the error description on success, or a TPCANStatus error code
-pub fn GetErrorText(Error: TPCANStatus, Language: u16) -> Result<String, TPCANStatus> {
+/// Ok with the error description on success, or a [`PcanError`]
+pub fn GetErrorText(Error: TPCANStatus, Language: u16) -> Result<String, PcanError> {
     let mut buffer: [c_char; 256] = [0; 256];
 
-    let status = unsafe { CAN_GetErrorText(Error, Language, buffer.as_mut_ptr()) };
+    let status = unsafe { (api()?.can_get_error_text)(Error, Language, buffer.as_mut_ptr()) };
 
-    if status == PCAN_ERROR_OK {
-        let c_str = unsafe { CStr::from_ptr(buffer.as_ptr()) };
-        match c_str.to_str() {
-            Ok(s) => Ok(s.to_string()),
-            Err(_) => Err(PCAN_ERROR_UNKNOWN),
-        }
-    } else {
-        Err(status)
+    if status != PCAN_ERROR_OK {
+        return Err(PcanError::Status(status));
     }
+    let c_str = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+    c_str
+        .to_str()
+        .map(|s| s.to_string())
+        .map_err(|_| PcanError::Status(PCAN_ERROR_UNKNOWN))
 }
 
 /// Finds a PCAN-Basic channel that matches with the given parameters
 ///
 /// # Arguments
 ///
-/// * `Parameters` - A comma separated string contained pairs of 
+/// * `Parameters` - A comma separated string containing pairs of
 ///   parameter-name/value to be matched within a PCAN-Basic channel
 ///
 /// # Returns
 ///
-/// Ok with the found channel on success, or a TPCANStatus error code
-pub fn LookUpChannel(Parameters: &str) -> Result<TPCANHandle, TPCANStatus> {
+/// Ok with the found channel on success, or a [`PcanError`]
+pub fn LookUpChannel(Parameters: &str) -> Result<TPCANHandle, PcanError> {
     let c_string = match CString::new(Parameters) {
         Ok(s) => s,
-        Err(_) => return Err(PCAN_ERROR_UNKNOWN),
+        Err(_) => return Err(PcanError::Status(PCAN_ERROR_UNKNOWN)),
     };
 
     let mut found_channel: TPCANHandle = 0;
-    let status = unsafe { CAN_LookUpChannel(c_string.as_ptr(), &mut found_channel as *mut TPCANHandle) };
+    let api = api()?;
+    let Some(look_up_channel) = api.can_look_up_channel else {
+        return Err(api.missing_optional("CAN_LookUpChannel"));
+    };
+    let status = unsafe { look_up_channel(c_string.as_ptr(), &mut found_channel as *mut TPCANHandle) };
 
-    if status == PCAN_ERROR_OK { Ok(found_channel) } else { Err(status) }
+    status_result(status).map(|()| found_channel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_paths_are_non_empty_and_unique() {
+        let paths = candidate_library_paths();
+        assert!(!paths.is_empty());
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(paths.len(), unique.len());
+        assert!(paths.iter().any(|path| path.ends_with(library_extension())));
+    }
+
+    #[test]
+    fn missing_driver_error_displays_clearly() {
+        let error = PcanError::DriverNotInstalled("PCAN library missing".to_string());
+        assert!(error.is_driver_not_installed());
+        assert_eq!(error.status(), None);
+        assert_eq!(error.to_string(), "PCAN library missing");
+    }
+
+    #[test]
+    fn status_error_preserves_code() {
+        let error = PcanError::Status(PCAN_ERROR_ILLHW);
+        assert_eq!(error.status(), Some(PCAN_ERROR_ILLHW));
+        assert!(error.to_string().contains("1400"));
+    }
 }

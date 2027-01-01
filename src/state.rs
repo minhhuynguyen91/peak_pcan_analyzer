@@ -825,6 +825,9 @@ pub enum ConsoleLogKind {
     ScriptError,
     CanRxErr,
     CanTxErr,
+    /// Hardware/driver startup failure (for example a missing PCAN-Basic or
+    /// PLIN driver, or unsupported live LIN on macOS).
+    HardwareError,
     /// Fault-injection telemetry: first hit, auto-disarm and safety warnings.
     FaultInjection,
 }
@@ -997,6 +1000,19 @@ impl SharedStats {
         if let Ok(mut err) = self.last_error.lock() {
             *err = msg;
         }
+    }
+    /// Records a hardware/driver error for both the status banner and the
+    /// Console Log so startup failures are visible even when the Console popup
+    /// is already open.
+    pub fn report_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.set_error(Some(message.clone()));
+        self.push_console_log(ConsoleLogEntry {
+            timestamp_sec: self.elapsed_sec(),
+            kind: ConsoleLogKind::HardwareError,
+            source: "Hardware".to_string(),
+            message,
+        });
     }
     pub fn load_dbc_into_channel(&self, channel: u8, path: &std::path::Path) -> Result<(), String> {
         let guard = if channel == 1 {

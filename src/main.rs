@@ -4,7 +4,6 @@
 // ============================================================================
 // 1. LIVE HARDWARE & BUS PROTOCOLS
 // ============================================================================
-#[cfg(target_os = "windows")]
 #[allow(
     non_snake_case,
     non_camel_case_types,
@@ -12,9 +11,7 @@
     dead_code,
     unused_parens
 )]
-#[cfg(target_os = "windows")]
 mod pcan_basic;
-#[cfg(target_os = "windows")]
 mod plin;
 mod isotp;
 mod worker;

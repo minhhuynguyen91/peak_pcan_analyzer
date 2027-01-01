@@ -992,7 +992,9 @@ fn render_main_row(
     // Toggle inspection on click; ctrl+click groups two messages for Δt
     let row_resp = row.response();
     if row_resp.clicked() {
-        let is_ctrl = row_resp.ctx.input(|i| i.modifiers.ctrl);
+        let is_ctrl = row_resp
+            .ctx
+            .input(|i| i.modifiers.command || i.modifiers.ctrl);
         *focused_row = Some(frame_idx);
 
         if is_ctrl {

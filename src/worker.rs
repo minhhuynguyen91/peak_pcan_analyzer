@@ -201,11 +201,7 @@ pub fn spawn_can_worker(cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>, stats: A
             .build()
             .expect("Failed to build Tokio runtime");
 
-        #[cfg(target_os = "windows")]
-        rt.block_on(windows_pcan::pcan_basic_worker_loop(cmd_rx, stats));
-
-        #[cfg(not(target_os = "windows"))]
-        rt.block_on(unix_automotive::automotive_worker_loop(cmd_rx, stats));
+        rt.block_on(pcan_backend::pcan_basic_worker_loop(cmd_rx, stats));
     });
 }
 
@@ -360,10 +356,9 @@ fn apply_dtc_information_response(
 }
 
 // =========================================================================
-// 1. WINDOWS BACKEND: PEAK PCANBasic.dll + Inline CAN Error Rows + UDS
+// LIVE HARDWARE BACKEND: dynamically loaded PEAK PCAN-Basic + platform-aware LIN
 // =========================================================================
-#[cfg(target_os = "windows")]
-mod windows_pcan {
+mod pcan_backend {
     use std::sync::{atomic::Ordering, Arc};
     use std::time::{Duration, Instant};
 
@@ -624,27 +619,38 @@ mod windows_pcan {
                     }
 
                     stats.reset_counters();
+                    let mut startup_errors: Vec<String> = Vec::new();
 
                     if can1_enabled && can1_protocol == ChannelProtocol::Can {
                         match pcan::InitializeFD(CH1_HANDLE, BITRATE_500K_2M) {
                             Ok(()) => ch1_open = true,
-                            Err(status) => {
-                                stats.set_error(Some(format!(
-                                "PCAN_USBBUS1 init failed (error 0x{:X}). Verify PEAK driver & PCANBasic.dll.",
-                                status
-                                )));
+                            Err(error) => {
+                                startup_errors.push(channel_init_error(
+                                    "Channel A (PCAN_USBBUS1)",
+                                    &error,
+                                ));
                             }
                         }
                     }
 
                     if can2_enabled && can2_protocol == ChannelProtocol::Can {
-                        match pcan::InitializeFD(CH2_HANDLE, BITRATE_500K_2M) {
-                            Ok(()) => ch2_open = true,
-                            Err(status) => {
-                                stats.set_error(Some(format!(
-                                    "PCAN_USBBUS2 init failed (error 0x{:X}).",
-                                    status
-                                )));
+                        #[cfg(target_os = "macos")]
+                        {
+                            startup_errors.push(
+                                "Channel B is not available on macOS. Only Channel A CAN/CAN FD is supported for live capture; disable Channel B or use Channel A. See README.md for platform notes."
+                                    .to_string(),
+                            );
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            match pcan::InitializeFD(CH2_HANDLE, BITRATE_500K_2M) {
+                                Ok(()) => ch2_open = true,
+                                Err(error) => {
+                                    startup_errors.push(channel_init_error(
+                                        "Channel B (PCAN_USBBUS2)",
+                                        &error,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -673,7 +679,7 @@ mod windows_pcan {
                     {
                         match LinManager::new() {
                             Ok(manager) => lin_manager = Some(manager),
-                            Err(error) => stats.set_error(Some(error)),
+                            Err(error) => startup_errors.push(error.to_string()),
                         }
                     }
 
@@ -681,15 +687,19 @@ mod windows_pcan {
                         if can1_enabled && can1_protocol == ChannelProtocol::Lin {
                             match manager.connect_channel(1, lin1_bitrate) {
                                 Ok(hardware) => lin1_hardware = Some(hardware),
-                                Err(error) => stats.set_error(Some(error)),
+                                Err(error) => startup_errors.push(error.to_string()),
                             }
                         }
                         if can2_enabled && can2_protocol == ChannelProtocol::Lin {
                             match manager.connect_channel(2, lin2_bitrate) {
                                 Ok(hardware) => lin2_hardware = Some(hardware),
-                                Err(error) => stats.set_error(Some(error)),
+                                Err(error) => startup_errors.push(error.to_string()),
                             }
                         }
+                    }
+
+                    if !startup_errors.is_empty() {
+                        stats.report_error(startup_errors.join(" | "));
                     }
 
                     if ch1_open || ch2_open || lin1_hardware.is_some() || lin2_hardware.is_some() {
@@ -713,16 +723,32 @@ mod windows_pcan {
         }
     }
 
+    fn channel_init_error(channel_label: &str, error: &pcan::PcanError) -> String {
+        match error {
+            pcan::PcanError::DriverNotInstalled(message) => {
+                format!("Could not open {channel_label}: {message}")
+            }
+            pcan::PcanError::MissingSymbol(message) => {
+                format!("Could not use {channel_label}: {message}")
+            }
+            pcan::PcanError::Status(status) => {
+                format!(
+                    "{channel_label} init failed (error 0x{status:X}). Verify the PEAK driver is installed and the PCAN-USB Pro FD is connected."
+                )
+            }
+        }
+    }
+
 fn report_channel_not_can(channel: u8, stats: &SharedStats) {
-    stats.set_error(Some(format!(
+    stats.report_error(format!(
         "Channel {channel} is not active in CAN mode; CAN transmission is unavailable."
-    )));
+    ));
 }
 
 fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
-    stats.set_error(Some(format!(
+    stats.report_error(format!(
         "Channel {channel} is not active in LIN mode; LIN transmission is unavailable."
-    )));
+    ));
 }
 
     fn poll_lin_channels(
@@ -736,7 +762,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(error) => {
-                    stats.set_error(Some(error));
+                    stats.report_error(error.to_string());
                     break;
                 }
             };
@@ -801,7 +827,7 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                 data: payload.clone(),
                 channel,
             }) {
-                stats.set_error(Some(error));
+                stats.report_error(error.to_string());
             }
 
             if channel == 1 {
@@ -919,8 +945,17 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
                     }
                 }
             }
-            Err(status) => {
-                let (ecc, code, pos) = decode_pcan_error(status);
+            Err(error) => {
+                let status = error.status().unwrap_or(0);
+                let (ecc, code, pos) = if error.status().is_some() {
+                    decode_pcan_error(status)
+                } else {
+                    (
+                        "11000000xxxxx".to_string(),
+                        format!("TX / Driver Error ({error})"),
+                        "68".to_string(),
+                    )
+                };
                 stats.push_trace(TraceFrame::new_error(
                     stats.elapsed_sec(),
                     channel,
@@ -1001,708 +1036,249 @@ fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
         }
     }
 }
-// =========================================================================
-// 2. MACOS / LINUX BACKEND: Uses automotive crate + Inline Errors + UDS
-// =========================================================================
-#[cfg(not(target_os = "windows"))]
-mod unix_automotive {
-    use super::{collect_due_dtc_cyclic, collect_due_tester_present, handle_rx_uds_check, record_uds_request};
-    use crate::filter::{CanErrorDetail, TraceFrame};
-    use crate::isotp::{build_isotp_tx_frames, IsoTpReassembler};
-    use crate::state::CanMessage;
-    use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
-    use crate::tx_generator::fault::OutboundCanFrame;
-    use automotive::{
-        adapters::get_adapter,
-        can::{AsyncCanAdapter, Frame, Identifier},
-    };
-    use std::sync::{atomic::Ordering, Arc};
-    use std::time::{Duration, Instant};
-    use tokio::sync::mpsc;
-    pub async fn automotive_worker_loop(
-        mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
-        stats: Arc<SharedStats>,
-    ) {
-        let mut active_adapter: Option<AsyncCanAdapter> = None;
-        let mut active_channels = [false, false];
-        let mut isotp = IsoTpReassembler::default();
-        let mut tester_present_schedules = [None, None];
-        let mut dtc_cyclic_schedules = [None, None];
-        loop {
-            if let Some(adapter) = active_adapter.as_mut() {
-                let due_frames = stats
-                    .tx_list
-                    .lock()
-                    .map(|mut g| g.collect_due_cyclic(Instant::now()))
-                    .unwrap_or_default();
-                for (ch, id, is_ext, is_fd, data) in due_frames {
-                    let plan = stats.plan_outbound_tx(
-                        OutboundCanFrame::new(ch, id, is_ext, is_fd, data).with_brs(true),
-                        active_channels,
-                    );
-                    for tx in plan.frames {
-                        if !active_channels[(tx.channel.clamp(1, 2) - 1) as usize] {
-                            continue;
-                        }
-                        send_unix_frame_tagged(
-                            adapter,
-                            tx.channel,
-                            tx.can_id,
-                            tx.is_extended,
-                            tx.is_fd,
-                            tx.brs,
-                            &tx.data,
-                            &stats,
-                            plan.fault_tagged,
-                        )
-                        .await;
-                    }
-                }
 
-                let due_lin = stats
-                    .lin_list
-                    .lock()
-                    .map(|mut g| g.collect_due_cyclic(Instant::now()))
-                    .unwrap_or_default();
-                for (ch, id, data) in due_lin {
-                    stats.push_trace(TraceFrame::new_lin_frame(
-                        stats.elapsed_sec(),
-                        ch,
-                        u32::from(id),
-                        data,
-                    ));
-                    if ch == 1 {
-                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                let tester_present_requests = collect_due_tester_present(
-                    &stats,
-                    active_channels,
-                    &mut tester_present_schedules,
-                    Instant::now(),
-                );
-                for request in tester_present_requests {
-                    record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
-                    for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
-                        send_unix_frame(
-                            adapter,
-                            request.channel,
-                            request.can_id,
-                            request.is_extended,
-                            request.is_fd,
-                            request.transport.brs,
-                            &frame,
-                            &stats,
-                        )
-                        .await;
-                    }
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isotp::IsoTpReassembler;
+    use crate::state::{DtcCyclicConfig, TesterPresentConfig, TesterPresentSubfunction, UdsAddressing};
 
-                let dtc_cyclic_requests = collect_due_dtc_cyclic(
-                    &stats,
-                    active_channels,
-                    &mut dtc_cyclic_schedules,
-                    Instant::now(),
-                );
-                for request in dtc_cyclic_requests {
-                    record_uds_request(&stats, request.channel, request.can_id, &request.pdu);
-                    for frame in build_isotp_tx_frames(&request.pdu, &request.transport) {
-                        send_unix_frame(
-                            adapter,
-                            request.channel,
-                            request.can_id,
-                            request.is_extended,
-                            request.is_fd,
-                            request.transport.brs,
-                            &frame,
-                            &stats,
-                        )
-                        .await;
-                    }
-                }
-
-                tokio::select! {
-                    Some(cmd) = cmd_rx.recv() => {
-                        match cmd {
-                            WorkerCommand::StopMeasurement => {
-                                active_adapter = None;
-                                active_channels = [false, false];
-                                tester_present_schedules = [None, None];
-                                dtc_cyclic_schedules = [None, None];
-                                stats.is_running.store(false, Ordering::Relaxed);
-                            }
-                            WorkerCommand::SendTestFrame { channel } => {
-                                let raw_id = if channel == 1 { 0x101 } else { 0x102 };
-                                let payload = [channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-                                send_unix_frame(adapter, channel, raw_id, false, true, true, &payload, &stats).await;
-                            }
-                            WorkerCommand::SendCustomFrame { channel, id, is_extended, is_fd, brs, data } => {
-                                let plan = stats.plan_outbound_tx(
-                                    OutboundCanFrame::new(channel, id, is_extended, is_fd, data)
-                                        .with_brs(brs),
-                                    active_channels,
-                                );
-                                for tx in plan.frames {
-                                    if !active_channels[(tx.channel.clamp(1, 2) - 1) as usize] {
-                                        continue;
-                                    }
-                                    send_unix_frame_tagged(
-                                        adapter,
-                                        tx.channel,
-                                        tx.can_id,
-                                        tx.is_extended,
-                                        tx.is_fd,
-                                        tx.brs,
-                                        &tx.data,
-                                        &stats,
-                                        plan.fault_tagged,
-                                    )
-                                    .await;
-                                }
-                            }
-                            WorkerCommand::SendUdsRequest { channel, req_id, is_extended, is_fd, brs, pdu, transport } => {
-                                record_uds_request(&stats, channel, req_id, &pdu);
-                                for seg in build_isotp_tx_frames(&pdu, &transport) {
-                                    send_unix_frame(adapter, channel, req_id, is_extended, is_fd, brs, &seg, &stats).await;
-                                }
-                            }
-                            WorkerCommand::SendLinFrame {
-                                channel,
-                                frame_id,
-                                length,
-                                checksum_type: _,
-                                data,
-                            } => {
-                                if stats.is_running.load(Ordering::Relaxed)
-                                    && (channel == 1 || channel == 2)
-                                {
-                                    let frame_id = frame_id & 0x3F;
-                                    let payload: Vec<u8> = data
-                                        .into_iter()
-                                        .take(length.min(8) as usize)
-                                        .collect();
-                                    stats.push_trace(TraceFrame::new_lin_frame(
-                                        stats.elapsed_sec(),
-                                        channel,
-                                        u32::from(frame_id),
-                                        payload.clone(),
-                                    ));
-                                    if channel == 1 {
-                                        stats.can1_tx.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        stats.can2_tx.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    report_channel_not_lin(channel, &stats);
-                                }
-                            }
-                            WorkerCommand::StartMeasurement { .. } => {}
-                        }
-                    }
-                    frames = adapter.recv_for(Duration::from_millis(5)) => {
-                        if !frames.is_empty() {
-                            stats.can1_rx.fetch_add(frames.len() as u64, Ordering::Relaxed);
-                            let ts = stats.elapsed_sec();
-                            for frame in frames {
-                                if let Some(ident) = frame.id() {
-                                    let (id, is_extended) = match ident {
-                                        Identifier::Standard(std_id) => (std_id.as_raw() as u32, false),
-                                        Identifier::Extended(ext_id) => (ext_id.as_raw(), true),
-                                    };
-                                    let payload = frame.data().to_vec();
-                                    let payload_len = payload.len();
-                                    let is_fd = frame.is_fd();
-                                    if let Err(error) = stats.publish_script_message(CanMessage {
-                                        id,
-                                        dlc: payload.len(),
-                                        data: payload.clone(),
-                                        channel: 1,
-                                    }) {
-                                        stats.set_error(Some(error));
-                                    }
-                                    if let Some((fc_ch, fc_id, fc_ext, fc_fd, fc_data)) =
-                                    handle_rx_uds_check(1, id, &payload, &mut isotp, &stats)
-                                    {
-                                        send_unix_frame(adapter, fc_ch, fc_id, fc_ext, fc_fd, true, &fc_data, &stats).await;
-                                    }
-                                    stats.push_trace(TraceFrame::new_can_frame(
-                                    ts,
-                                    1,
-                                    id,
-                                    is_extended,
-                                    is_fd,
-                                    true,
-                                    payload,
-                                    ));
-                                    let ts_us = (ts * 1_000_000.0) as u64;
-                                    let brs = match frame.content() {
-                                        automotive::can::FrameContent::Fd { brs, .. } => *brs,
-                                        _ => false,
-                                    };
-                                    if let Ok(mut bs) = stats.bus_stats.lock() {
-                                        if let Some(ch) = bs.channel_mut(0) {
-                                            ch.record_frame(
-                                                id,
-                                                is_extended,
-                                                is_fd,
-                                                brs,
-                                                payload_len,
-                                                ts_us,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Some(cmd) = cmd_rx.recv().await {
-                if let WorkerCommand::StartMeasurement {
-                    can1_enabled,
-                    can2_enabled,
-                    can1_protocol,
-                    can2_protocol,
-                    lin1_bitrate,
-                    lin2_bitrate,
-                    can1_arb_bitrate,
-                    can1_data_bitrate,
-                    can2_arb_bitrate,
-                    can2_data_bitrate,
-                } = cmd
-                {
-                    if !can1_enabled && !can2_enabled {
-                        continue;
-                    }
-                    if (can1_enabled && can1_protocol == ChannelProtocol::Lin)
-                        || (can2_enabled && can2_protocol == ChannelProtocol::Lin)
-                    {
-                        let requested_lin_channels = [
-                            (
-                                can1_enabled && can1_protocol == ChannelProtocol::Lin,
-                                1,
-                                lin1_bitrate,
-                            ),
-                            (
-                                can2_enabled && can2_protocol == ChannelProtocol::Lin,
-                                2,
-                                lin2_bitrate,
-                            ),
-                        ]
-                        .into_iter()
-                        .filter(|(enabled, _, _)| *enabled)
-                        .map(|(_, channel, bitrate)| format!("Ch {channel}: {bitrate} bit/s"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                        stats.set_error(Some(
-                            format!(
-                                "LIN capture ({requested_lin_channels}) is available only on Windows with the PEAK LIN driver and PLinApi.dll."
-                            ),
-                        ));
-                        continue;
-                    }
-                    match get_adapter() {
-                        Ok(adapter) => {
-                            stats.reset_counters();
-                            stats.reset_env_vars_on_restart();
-                            stats.is_running.store(true, Ordering::Relaxed);
-                            active_channels = [can1_enabled, can2_enabled];
-                            tester_present_schedules = [None, None];
-                            active_adapter = Some(adapter);
-                            stats.bus_stats.lock().unwrap().reset_all();
-                            if can1_enabled && can1_protocol == ChannelProtocol::Can {
-                                stats
-                                    .bus_stats
-                                    .lock()
-                                    .unwrap()
-                                    .channel_mut(0)
-                                    .unwrap()
-                                    .set_bitrates(can1_arb_bitrate, can1_data_bitrate);
-                            }
-                            if can2_enabled && can2_protocol == ChannelProtocol::Can {
-                                stats
-                                    .bus_stats
-                                    .lock()
-                                    .unwrap()
-                                    .channel_mut(1)
-                                    .unwrap()
-                                    .set_bitrates(can2_arb_bitrate, can2_data_bitrate);
-                            }
-                        }
-                        Err(err) => {
-                            stats.set_error(Some(format!(
-                                "Could not open PCAN-USB Pro FD ({err:?}). Verify USB connection."
-                            )));
-                        }
-                    }
-                }
-            } else {
-                break;
-            }
+    #[test]
+    fn tester_present_waits_for_interval_and_uses_configured_target_and_payload() {
+        let stats = SharedStats::default();
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            let channel = diagnostics.channel_state_mut(1).unwrap();
+            channel.tester_present = TesterPresentConfig {
+                enabled: true,
+                interval_ms: 2_000,
+                ..Default::default()
+            };
         }
-    }
-fn report_channel_not_lin(channel: u8, stats: &SharedStats) {
-        stats.set_error(Some(format!(
-            "Channel {channel} is not active in LIN mode; LIN transmission is unavailable."
-        )));
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_unix_frame(
-        adapter: &mut AsyncCanAdapter,
-        channel: u8,
-        raw_id: u32,
-        is_extended: bool,
-        is_fd: bool,
-        brs: bool,
-        payload: &[u8],
-        stats: &SharedStats,
-    ) {
-        send_unix_frame_tagged(
-            adapter,
-            channel,
-            raw_id,
-            is_extended,
-            is_fd,
-            brs,
-            payload,
-            stats,
-            false,
+        let start = Instant::now();
+        let mut schedules = [None, None];
+        assert!(
+            collect_due_tester_present(&stats, [true, false], &mut schedules, start).is_empty()
+        );
+        assert!(collect_due_tester_present(
+            &stats,
+            [true, false],
+            &mut schedules,
+            start + Duration::from_millis(1_999)
         )
-        .await;
+        .is_empty());
+
+        let due = collect_due_tester_present(
+            &stats,
+            [true, false],
+            &mut schedules,
+            start + Duration::from_secs(2),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].channel, 1);
+        assert_eq!(due[0].can_id, 0x7E0);
+        assert_eq!(due[0].pdu, [0x3E, 0x00]);
+
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            let channel = diagnostics.channel_state_mut(1).unwrap();
+            channel.transport.func_can_id = 0x7DF;
+            channel.tester_present.addressing = UdsAddressing::Functional;
+            channel.tester_present.subfunction =
+                TesterPresentSubfunction::SuppressPositiveResponse;
+        }
+        let changed_at = start + Duration::from_secs(2);
+        assert!(
+            collect_due_tester_present(&stats, [true, false], &mut schedules, changed_at)
+                .is_empty()
+        );
+        let due = collect_due_tester_present(
+            &stats,
+            [true, false],
+            &mut schedules,
+            changed_at + Duration::from_secs(2),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].can_id, 0x7DF);
+        assert_eq!(due[0].pdu, [0x3E, 0x80]);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_unix_frame_tagged(
-        adapter: &mut AsyncCanAdapter,
-        channel: u8,
-        raw_id: u32,
-        is_extended: bool,
-        is_fd: bool,
-        brs: bool,
-        payload: &[u8],
-        stats: &SharedStats,
-        fault_tagged: bool,
-    ) {
-        let ident = if is_extended {
-            Identifier::extended(raw_id)
-        } else {
-            Identifier::standard(raw_id)
-        };
-        let Ok(id) = ident else { return };
-        let Ok(frame) = Frame::builder(id).fd(is_fd).brs(brs).data(payload).build() else {
-            return;
-        };
-        match adapter.send(&frame).await {
-            Ok(()) => {
-                if channel == 1 {
-                    stats.can1_tx.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    stats.can2_tx.fetch_add(1, Ordering::Relaxed);
-                }
-                stats.push_trace(
-                    TraceFrame::new_can_frame(
-                        stats.elapsed_sec(),
-                        channel,
-                        raw_id,
-                        is_extended,
-                        is_fd,
-                        false,
-                        payload.to_vec(),
-                    )
-                    .with_fault_tag(fault_tagged),
-                );
-                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
-                if let Ok(mut bs) = stats.bus_stats.lock() {
-                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
-                        ch.record_frame(
-                            raw_id,
-                            is_extended,
-                            is_fd,
-                            brs,
-                            payload.len(),
-                            ts_us,
-                            false,
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                stats.push_trace(TraceFrame::new_error(
-                    stats.elapsed_sec(),
-                    channel,
-                    false,
-                    CanErrorDetail {
-                        ecc: "11000000xxxxx".to_string(),
-                        code: format!("Bit / ACK Error ({err:?})"),
-                        position: "68".to_string(),
-                        related_id: Some(raw_id),
-                        related_dlc: Some(payload.len()),
-                        related_data: Some(payload.to_vec()),
-                    },
-                ));
-                let ts_us = (stats.elapsed_sec() * 1_000_000.0) as u64;
-                if let Ok(mut bs) = stats.bus_stats.lock() {
-                    if let Some(ch) = bs.channel_mut((channel as usize).saturating_sub(1)) {
-                        ch.record_frame(
-                            raw_id,
-                            is_extended,
-                            is_fd,
-                            brs,
-                            payload.len(),
-                            ts_us,
-                            true,
-                        );
-                    }
-                }
-            }
+    #[test]
+    fn tester_present_is_not_scheduled_when_disabled_or_channel_is_inactive() {
+        let stats = SharedStats::default();
+        let mut schedules = [None, None];
+        let now = Instant::now();
+        assert!(
+            collect_due_tester_present(&stats, [true, false], &mut schedules, now).is_empty()
+        );
+
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            diagnostics
+                .channel_state_mut(1)
+                .unwrap()
+                .tester_present
+                .enabled = true;
         }
+        assert!(
+            collect_due_tester_present(&stats, [false, false], &mut schedules, now).is_empty()
+        );
+        assert!(schedules[0].is_none());
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::state::{DtcCyclicConfig, TesterPresentConfig, TesterPresentSubfunction, UdsAddressing};
-
-        #[test]
-        fn tester_present_waits_for_interval_and_uses_configured_target_and_payload() {
-            let stats = SharedStats::default();
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                let channel = diagnostics.channel_state_mut(1).unwrap();
-                channel.tester_present = TesterPresentConfig {
-                    enabled: true,
-                    interval_ms: 2_000,
-                    ..Default::default()
-                };
-            }
-
-            let start = Instant::now();
-            let mut schedules = [None, None];
-            assert!(
-                collect_due_tester_present(&stats, [true, false], &mut schedules, start).is_empty()
-            );
-            assert!(collect_due_tester_present(
-                &stats,
-                [true, false],
-                &mut schedules,
-                start + Duration::from_millis(1_999)
-            )
-            .is_empty());
-
-            let due = collect_due_tester_present(
-                &stats,
-                [true, false],
-                &mut schedules,
-                start + Duration::from_secs(2),
-            );
-            assert_eq!(due.len(), 1);
-            assert_eq!(due[0].channel, 1);
-            assert_eq!(due[0].can_id, 0x7E0);
-            assert_eq!(due[0].pdu, [0x3E, 0x00]);
-
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                let channel = diagnostics.channel_state_mut(1).unwrap();
-                channel.transport.func_can_id = 0x7DF;
-                channel.tester_present.addressing = UdsAddressing::Functional;
-                channel.tester_present.subfunction =
-                    TesterPresentSubfunction::SuppressPositiveResponse;
-            }
-            let changed_at = start + Duration::from_secs(2);
-            assert!(
-                collect_due_tester_present(&stats, [true, false], &mut schedules, changed_at)
-                    .is_empty()
-            );
-            let due = collect_due_tester_present(
-                &stats,
-                [true, false],
-                &mut schedules,
-                changed_at + Duration::from_secs(2),
-            );
-            assert_eq!(due.len(), 1);
-            assert_eq!(due[0].can_id, 0x7DF);
-            assert_eq!(due[0].pdu, [0x3E, 0x80]);
+    #[test]
+    fn uds_59_response_populates_per_channel_dtc_state() {
+        let stats = SharedStats::default();
+        {
+            let mut diag = stats.diagnostics.lock().unwrap();
+            let channel = diag.channel_state_mut(1).unwrap();
+            channel.resp_id = 0x7E8;
         }
+        let mut isotp = IsoTpReassembler::default();
+        let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+        let mut frame = vec![0x07];
+        frame.extend_from_slice(&pdu);
+        let _ = super::handle_rx_uds_check(1, 0x7E8, &frame, &mut isotp, &stats);
 
-        #[test]
-        fn tester_present_is_not_scheduled_when_disabled_or_channel_is_inactive() {
-            let stats = SharedStats::default();
-            let mut schedules = [None, None];
-            let now = Instant::now();
-            assert!(
-                collect_due_tester_present(&stats, [true, false], &mut schedules, now).is_empty()
-            );
+        let diag = stats.diagnostics.lock().unwrap();
+        let state = diag.channel_state(1).unwrap();
+        assert_eq!(state.dtc_state.availability_mask, Some(0xFF));
+        assert_eq!(state.dtc_state.dtcs.len(), 1);
+        assert_eq!(state.dtc_state.dtcs[0].raw_code, 0x012313);
+        assert_eq!(state.dtc_state.dtcs[0].formatted_code, "P0123-13");
+        assert_eq!(state.dtc_state.dtcs[0].ftb_description, "Circuit Open");
+        assert!(state.dtc_state.dtcs[0].status.test_failed());
+        assert!(state.dtc_state.dtcs[0].status.confirmed_dtc());
+        assert!(!state.dtc_state.dtcs[0].status.pending_dtc());
+        assert!(state.dtc_state.dtcs[0].cdd_description.is_none());
+        assert!(state.dtc_state.last_updated.is_some());
+    }
 
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                diagnostics
-                    .channel_state_mut(1)
-                    .unwrap()
-                    .tester_present
-                    .enabled = true;
-            }
-            assert!(
-                collect_due_tester_present(&stats, [false, false], &mut schedules, now).is_empty()
-            );
-            assert!(schedules[0].is_none());
+    #[test]
+    fn uds_54_response_clears_dtc_state() {
+        let stats = SharedStats::default();
+        {
+            let mut diag = stats.diagnostics.lock().unwrap();
+            let channel = diag.channel_state_mut(1).unwrap();
+            channel.resp_id = 0x7E8;
         }
-
-        #[test]
-        fn uds_59_response_populates_per_channel_dtc_state() {
-            let stats = SharedStats::default();
-            {
-                let mut diag = stats.diagnostics.lock().unwrap();
-                let channel = diag.channel_state_mut(1).unwrap();
-                channel.resp_id = 0x7E8;
-            }
-            let mut isotp = IsoTpReassembler::default();
-            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
-            let mut frame = vec![0x07];
-            frame.extend_from_slice(&pdu);
-            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &frame, &mut isotp, &stats);
-
+        let mut isotp = IsoTpReassembler::default();
+        let present = [
+            0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09, 0x00, 0x10, 0x05, 0x04,
+        ];
+        let mut present_frame = vec![0x07];
+        present_frame.extend_from_slice(&present);
+        let _ = super::handle_rx_uds_check(1, 0x7E8, &present_frame, &mut isotp, &stats);
+        {
             let diag = stats.diagnostics.lock().unwrap();
-            let state = diag.channel_state(1).unwrap();
-            assert_eq!(state.dtc_state.availability_mask, Some(0xFF));
-            assert_eq!(state.dtc_state.dtcs.len(), 1);
-            assert_eq!(state.dtc_state.dtcs[0].raw_code, 0x012313);
-            assert_eq!(state.dtc_state.dtcs[0].formatted_code, "P0123-13");
-            assert_eq!(state.dtc_state.dtcs[0].ftb_description, "Circuit Open");
-            assert!(state.dtc_state.dtcs[0].status.test_failed());
-            assert!(state.dtc_state.dtcs[0].status.confirmed_dtc());
-            assert!(!state.dtc_state.dtcs[0].status.pending_dtc());
-            assert!(state.dtc_state.dtcs[0].cdd_description.is_none());
-            assert!(state.dtc_state.last_updated.is_some());
+            assert!(!diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+        }
+        let cleared = [0x54, 0xFF, 0xFF, 0xFF];
+        let mut cleared_frame = vec![0x04];
+        cleared_frame.extend_from_slice(&cleared);
+        let _ = super::handle_rx_uds_check(1, 0x7E8, &cleared_frame, &mut isotp, &stats);
+
+        let diag = stats.diagnostics.lock().unwrap();
+        let state = diag.channel_state(1).unwrap();
+        assert!(state.dtc_state.dtcs.is_empty());
+        assert!(state.dtc_state.last_updated.is_some());
+    }
+
+    #[test]
+    fn uds_response_on_wrong_response_id_is_ignored() {
+        let stats = SharedStats::default();
+        let mut isotp = IsoTpReassembler::default();
+        let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
+        let mut frame = vec![0x07];
+        frame.extend_from_slice(&pdu);
+        let _ = super::handle_rx_uds_check(1, 0x7E9, &frame, &mut isotp, &stats);
+
+        let diag = stats.diagnostics.lock().unwrap();
+        assert!(diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+    }
+
+    #[test]
+    fn cyclic_dtc_collector_fires_after_interval_and_uses_channel_transport() {
+        let stats = SharedStats::default();
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            let channel = diagnostics.channel_state_mut(1).unwrap();
+            channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
+                enabled: true,
+                interval_ms: 500,
+            };
         }
 
-        #[test]
-        fn uds_54_response_clears_dtc_state() {
-            let stats = SharedStats::default();
-            {
-                let mut diag = stats.diagnostics.lock().unwrap();
-                let channel = diag.channel_state_mut(1).unwrap();
-                channel.resp_id = 0x7E8;
-            }
-            let mut isotp = IsoTpReassembler::default();
-            let present = [
-                0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09, 0x00, 0x10, 0x05, 0x04,
-            ];
-            let mut present_frame = vec![0x07];
-            present_frame.extend_from_slice(&present);
-            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &present_frame, &mut isotp, &stats);
-            {
-                let diag = stats.diagnostics.lock().unwrap();
-                assert!(!diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
-            }
-            let cleared = [0x54, 0xFF, 0xFF, 0xFF];
-            let mut cleared_frame = vec![0x04];
-            cleared_frame.extend_from_slice(&cleared);
-            let _ = super::super::handle_rx_uds_check(1, 0x7E8, &cleared_frame, &mut isotp, &stats);
+        let start = Instant::now();
+        let mut schedules = [None, None];
+        assert!(
+            collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, start).is_empty()
+        );
+        let due = collect_due_dtc_cyclic(
+            &stats,
+            [true, false],
+            &mut schedules,
+            start + Duration::from_millis(500),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].channel, 1);
+        assert_eq!(due[0].pdu, [0x19, 0x02, 0xFF]);
+        assert_eq!(due[0].can_id, 0x7E0);
+    }
 
-            let diag = stats.diagnostics.lock().unwrap();
-            let state = diag.channel_state(1).unwrap();
-            assert!(state.dtc_state.dtcs.is_empty());
-            assert!(state.dtc_state.last_updated.is_some());
+    #[test]
+    fn cyclic_dtc_collector_respects_functional_addressing() {
+        let stats = SharedStats::default();
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            let channel = diagnostics.channel_state_mut(1).unwrap();
+            channel.uds_addressing = UdsAddressing::Functional;
+            channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
+                enabled: true,
+                interval_ms: 100,
+            };
         }
 
-        #[test]
-        fn uds_response_on_wrong_response_id_is_ignored() {
-            let stats = SharedStats::default();
-            let mut isotp = IsoTpReassembler::default();
-            let pdu = [0x59, 0x02, 0xFF, 0x01, 0x23, 0x13, 0x09];
-            let mut frame = vec![0x07];
-            frame.extend_from_slice(&pdu);
-            let _ = super::super::handle_rx_uds_check(1, 0x7E9, &frame, &mut isotp, &stats);
+        let start = Instant::now();
+        let mut schedules = [None, None];
+        let _ = collect_due_dtc_cyclic(
+            &stats,
+            [true, false],
+            &mut schedules,
+            start,
+        );
+        let due = collect_due_dtc_cyclic(
+            &stats,
+            [true, false],
+            &mut schedules,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].can_id, 0x7DF);
+    }
 
-            let diag = stats.diagnostics.lock().unwrap();
-            assert!(diag.channel_state(1).unwrap().dtc_state.dtcs.is_empty());
+    #[test]
+    fn cyclic_dtc_collector_skips_when_disabled_or_channel_inactive() {
+        let stats = SharedStats::default();
+        let mut schedules = [None, None];
+        let now = Instant::now();
+        assert!(
+            collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, now).is_empty()
+        );
+
+        {
+            let mut diagnostics = stats.diagnostics.lock().unwrap();
+            diagnostics
+                .channel_state_mut(1)
+                .unwrap()
+                .dtc_state
+                .dtc_cyclic
+                .enabled = true;
         }
-
-        #[test]
-        fn cyclic_dtc_collector_fires_after_interval_and_uses_channel_transport() {
-            let stats = SharedStats::default();
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                let channel = diagnostics.channel_state_mut(1).unwrap();
-                channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
-                    enabled: true,
-                    interval_ms: 500,
-                };
-            }
-
-            let start = Instant::now();
-            let mut schedules = [None, None];
-            assert!(
-                collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, start).is_empty()
-            );
-            let due = collect_due_dtc_cyclic(
-                &stats,
-                [true, false],
-                &mut schedules,
-                start + Duration::from_millis(500),
-            );
-            assert_eq!(due.len(), 1);
-            assert_eq!(due[0].channel, 1);
-            assert_eq!(due[0].pdu, [0x19, 0x02, 0xFF]);
-            assert_eq!(due[0].can_id, 0x7E0);
-        }
-
-        #[test]
-        fn cyclic_dtc_collector_respects_functional_addressing() {
-            let stats = SharedStats::default();
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                let channel = diagnostics.channel_state_mut(1).unwrap();
-                channel.uds_addressing = UdsAddressing::Functional;
-                channel.dtc_state.dtc_cyclic = DtcCyclicConfig {
-                    enabled: true,
-                    interval_ms: 100,
-                };
-            }
-
-            let start = Instant::now();
-            let mut schedules = [None, None];
-            let _ = collect_due_dtc_cyclic(
-                &stats,
-                [true, false],
-                &mut schedules,
-                start,
-            );
-            let due = collect_due_dtc_cyclic(
-                &stats,
-                [true, false],
-                &mut schedules,
-                start + Duration::from_millis(100),
-            );
-            assert_eq!(due.len(), 1);
-            assert_eq!(due[0].can_id, 0x7DF);
-        }
-
-        #[test]
-        fn cyclic_dtc_collector_skips_when_disabled_or_channel_inactive() {
-            let stats = SharedStats::default();
-            let mut schedules = [None, None];
-            let now = Instant::now();
-            assert!(
-                collect_due_dtc_cyclic(&stats, [true, false], &mut schedules, now).is_empty()
-            );
-
-            {
-                let mut diagnostics = stats.diagnostics.lock().unwrap();
-                diagnostics
-                    .channel_state_mut(1)
-                    .unwrap()
-                    .dtc_state
-                    .dtc_cyclic
-                    .enabled = true;
-            }
-            assert!(
-                collect_due_dtc_cyclic(&stats, [false, false], &mut schedules, now).is_empty()
-            );
-            assert!(schedules[0].is_none());
-        }
+        assert!(
+            collect_due_dtc_cyclic(&stats, [false, false], &mut schedules, now).is_empty()
+        );
+        assert!(schedules[0].is_none());
     }
 }
