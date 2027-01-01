@@ -58,16 +58,20 @@ In Design Mode the toolbar also shows:
 - **Grid** / **Snap** / **Smart Snaps** — grid spacing; snap moves/resizes to
   the grid; and smart snap to widget edges, widget centers, canvas bounds, and
   guide lines (pink alignment indicators show the active snap).
-- **Canvas** — resize the nominal panel canvas with the W/H fields or choose a
-  preset (**800×480**, **1024×600**, **1280×800**). The nominal panel bounds are
-  outlined on the design canvas and saved/exported with the panel.
+- **Canvas** — resize the nominal panel canvas with the W/H fields, choose a
+  preset (**800×480**, **1024×600**, **1280×800**), or drag the handle on the
+  canvas's right edge (width), bottom edge (height), or bottom-right corner
+  (both), just like resizing a window. The nominal panel bounds are outlined on
+  the design canvas and saved/exported with the panel.
 - **Zoom** — **−** / percentage / **+** / **Fit** controls (25%–300%). In Design
   Mode, **Cmd/Ctrl + mouse wheel** zooms around the pointer.
 - **Rulers** / **Guides** / **Minimap** — toggle the screen-space rulers,
   draggable guide lines, and bottom-right canvas overview.
-- **Diagnostics** — toggles a small overlay showing FPS, frame time, estimated
-  UI work per frame, widget totals (drawn/culled), and the number of widgets
-  whose live value changed on the latest snapshot rebuild.
+- **Diagnostics** — toggles a separate, draggable diagnostics window (or a
+  movable floating window on backends without multi-viewport support) showing
+  FPS, frame time, estimated UI work per frame, widget totals (drawn/culled),
+  and the number of widgets whose live value changed on the latest snapshot
+  rebuild. Move it anywhere on the desktop so it does not cover panel controls.
 - **Export Panel** — writes a self-contained `.panel.json` file (see
   [Panel export format](#panel-export-format)) and clears the panel's unsaved
   state.
