@@ -2023,6 +2023,41 @@ fn render_inspector_panel(
     }
 }
 
+/// Render the content of the panel diagnostics window. The diagnostics live in
+/// their own draggable OS viewport (with an embedded floating-window fallback)
+/// so the overlay never permanently obscures the panel or its sidebars.
+#[allow(clippy::too_many_arguments)]
+fn render_panel_diagnostics(
+    ui: &mut egui::Ui,
+    fps: f32,
+    frame_ms: f32,
+    work_ms: f32,
+    total_widgets: usize,
+    drawn_widgets: usize,
+    culled_widgets: usize,
+    changed_widgets: usize,
+) {
+    ui.label(
+        egui::RichText::new(format!("{fps:.1} FPS  |  {frame_ms:.1} ms"))
+            .strong()
+            .monospace(),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "UI work: {work_ms:.2} ms  |  Changed: {changed_widgets}"
+        ))
+        .small()
+        .monospace(),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "Widgets: {total_widgets}  Drawn: {drawn_widgets}  Culled: {culled_widgets}"
+        ))
+        .small()
+        .monospace(),
+    );
+}
+
 /// Renders a single panel's popup window as its own OS viewport (like the CAN
 /// trace windows). The viewport id is derived from the panel id so each open
 /// panel gets its own independently movable/resizable window; closing the
@@ -2551,33 +2586,66 @@ pub fn show_panel_popup(
                 changed_widgets,
             )) = diag_snapshot
             {
-                egui::Area::new(egui::Id::new(("panel_diagnostics", panel_id)))
-                    .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 48.0))
-                    .interactable(false)
-                    .show(popup_ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{fps:.1} FPS  |  {frame_ms:.1} ms"))
-                                    .strong()
-                                    .monospace(),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "UI work: {work_ms:.2} ms  |  Changed: {changed_widgets}"
-                                ))
-                                .small()
-                                .monospace(),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Widgets: {total_widgets}  Drawn: {drawn_widgets}  Culled: {culled_widgets}"
-                                ))
-                                .small()
-                                .monospace(),
+                let mut diag_open = true;
+                let diag_title = format!("Diagnostics — {}", panel_guard.title);
+                let diag_viewport_id =
+                    egui::ViewportId::from_hash_of(("panel_diagnostics_popup", panel_id));
+                let diag_builder = egui::ViewportBuilder::default()
+                    .with_title(&diag_title)
+                    .with_inner_size([320.0, 110.0])
+                    .with_min_inner_size([220.0, 90.0])
+                    .with_resizable(true);
+                popup_ctx.show_viewport_immediate(
+                    diag_viewport_id,
+                    diag_builder,
+                    |diag_ctx, class| {
+                        theme::apply_theme(diag_ctx, dark_mode);
+                        if class == egui::ViewportClass::Embedded {
+                            // Fallback for platforms without multi-viewport
+                            // support: use a draggable floating egui window.
+                            egui::Window::new(&diag_title)
+                                .open(&mut diag_open)
+                                .default_pos([80.0, 80.0])
+                                .default_width(300.0)
+                                .resizable(true)
+                                .show(diag_ctx, |ui| {
+                                    render_panel_diagnostics(
+                                        ui,
+                                        fps,
+                                        frame_ms,
+                                        work_ms,
+                                        total_widgets,
+                                        drawn_widgets,
+                                        culled_widgets,
+                                        changed_widgets,
+                                    );
+                                });
+                            return;
+                        }
+
+                        if diag_ctx.input(|i| i.viewport().close_requested()) {
+                            diag_open = false;
+                            return;
+                        }
+
+                        egui::CentralPanel::default().show(diag_ctx, |ui| {
+                            render_panel_diagnostics(
+                                ui,
+                                fps,
+                                frame_ms,
+                                work_ms,
+                                total_widgets,
+                                drawn_widgets,
+                                culled_widgets,
+                                changed_widgets,
                             );
                         });
-                    });
+                        diag_ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    },
+                );
+                if !diag_open {
+                    transient_guard.show_diagnostics = false;
+                }
                 popup_ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
 

@@ -65,9 +65,11 @@ In Design Mode the toolbar also shows:
   Mode, **Cmd/Ctrl + mouse wheel** zooms around the pointer.
 - **Rulers** / **Guides** / **Minimap** — toggle the screen-space rulers,
   draggable guide lines, and bottom-right canvas overview.
-- **Diagnostics** — toggles a small overlay showing FPS, frame time, estimated
-  UI work per frame, widget totals (drawn/culled), and the number of widgets
-  whose live value changed on the latest snapshot rebuild.
+- **Diagnostics** — toggles a separate, draggable diagnostics window (or a
+  movable floating window on backends without multi-viewport support) showing
+  FPS, frame time, estimated UI work per frame, widget totals (drawn/culled),
+  and the number of widgets whose live value changed on the latest snapshot
+  rebuild. Move it anywhere on the desktop so it does not cover panel controls.
 - **Export Panel** — writes a self-contained `.panel.json` file (see
   [Panel export format](#panel-export-format)) and clears the panel's unsaved
   state.
