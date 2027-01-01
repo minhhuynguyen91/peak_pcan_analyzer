@@ -11,7 +11,7 @@ Install the required PEAK-System drivers for live hardware capture (offline trac
 
 * **Windows:** Install the PEAK-System device and LIN drivers. If `PCANBasic.dll` or `PLinApi.dll` are not in `C:\Windows\System32` (or the system PATH), place them beside the application executable.
 * **Linux:** Install PEAK's PCAN-Linux (`libpcanbasic.so`) and [PLIN-Linux](https://peak-system.com) (`libplin.so`) drivers [0.1.1, cite: 5] (DKMS is recommended for kernel updates) [0.1.1, cite: 5]. Ensure your user has permissions for `/dev/plin0` and `/dev/plin1`, and place the `.so` files in a standard library path (`/usr/lib`, `/usr/local/lib`) or beside the executable.
-* **macOS:** Install MacCAN (`libPCBUSB.dylib`) in `/usr/local/lib`, `/opt/homebrew/lib`, or inside `.app/Contents/Frameworks`. **Note:** Live capture on macOS supports **Channel A CAN/CAN FD only**—Channel B and live LIN hardware are unsupported.
+* **macOS:** Install MacCAN (`libPCBUSB.dylib`) in `/usr/local/lib`, `/opt/homebrew/lib`, or inside `.app/Contents/Frameworks`. **Note:** Live capture on macOS supports **CAN/CAN FD only**—live LIN hardware are unsupported.
 
 ### 2. Running the App
 * **GUI Mode:** Launch `pcan_pro_fd_analysis.exe` (or the macOS/Linux binary), enable your channels, choose **CAN/CAN FD** or **LIN**, set the baud rate, and click **Start**.
