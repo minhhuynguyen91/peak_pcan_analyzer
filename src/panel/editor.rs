@@ -4,7 +4,8 @@
 //! These types do not depend on egui so the editing model can be unit tested
 //! independently of the Panel Designer UI.
 
-use super::{DataBinding, GuideAxis, PanelDefinition, PanelWidget, WidgetKind};
+use super::{DataBinding, Guide, GuideAxis, Orientation, PanelDefinition, PanelWidget, WidgetKind};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Maximum number of undo entries kept per panel.
@@ -15,6 +16,10 @@ pub const HISTORY_LIMIT: usize = 100;
 const COALESCE_WINDOW: Duration = Duration::from_millis(750);
 
 /// Cloneable snapshot of the editable parts of a panel definition.
+///
+/// The editor uses this for transaction boundaries and one-off diffs. The
+/// undo/redo stacks themselves store compact [`PanelDelta`] entries instead of
+/// full snapshots so unchanged widgets are never deep-cloned into history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSnapshot {
     pub title: String,
@@ -44,10 +49,635 @@ impl PanelSnapshot {
     }
 }
 
+/// Small non-widget part of a panel, stored in deltas without deep-cloning
+/// widgets.
+#[derive(Clone, Debug, PartialEq)]
+struct PanelMeta {
+    title: String,
+    canvas_size: [f32; 2],
+    grid_size: f32,
+    guides: Vec<Guide>,
+}
+
+impl PanelMeta {
+    fn from_panel(panel: &PanelDefinition) -> Self {
+        Self {
+            title: panel.title.clone(),
+            canvas_size: panel.canvas_size,
+            grid_size: panel.grid_size,
+            guides: panel.guides.clone(),
+        }
+    }
+
+    fn from_snapshot(snapshot: &PanelSnapshot) -> Self {
+        Self {
+            title: snapshot.title.clone(),
+            canvas_size: snapshot.canvas_size,
+            grid_size: snapshot.grid_size,
+            guides: snapshot.guides.clone(),
+        }
+    }
+
+    fn apply_to(&self, panel: &mut PanelDefinition) {
+        panel.title = self.title.clone();
+        panel.canvas_size = self.canvas_size;
+        panel.grid_size = self.grid_size;
+        panel.guides = self.guides.clone();
+    }
+}
+
+/// Compact reversible edit stored in history. Only widgets whose contents
+/// actually changed are cloned; order arrays are cheap `u64` vectors.
+#[derive(Clone, Debug)]
+struct PanelDelta {
+    meta_before: PanelMeta,
+    meta_after: PanelMeta,
+    order_before: Vec<u64>,
+    order_after: Vec<u64>,
+    /// `before` values for every removed or modified widget ID.
+    old_widgets: Vec<PanelWidget>,
+    /// `after` values for every added or modified widget ID.
+    new_widgets: Vec<PanelWidget>,
+}
+
+fn find_widget(widgets: &[PanelWidget], id: u64) -> Option<&PanelWidget> {
+    widgets.iter().find(|w| w.id == id)
+}
+
+impl PanelDelta {
+    fn from_parts(
+        meta_before: PanelMeta,
+        before_widgets: &[PanelWidget],
+        meta_after: PanelMeta,
+        after_widgets: &[PanelWidget],
+    ) -> Self {
+        let before_by_id: HashMap<u64, &PanelWidget> =
+            before_widgets.iter().map(|w| (w.id, w)).collect();
+        let after_by_id: HashMap<u64, &PanelWidget> =
+            after_widgets.iter().map(|w| (w.id, w)).collect();
+        let mut old_widgets = Vec::new();
+        let mut new_widgets = Vec::new();
+        for w in before_widgets {
+            match after_by_id.get(&w.id) {
+                Some(after) if *after == w => {}
+                _ => old_widgets.push(w.clone()),
+            }
+        }
+        for w in after_widgets {
+            match before_by_id.get(&w.id) {
+                Some(before) if *before == w => {}
+                _ => new_widgets.push(w.clone()),
+            }
+        }
+        Self {
+            meta_before,
+            meta_after,
+            order_before: before_widgets.iter().map(|w| w.id).collect(),
+            order_after: after_widgets.iter().map(|w| w.id).collect(),
+            old_widgets,
+            new_widgets,
+        }
+    }
+
+    fn from_snapshots(before: &PanelSnapshot, after: &PanelSnapshot) -> Self {
+        Self::from_parts(
+            PanelMeta::from_snapshot(before),
+            &before.widgets,
+            PanelMeta::from_snapshot(after),
+            &after.widgets,
+        )
+    }
+
+    fn from_snapshot_to_panel(before: &PanelSnapshot, after: &PanelDefinition) -> Self {
+        Self::from_parts(
+            PanelMeta::from_snapshot(before),
+            &before.widgets,
+            PanelMeta::from_panel(after),
+            &after.widgets,
+        )
+    }
+
+    fn apply_to(&self, panel: &mut PanelDefinition, forward: bool) {
+        let meta = if forward {
+            &self.meta_after
+        } else {
+            &self.meta_before
+        };
+        let order = if forward {
+            &self.order_after
+        } else {
+            &self.order_before
+        };
+        let changed_values = if forward {
+            &self.new_widgets
+        } else {
+            &self.old_widgets
+        };
+        meta.apply_to(panel);
+
+        // Move existing widgets out (no deep clone), overlay the few widgets
+        // stored in the delta, then rebuild in the target z-order.
+        let mut by_id: HashMap<u64, PanelWidget> =
+            panel.widgets.drain(..).map(|w| (w.id, w)).collect();
+        for widget in changed_values {
+            by_id.insert(widget.id, widget.clone());
+        }
+        let mut rebuilt = Vec::with_capacity(order.len());
+        for id in order {
+            if let Some(widget) = by_id.remove(id) {
+                rebuilt.push(widget);
+            }
+        }
+        panel.widgets = rebuilt;
+    }
+
+    /// Compose two consecutive deltas (A -> B and B -> C) into one A -> C
+    /// delta. Used when coalescing quick consecutive edits.
+    fn compose(first: &PanelDelta, second: &PanelDelta) -> PanelDelta {
+        let mut touched: HashSet<u64> = HashSet::new();
+        for w in first
+            .old_widgets
+            .iter()
+            .chain(first.new_widgets.iter())
+            .chain(second.old_widgets.iter())
+            .chain(second.new_widgets.iter())
+        {
+            touched.insert(w.id);
+        }
+        let mut old_widgets = Vec::new();
+        let mut new_widgets = Vec::new();
+        for id in touched {
+            let first_touched = find_widget(&first.old_widgets, id).is_some()
+                || find_widget(&first.new_widgets, id).is_some();
+            let second_touched = find_widget(&second.old_widgets, id).is_some()
+                || find_widget(&second.new_widgets, id).is_some();
+            let old_value = if first_touched {
+                find_widget(&first.old_widgets, id)
+            } else if second_touched {
+                find_widget(&second.old_widgets, id)
+            } else {
+                None
+            };
+            let new_value = if second_touched {
+                find_widget(&second.new_widgets, id)
+            } else if first_touched {
+                find_widget(&first.new_widgets, id)
+            } else {
+                None
+            };
+            if old_value != new_value {
+                if let Some(w) = old_value {
+                    old_widgets.push(w.clone());
+                }
+                if let Some(w) = new_value {
+                    new_widgets.push(w.clone());
+                }
+            }
+        }
+        PanelDelta {
+            meta_before: first.meta_before.clone(),
+            meta_after: second.meta_after.clone(),
+            order_before: first.order_before.clone(),
+            order_after: second.order_after.clone(),
+            old_widgets,
+            new_widgets,
+        }
+    }
+}
+
+/// FNV-1a helper used for cheap change fingerprints (no allocations).
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+    fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
+    }
+    fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+    fn f32(&mut self, value: f32) {
+        self.bytes(&value.to_bits().to_le_bytes());
+    }
+    fn f64(&mut self, value: f64) {
+        self.bytes(&value.to_bits().to_le_bytes());
+    }
+    fn opt_f64(&mut self, value: Option<f64>) {
+        match value {
+            Some(v) => {
+                self.u8(1);
+                self.f64(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_f32(&mut self, value: Option<f32>) {
+        match value {
+            Some(v) => {
+                self.u8(1);
+                self.f32(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_u8(&mut self, value: Option<u8>) {
+        match value {
+            Some(v) => {
+                self.u8(1);
+                self.u8(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn color(&mut self, color: [u8; 4]) {
+        self.bytes(&color);
+    }
+    fn opt_color(&mut self, color: Option<[u8; 4]>) {
+        match color {
+            Some(c) => {
+                self.u8(1);
+                self.color(c);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn orientation(&mut self, orientation: Orientation) {
+        self.u8(match orientation {
+            Orientation::Horizontal => 0,
+            Orientation::Vertical => 1,
+        });
+    }
+    fn binding(&mut self, binding: &DataBinding) {
+        match binding {
+            DataBinding::None => self.u8(0),
+            DataBinding::DbcSignal {
+                channel,
+                message_id,
+                signal_name,
+            } => {
+                self.u8(1);
+                self.u8(channel.0);
+                self.u64(u64::from(*message_id));
+                self.bytes(signal_name.as_bytes());
+            }
+            DataBinding::EnvVar { name } => {
+                self.u8(2);
+                self.bytes(name.as_bytes());
+            }
+        }
+    }
+    fn widget(&mut self, widget: &PanelWidget) {
+        self.u64(widget.id);
+        self.f32(widget.pos[0]);
+        self.f32(widget.pos[1]);
+        self.f32(widget.size[0]);
+        self.f32(widget.size[1]);
+        self.binding(&widget.binding);
+        self.bool(widget.hidden);
+        self.bool(widget.read_only);
+        match &widget.kind {
+            WidgetKind::Led {
+                on_value,
+                off_value,
+                on_color,
+                off_color,
+                label,
+            } => {
+                self.u8(0);
+                self.f64(*on_value);
+                self.f64(*off_value);
+                self.color(*on_color);
+                self.color(*off_color);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::Switch {
+                on_value,
+                off_value,
+                label,
+            } => {
+                self.u8(1);
+                self.f64(*on_value);
+                self.f64(*off_value);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::Odometer {
+                digits,
+                decimals,
+                unit,
+                label,
+            } => {
+                self.u8(2);
+                self.u8(*digits);
+                self.u8(*decimals);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::NumericDisplay {
+                decimals,
+                unit,
+                label,
+            } => {
+                self.u8(3);
+                self.u8(*decimals);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::NumericInput {
+                min,
+                max,
+                step,
+                unit,
+                label,
+                send_on_change,
+            } => {
+                self.u8(4);
+                self.f64(*min);
+                self.f64(*max);
+                self.f64(*step);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+                self.bool(*send_on_change);
+            }
+            WidgetKind::Slider {
+                min,
+                max,
+                orientation,
+                label,
+            } => {
+                self.u8(5);
+                self.opt_f64(*min);
+                self.opt_f64(*max);
+                self.orientation(*orientation);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::Button {
+                press_value,
+                release_value,
+                label,
+            } => {
+                self.u8(6);
+                self.f64(*press_value);
+                self.opt_f64(*release_value);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::TextLabel { text, font_size } => {
+                self.u8(7);
+                self.bytes(text.as_bytes());
+                self.f32(*font_size);
+            }
+            WidgetKind::Gauge {
+                min,
+                max,
+                warn_threshold,
+                danger_threshold,
+                major_ticks,
+                unit,
+                label,
+            } => {
+                self.u8(8);
+                self.opt_f64(*min);
+                self.opt_f64(*max);
+                self.opt_f64(*warn_threshold);
+                self.opt_f64(*danger_threshold);
+                self.u8(*major_ticks);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::ProgressBar {
+                min,
+                max,
+                orientation,
+                fill_color,
+                warn_color,
+                warn_threshold,
+                show_percentage,
+                unit,
+                label,
+            } => {
+                self.u8(9);
+                self.f64(*min);
+                self.f64(*max);
+                self.orientation(*orientation);
+                self.color(*fill_color);
+                self.opt_color(*warn_color);
+                self.opt_f64(*warn_threshold);
+                self.bool(*show_percentage);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::EnumComboBox { options, label } => {
+                self.u8(10);
+                self.bytes(label.as_bytes());
+                self.u64(options.len() as u64);
+                for option in options {
+                    self.u64(option.value as u64);
+                    self.bytes(option.label.as_bytes());
+                }
+            }
+            WidgetKind::HexDisplay {
+                byte_width,
+                uppercase,
+                show_prefix,
+                label,
+            } => {
+                self.u8(11);
+                self.u8(*byte_width);
+                self.bool(*uppercase);
+                self.bool(*show_prefix);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::MultiStateLed {
+                states,
+                default_color,
+                label,
+            } => {
+                self.u8(12);
+                self.color(*default_color);
+                self.bytes(label.as_bytes());
+                self.u64(states.len() as u64);
+                for state in states {
+                    self.u64(state.value as u64);
+                    self.color(state.color);
+                    self.bytes(state.label.as_bytes());
+                }
+            }
+            WidgetKind::GroupBox {
+                title,
+                border_color,
+            } => {
+                self.u8(13);
+                self.bytes(title.as_bytes());
+                self.color(*border_color);
+            }
+            WidgetKind::TextInput {
+                placeholder,
+                label,
+                send_on_enter,
+                max_len,
+            } => {
+                self.u8(14);
+                self.bytes(placeholder.as_bytes());
+                self.bytes(label.as_bytes());
+                self.bool(*send_on_enter);
+                self.u64(*max_len as u64);
+            }
+            WidgetKind::TextOutput {
+                prefix,
+                suffix,
+                label,
+                monospace,
+            } => {
+                self.u8(15);
+                self.bytes(prefix.as_bytes());
+                self.bytes(suffix.as_bytes());
+                self.bytes(label.as_bytes());
+                self.bool(*monospace);
+            }
+            WidgetKind::Checkbox {
+                on_value,
+                off_value,
+                label,
+            } => {
+                self.u8(16);
+                self.f64(*on_value);
+                self.f64(*off_value);
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::RadioGroup { options, label } => {
+                self.u8(17);
+                self.bytes(label.as_bytes());
+                self.u64(options.len() as u64);
+                for option in options {
+                    self.u64(option.value as u64);
+                    self.bytes(option.label.as_bytes());
+                }
+            }
+            WidgetKind::Dial {
+                min,
+                max,
+                unit,
+                label,
+            } => {
+                self.u8(18);
+                self.opt_f64(*min);
+                self.opt_f64(*max);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::Thermometer {
+                min,
+                max,
+                warn_threshold,
+                danger_threshold,
+                unit,
+                label,
+            } => {
+                self.u8(19);
+                self.opt_f64(*min);
+                self.opt_f64(*max);
+                self.opt_f64(*warn_threshold);
+                self.opt_f64(*danger_threshold);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::TankLevel {
+                min,
+                max,
+                fill_color,
+                show_percentage,
+                unit,
+                label,
+            } => {
+                self.u8(20);
+                self.opt_f64(*min);
+                self.opt_f64(*max);
+                self.color(*fill_color);
+                self.bool(*show_percentage);
+                self.bytes(unit.as_bytes());
+                self.bytes(label.as_bytes());
+            }
+            WidgetKind::SignalTower {
+                warn_threshold,
+                danger_threshold,
+                label,
+            } => {
+                self.u8(21);
+                self.opt_f64(*warn_threshold);
+                self.opt_f64(*danger_threshold);
+                self.bytes(label.as_bytes());
+            }
+        }
+    }
+    fn meta(&mut self, meta: &PanelMeta) {
+        self.bytes(meta.title.as_bytes());
+        self.f32(meta.canvas_size[0]);
+        self.f32(meta.canvas_size[1]);
+        self.f32(meta.grid_size);
+        self.u64(meta.guides.len() as u64);
+        for guide in &meta.guides {
+            self.u8(match guide.axis {
+                GuideAxis::Vertical => 0,
+                GuideAxis::Horizontal => 1,
+            });
+            self.f32(guide.position);
+        }
+    }
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn panel_fingerprint(meta: &PanelMeta, widgets: &[PanelWidget]) -> u64 {
+    let mut hasher = Fnv::new();
+    hasher.meta(meta);
+    hasher.u64(widgets.len() as u64);
+    for widget in widgets {
+        hasher.widget(widget);
+    }
+    hasher.finish()
+}
+
+fn snapshot_fingerprint(snapshot: &PanelSnapshot) -> u64 {
+    panel_fingerprint(&PanelMeta::from_snapshot(snapshot), &snapshot.widgets)
+}
+
+/// Fingerprint a panel as if one widget had the given replacement value.
+/// Used to compute the pre-edit fingerprint for single-widget inspector edits
+/// without cloning the whole panel.
+fn panel_fingerprint_with_replacement(
+    meta: &PanelMeta,
+    widgets: &[PanelWidget],
+    replacement: &PanelWidget,
+) -> u64 {
+    let mut hasher = Fnv::new();
+    hasher.meta(meta);
+    hasher.u64(widgets.len() as u64);
+    for widget in widgets {
+        if widget.id == replacement.id {
+            hasher.widget(replacement);
+        } else {
+            hasher.widget(widget);
+        }
+    }
+    hasher.finish()
+}
+
 #[derive(Clone)]
 struct HistoryEntry {
-    before: PanelSnapshot,
-    after: PanelSnapshot,
+    delta: PanelDelta,
+    before_fingerprint: u64,
+    after_fingerprint: u64,
     selection_before: Vec<u64>,
     selection_after: Vec<u64>,
     key: Option<String>,
@@ -61,13 +691,18 @@ struct Transaction {
     started: Instant,
 }
 
-/// Per-panel snapshot history. Panel definitions are small enough that
-/// snapshotting avoids the complexity of invertible per-field commands.
+/// Per-panel history. Entries store deltas (only changed widgets) instead of
+/// two full panel snapshots so undo memory and restore work scale with the
+/// size of the edit rather than the whole panel.
 #[derive(Clone, Default)]
 pub struct PanelHistory {
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     transaction: Option<Transaction>,
+    /// Monotonic token bumped on every state change (including undo/redo) so
+    /// callers can cheaply detect unsaved edits.
+    state_token: u64,
+    saved_token: u64,
 }
 
 impl PanelHistory {
@@ -89,20 +724,39 @@ impl PanelHistory {
         self.transaction = None;
     }
 
+    /// Monotonic state change token used for dirty tracking.
+    pub fn state_token(&self) -> u64 {
+        self.state_token
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_token = self.state_token;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.state_token != self.saved_token
+    }
+
+    fn bump_state(&mut self) {
+        self.state_token = self.state_token.wrapping_add(1).max(1);
+    }
+
     fn push_entry(&mut self, entry: HistoryEntry) {
         // Coalesce consecutive edits with the same key while they happen in
-        // quick succession. The first `before` snapshot is preserved so one
-        // undo reverts the whole run of edits.
+        // quick succession. The first `before` delta state is preserved so
+        // one undo reverts the whole run of edits.
         if let Some(key) = entry.key.as_deref() {
             if let Some(last) = self.undo.last_mut() {
                 if last.key.as_deref() == Some(key)
                     && entry.at.duration_since(last.at) <= COALESCE_WINDOW
-                    && last.after == entry.before
+                    && last.after_fingerprint == entry.before_fingerprint
                 {
-                    last.after = entry.after;
+                    last.delta = PanelDelta::compose(&last.delta, &entry.delta);
+                    last.after_fingerprint = entry.after_fingerprint;
                     last.selection_after = entry.selection_after;
                     last.at = entry.at;
                     self.redo.clear();
+                    self.bump_state();
                     return;
                 }
             }
@@ -112,6 +766,7 @@ impl PanelHistory {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.bump_state();
     }
 
     /// Record an already-applied change. Returns true when a history entry was
@@ -127,9 +782,13 @@ impl PanelHistory {
         if before == after {
             return false;
         }
+        let before_fingerprint = snapshot_fingerprint(&before);
+        let after_fingerprint = snapshot_fingerprint(&after);
+        let delta = PanelDelta::from_snapshots(&before, &after);
         self.push_entry(HistoryEntry {
-            before,
-            after,
+            delta,
+            before_fingerprint,
+            after_fingerprint,
             selection_before,
             selection_after,
             key: key.map(str::to_owned),
@@ -147,11 +806,66 @@ impl PanelHistory {
         f: impl FnOnce(&mut PanelDefinition, &mut Vec<u64>) -> R,
     ) -> R {
         let before = PanelSnapshot::capture(panel);
+        let before_fingerprint = panel_fingerprint(&PanelMeta::from_panel(panel), &panel.widgets);
         let selection_before = selection.clone();
         let result = f(panel, selection);
-        let after = PanelSnapshot::capture(panel);
-        self.record_change(before, after, selection_before, selection.clone(), key);
+        let meta_after = PanelMeta::from_panel(panel);
+        let after_fingerprint = panel_fingerprint(&meta_after, &panel.widgets);
+        if before_fingerprint != after_fingerprint {
+            let delta = PanelDelta::from_snapshot_to_panel(&before, panel);
+            self.push_entry(HistoryEntry {
+                delta,
+                before_fingerprint,
+                after_fingerprint,
+                selection_before,
+                selection_after: selection.clone(),
+                key: key.map(str::to_owned),
+                at: Instant::now(),
+            });
+        }
         result
+    }
+
+    /// Record an edit that changed only one existing widget (inspector field
+    /// edit). Unlike `record_change`, this clones only the edited widget
+    /// instead of every widget in the panel.
+    pub fn record_widget_change(
+        &mut self,
+        panel: &PanelDefinition,
+        before_widget: &PanelWidget,
+        selection_before: Vec<u64>,
+        selection_after: Vec<u64>,
+        key: Option<&str>,
+    ) -> bool {
+        let Some(after_widget) = panel.widgets.iter().find(|w| w.id == before_widget.id) else {
+            return false;
+        };
+        if before_widget == after_widget {
+            return false;
+        }
+        let meta = PanelMeta::from_panel(panel);
+        let before_fingerprint =
+            panel_fingerprint_with_replacement(&meta, &panel.widgets, before_widget);
+        let after_fingerprint = panel_fingerprint(&meta, &panel.widgets);
+        let order: Vec<u64> = panel.widgets.iter().map(|w| w.id).collect();
+        let delta = PanelDelta {
+            meta_before: meta.clone(),
+            meta_after: meta,
+            order_before: order.clone(),
+            order_after: order,
+            old_widgets: vec![before_widget.clone()],
+            new_widgets: vec![after_widget.clone()],
+        };
+        self.push_entry(HistoryEntry {
+            delta,
+            before_fingerprint,
+            after_fingerprint,
+            selection_before,
+            selection_after,
+            key: key.map(str::to_owned),
+            at: Instant::now(),
+        });
+        true
     }
 
     /// Begin a continuous interaction (drag/resize). The history entry is
@@ -172,13 +886,18 @@ impl PanelHistory {
         let Some(txn) = self.transaction.take() else {
             return false;
         };
-        let after = PanelSnapshot::capture(panel);
-        if txn.before == after {
+        let before_fingerprint =
+            panel_fingerprint(&PanelMeta::from_snapshot(&txn.before), &txn.before.widgets);
+        let meta_after = PanelMeta::from_panel(panel);
+        let after_fingerprint = panel_fingerprint(&meta_after, &panel.widgets);
+        if before_fingerprint == after_fingerprint {
             return false;
         }
+        let delta = PanelDelta::from_snapshot_to_panel(&txn.before, panel);
         self.push_entry(HistoryEntry {
-            before: txn.before,
-            after,
+            delta,
+            before_fingerprint,
+            after_fingerprint,
             selection_before: txn.selection_before,
             selection_after: selection.to_vec(),
             key: None,
@@ -198,10 +917,11 @@ impl PanelHistory {
         let Some(entry) = self.undo.pop() else {
             return false;
         };
-        entry.before.restore(panel);
+        entry.delta.apply_to(panel, false);
         *selection = entry.selection_before.clone();
         normalize_selection(selection, panel);
         self.redo.push(entry);
+        self.bump_state();
         true
     }
 
@@ -210,10 +930,11 @@ impl PanelHistory {
         let Some(entry) = self.redo.pop() else {
             return false;
         };
-        entry.after.restore(panel);
+        entry.delta.apply_to(panel, true);
         *selection = entry.selection_after.clone();
         normalize_selection(selection, panel);
         self.undo.push(entry);
+        self.bump_state();
         true
     }
 }
@@ -925,6 +1646,7 @@ mod tests {
             binding: DataBinding::None,
             kind,
             hidden: false,
+            read_only: false,
         }
     }
 
@@ -995,6 +1717,49 @@ mod tests {
             });
         }
         assert_eq!(h.undo.len(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn widget_change_delta_records_and_restores_single_widget_edit() {
+        let mut p = panel(vec![
+            widget(1, [0.0, 0.0], switch("A")),
+            widget(2, [10.0, 10.0], switch("B")),
+        ]);
+        let before_widget = p.widgets[0].clone();
+        p.widgets[0].pos = [48.0, 32.0];
+        let mut h = PanelHistory::new();
+        assert!(h.record_widget_change(&p, &before_widget, vec![1], vec![1], Some("inspector:1"),));
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!(h.undo[0].delta.old_widgets.len(), 1);
+        assert_eq!(h.undo[0].delta.new_widgets.len(), 1);
+        let mut sel = vec![1];
+        assert!(h.undo(&mut p, &mut sel));
+        assert_eq!(p.widgets[0].pos, [0.0, 0.0]);
+        assert_eq!(p.widgets[1].pos, [10.0, 10.0]);
+        assert!(h.redo(&mut p, &mut sel));
+        assert_eq!(p.widgets[0].pos, [48.0, 32.0]);
+    }
+
+    #[test]
+    fn dirty_tracking_marks_saved_and_detects_further_edits() {
+        let mut p = panel(vec![widget(1, [0.0, 0.0], switch("A"))]);
+        let mut sel = vec![1];
+        let mut h = PanelHistory::new();
+        assert!(!h.is_dirty());
+        h.record_mutation(&mut p, &mut sel, Some("move"), |p, _| {
+            p.widgets[0].pos[0] = 16.0;
+        });
+        assert!(h.is_dirty());
+        h.mark_saved();
+        assert!(!h.is_dirty());
+        h.record_mutation(&mut p, &mut sel, Some("move2"), |p, _| {
+            p.widgets[0].pos[0] = 32.0;
+        });
+        assert!(h.is_dirty());
+        assert!(h.undo(&mut p, &mut sel));
+        assert!(h.is_dirty());
+        assert!(h.redo(&mut p, &mut sel));
+        assert!(h.is_dirty());
     }
 
     #[test]

@@ -41,6 +41,12 @@ pub struct PanelRuntimeState {
     /// Incremented whenever a bound signal's decoded value actually changes.
     /// Lets the UI detect whether a repaint is needed without diffing caches.
     revision: AtomicU64,
+    /// Per-panel value revision, bumped only for panels that reference a
+    /// signal whose value changed. Avoids rebuilding snapshots for unrelated
+    /// panels when a shared signal changes.
+    panel_revisions: Mutex<HashMap<u64, u64>>,
+    /// Panels affected by signal changes since the UI last collected them.
+    changed_panels: Mutex<HashSet<u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +72,33 @@ impl PanelValueSnapshot {
     pub fn text(&self, widget_id: u64) -> &str {
         self.text.get(&widget_id).map(String::as_str).unwrap_or("")
     }
+
+    /// Widget IDs whose displayed numeric or text value differs from
+    /// `previous`. Widgets absent from `previous` count as changed.
+    pub fn changed_widget_ids(&self, previous: &PanelValueSnapshot) -> Vec<u64> {
+        let mut changed = Vec::new();
+        let mut seen = HashSet::new();
+        for (&id, &value) in &self.numeric {
+            seen.insert(id);
+            if previous.numeric.get(&id).copied() != Some(value)
+                || previous.text.get(&id) != self.text.get(&id)
+            {
+                changed.push(id);
+            }
+        }
+        for (id, text) in &self.text {
+            if seen.contains(id) {
+                continue;
+            }
+            if previous.text.get(id) != Some(text)
+                || previous.numeric.get(id).copied() != self.numeric.get(id).copied()
+            {
+                changed.push(*id);
+            }
+        }
+        changed.sort_unstable();
+        changed
+    }
 }
 
 impl Default for PanelRuntimeState {
@@ -78,6 +111,8 @@ impl Default for PanelRuntimeState {
             panel_bindings: Mutex::new(HashMap::new()),
             binding_refcounts: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(0),
+            panel_revisions: Mutex::new(HashMap::new()),
+            changed_panels: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -300,6 +335,29 @@ impl PanelRuntimeState {
         self.revision.load(Ordering::Relaxed)
     }
 
+    /// Revision for a single panel, bumped only when one of its bound DBC
+    /// signals changes value. Panel UIs use this to skip snapshot rebuilds
+    /// caused by unrelated panel bindings.
+    pub fn panel_revision(&self, panel_id: u64) -> u64 {
+        self.panel_revisions
+            .lock()
+            .ok()
+            .and_then(|revisions| revisions.get(&panel_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Panels whose bound values changed since the last call. Used to request
+    /// repaints only for panel windows that actually need one.
+    pub fn take_changed_panels(&self) -> Vec<u64> {
+        let mut guard = match self.changed_panels.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut ids: Vec<u64> = guard.drain().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     fn bound_names_for_message(&self, channel: u8, id: u32) -> Option<Arc<[String]>> {
         if self.bound_message_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -445,21 +503,48 @@ impl PanelRuntimeState {
             buffer[..copy_len].copy_from_slice(&data[..copy_len]);
         }
 
-        let mut changed = false;
+        let mut changed_names: Vec<String> = Vec::new();
         if let Ok(mut cache) = self.dbc_signal_values.lock() {
             if let Some(values) = cache.get_mut(&(channel_id, id)) {
                 for (name, numeric_value) in decoded {
                     if let Some(current) = values.get_mut(&name) {
                         if *current != numeric_value {
                             *current = numeric_value;
-                            changed = true;
+                            changed_names.push(name);
                         }
                     }
                 }
             }
         }
-        if changed {
+        if !changed_names.is_empty() {
             self.revision.fetch_add(1, Ordering::Relaxed);
+            // Find the panels that actually reference one of the changed
+            // signals and bump their per-panel revisions.
+            let affected: Vec<u64> = if let Ok(by_panel) = self.panel_bindings.lock() {
+                by_panel
+                    .iter()
+                    .filter(|(_, keys)| {
+                        keys.iter().any(|key| {
+                            key.channel == channel_id
+                                && key.message_id == id
+                                && changed_names.iter().any(|name| name == &key.signal_name)
+                        })
+                    })
+                    .map(|(panel_id, _)| *panel_id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !affected.is_empty() {
+                if let Ok(mut revisions) = self.panel_revisions.lock() {
+                    for panel_id in &affected {
+                        *revisions.entry(*panel_id).or_insert(0) += 1;
+                    }
+                }
+                if let Ok(mut pending) = self.changed_panels.lock() {
+                    pending.extend(affected);
+                }
+            }
         }
     }
 
@@ -570,6 +655,9 @@ impl PanelRuntimeState {
     /// Drops all DBC bindings owned by a closed or deleted panel.
     pub fn release_panel_bindings(&self, panel_id: u64) {
         self.sync_panel_bindings(panel_id, &[]);
+        if let Ok(mut pending) = self.changed_panels.lock() {
+            pending.remove(&panel_id);
+        }
     }
 
     /// Takes one value-cache lock and resolves the display snapshot for every
@@ -1214,6 +1302,7 @@ BO_ 256 TestFd: 16 Node
             binding,
             kind: crate::panel::WidgetKind::default(),
             hidden: false,
+            read_only: false,
         }
     }
 
@@ -1430,6 +1519,68 @@ BO_ 256 TestFd: 16 Node
             ),
             Some(32.5)
         );
+    }
+
+    #[test]
+    fn changed_panels_and_panel_revisions_are_scoped_to_affected_bindings() {
+        let runtime = PanelRuntimeState::default();
+        let dbc = test_dbc();
+        let panel_a = panel_definition(
+            1,
+            vec![panel_widget(
+                1,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Speed".to_string(),
+                },
+            )],
+        );
+        let panel_b = panel_definition(
+            2,
+            vec![panel_widget(
+                2,
+                DataBinding::DbcSignal {
+                    channel: ChannelId(1),
+                    message_id: 291,
+                    signal_name: "Other".to_string(),
+                },
+            )],
+        );
+        runtime.sync_panel_bindings(1, &panel_a.widgets);
+        runtime.sync_panel_bindings(2, &panel_b.widgets);
+        let rev_a = runtime.panel_revision(1);
+        let rev_b = runtime.panel_revision(2);
+
+        // Only Speed changes (raw 0x40 in byte 0); Other remains 0.
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x00], &dbc);
+        assert_eq!(runtime.panel_revision(1), rev_a + 1);
+        assert_eq!(runtime.panel_revision(2), rev_b);
+        assert_eq!(runtime.take_changed_panels(), vec![1]);
+        assert!(runtime.take_changed_panels().is_empty());
+
+        // Only Other changes (byte 1 = 0x64); Speed unchanged.
+        runtime.update_from_frame(1, 291, false, &[0x40, 0x64], &dbc);
+        assert_eq!(runtime.panel_revision(1), rev_a + 1);
+        assert_eq!(runtime.panel_revision(2), rev_b + 1);
+        assert_eq!(runtime.take_changed_panels(), vec![2]);
+    }
+
+    #[test]
+    fn snapshot_diff_reports_only_widgets_with_changed_values() {
+        let mut previous = PanelValueSnapshot::default();
+        previous.numeric.insert(1, 1.0);
+        previous.numeric.insert(2, 2.0);
+        previous.text.insert(1, "1".to_string());
+        previous.text.insert(2, "2".to_string());
+        let mut current = PanelValueSnapshot::default();
+        current.numeric.insert(1, 1.0);
+        current.numeric.insert(2, 3.0);
+        current.numeric.insert(3, 9.0);
+        current.text.insert(1, "1".to_string());
+        current.text.insert(2, "3".to_string());
+        current.text.insert(3, "9".to_string());
+        assert_eq!(current.changed_widget_ids(&previous), vec![2, 3]);
     }
 
     #[test]

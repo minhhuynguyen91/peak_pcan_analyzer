@@ -349,6 +349,32 @@ pub fn render_inspector(
                         }
                     });
             }
+
+            ui.separator();
+            ui.label("Write access");
+            if widget.kind.is_display_only() {
+                let mut always_read_only = true;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut always_read_only, "Read-only binding"),
+                )
+                .on_hover_text("Display widgets show live values and never write to their binding");
+                ui.label(
+                    egui::RichText::new(
+                        "This widget only displays values, so its binding is always read-only.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else if ui
+                .checkbox(&mut widget.read_only, "Read-only binding")
+                .on_hover_text(
+                    "Show live bound values but ignore clicks/drags so the widget cannot write to its binding",
+                )
+                .changed()
+            {
+                changed = true;
+            }
             }
 
             if *active_tab == InspectorTab::Visibility {

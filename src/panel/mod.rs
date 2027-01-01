@@ -145,6 +145,7 @@ mod tests {
                     label: "LED".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 2,
@@ -157,6 +158,7 @@ mod tests {
                     label: "Switch".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 3,
@@ -170,6 +172,7 @@ mod tests {
                     label: "Odo".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 4,
@@ -182,6 +185,7 @@ mod tests {
                     label: "Voltage".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 5,
@@ -197,6 +201,7 @@ mod tests {
                     send_on_change: true,
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 6,
@@ -210,6 +215,7 @@ mod tests {
                     label: "Slider".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 7,
@@ -222,6 +228,7 @@ mod tests {
                     label: "Btn".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 8,
@@ -233,6 +240,7 @@ mod tests {
                     font_size: 14.0,
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 9,
@@ -249,6 +257,7 @@ mod tests {
                     label: "RPM".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 10,
@@ -267,6 +276,7 @@ mod tests {
                     label: "Progress".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 11,
@@ -287,6 +297,7 @@ mod tests {
                     label: "Mode".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 12,
@@ -300,6 +311,7 @@ mod tests {
                     label: "Hex".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 13,
@@ -316,6 +328,7 @@ mod tests {
                     label: "State".to_string(),
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 14,
@@ -327,6 +340,7 @@ mod tests {
                     border_color: [100, 100, 100, 255],
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 15,
@@ -342,6 +356,7 @@ mod tests {
                     max_len: 128,
                 },
                 hidden: false,
+                read_only: false,
             },
             PanelWidget {
                 id: 16,
@@ -357,6 +372,7 @@ mod tests {
                     monospace: true,
                 },
                 hidden: false,
+                read_only: false,
             },
         ];
 
@@ -372,6 +388,63 @@ mod tests {
         let json = serde_json::to_string_pretty(&panel).unwrap();
         let deserialized: PanelDefinition = serde_json::from_str(&json).unwrap();
         assert_eq!(panel, deserialized);
+    }
+
+    #[test]
+    fn read_only_binding_defaults_false_and_controls_write_checks() {
+        let legacy = r#"{
+            "id": 1,
+            "pos": [0.0, 0.0],
+            "size": [80.0, 40.0],
+            "binding": "None",
+            "kind": {
+                "Switch": {
+                    "on_value": 1.0,
+                    "off_value": 0.0,
+                    "label": "SW"
+                }
+            }
+        }"#;
+        let parsed: PanelWidget = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.read_only);
+
+        let mut interactive = PanelWidget {
+            id: 1,
+            pos: [0.0, 0.0],
+            size: [80.0, 40.0],
+            binding: DataBinding::None,
+            kind: WidgetKind::Switch {
+                on_value: 1.0,
+                off_value: 0.0,
+                label: "SW".to_string(),
+            },
+            hidden: false,
+            read_only: false,
+        };
+        assert!(interactive.can_write_binding(false));
+        assert!(!interactive.can_write_binding(true));
+        interactive.read_only = true;
+        assert!(interactive.is_binding_read_only());
+        assert!(!interactive.can_write_binding(false));
+
+        let display_only = PanelWidget {
+            id: 2,
+            pos: [0.0, 0.0],
+            size: [80.0, 40.0],
+            binding: DataBinding::None,
+            kind: WidgetKind::Led {
+                on_value: 1.0,
+                off_value: 0.0,
+                on_color: [0, 255, 0, 255],
+                off_color: [80, 80, 80, 255],
+                label: "LED".to_string(),
+            },
+            hidden: false,
+            read_only: false,
+        };
+        assert!(display_only.kind.is_display_only());
+        assert!(display_only.is_binding_read_only());
+        assert!(!display_only.can_write_binding(false));
     }
 
     mod export_tests {
@@ -390,6 +463,7 @@ mod tests {
                 binding,
                 kind: WidgetKind::default(),
                 hidden: false,
+                read_only: false,
             }
         }
 
@@ -1270,6 +1344,39 @@ impl WidgetKind {
             border_color,
         }
     }
+
+    /// True for widget kinds that only display values and never write to a
+    /// binding. Their bindings are implicitly read-only.
+    pub fn is_display_only(&self) -> bool {
+        matches!(
+            self,
+            WidgetKind::Led { .. }
+                | WidgetKind::Odometer { .. }
+                | WidgetKind::NumericDisplay { .. }
+                | WidgetKind::TextLabel { .. }
+                | WidgetKind::Gauge { .. }
+                | WidgetKind::ProgressBar { .. }
+                | WidgetKind::HexDisplay { .. }
+                | WidgetKind::MultiStateLed { .. }
+                | WidgetKind::GroupBox { .. }
+                | WidgetKind::TextOutput { .. }
+                | WidgetKind::Thermometer { .. }
+                | WidgetKind::TankLevel { .. }
+                | WidgetKind::SignalTower { .. }
+        )
+    }
+}
+
+impl PanelWidget {
+    /// Effective read-only state for binding writes.
+    pub fn is_binding_read_only(&self) -> bool {
+        self.read_only || self.kind.is_display_only()
+    }
+
+    /// Whether this widget may write to its binding in the current mode.
+    pub fn can_write_binding(&self, design_mode: bool) -> bool {
+        !design_mode && !self.is_binding_read_only()
+    }
 }
 
 /// A placed widget on a panel canvas.
@@ -1284,6 +1391,11 @@ pub struct PanelWidget {
     /// ghost outline in Design Mode.
     #[serde(default)]
     pub hidden: bool,
+    /// When true the widget still displays live bound values but never writes
+    /// back to its DataBinding. Display-only widget kinds are always treated
+    /// as read-only as well.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Orientation of a canvas guide line.

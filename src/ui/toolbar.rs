@@ -136,6 +136,8 @@ fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool
                     let cfg = SessionConfig::from_app(app);
                     if let Err(err) = cfg.save_to_path(&path) {
                         app.stats.set_error(Some(err));
+                    } else {
+                        app.mark_all_panels_saved();
                     }
                 }
             }
@@ -161,7 +163,11 @@ fn render_top_header(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool
                 }
             }
 
-            let theme_label = if app.dark_mode { "☀ Light" } else { "🌙 Dark" };
+            let theme_label = if app.dark_mode {
+                "☀ Light"
+            } else {
+                "🌙 Dark"
+            };
             if ui
                 .add(egui::Button::new(theme_label).corner_radius(CornerRadius::same(5)))
                 .on_hover_text("Switch color theme")
@@ -271,21 +277,18 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
             let can_start =
                 !app.offline_mode && !is_running && (app.can1_enabled || app.can2_enabled);
 
-            let start_btn = egui::Button::new(
-                RichText::new("▶ Start")
-                    .strong()
-                    .color(if can_start {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(130, 135, 140)
-                    }),
-            )
-            .fill(if can_start {
-                AppColors::START_GREEN
-            } else {
-                Color32::from_rgb(45, 52, 48)
-            })
-            .corner_radius(CornerRadius::same(5));
+            let start_btn =
+                egui::Button::new(RichText::new("▶ Start").strong().color(if can_start {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(130, 135, 140)
+                }))
+                .fill(if can_start {
+                    AppColors::START_GREEN
+                } else {
+                    Color32::from_rgb(45, 52, 48)
+                })
+                .corner_radius(CornerRadius::same(5));
 
             if ui.add_enabled(can_start, start_btn).clicked() {
                 app.stats.set_error(None);
@@ -305,21 +308,18 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 app.start_time = Some(Instant::now());
             }
 
-            let stop_btn = egui::Button::new(
-                RichText::new("⏹ Stop")
-                    .strong()
-                    .color(if is_running {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(130, 135, 140)
-                    }),
-            )
-            .fill(if is_running {
-                AppColors::STOP_RED
-            } else {
-                Color32::from_rgb(60, 44, 46)
-            })
-            .corner_radius(CornerRadius::same(5));
+            let stop_btn =
+                egui::Button::new(RichText::new("⏹ Stop").strong().color(if is_running {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(130, 135, 140)
+                }))
+                .fill(if is_running {
+                    AppColors::STOP_RED
+                } else {
+                    Color32::from_rgb(60, 44, 46)
+                })
+                .corner_radius(CornerRadius::same(5));
 
             if ui.add_enabled(is_running, stop_btn).clicked() {
                 let _ = app.cmd_tx.send(WorkerCommand::StopMeasurement);

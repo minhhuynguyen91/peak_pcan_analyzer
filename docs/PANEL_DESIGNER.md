@@ -33,11 +33,21 @@ Every panel window has a two-state switcher in its toolbar:
 - **Preview Mode** — the normal runtime view. Widgets are interactive and show
   live data.
 - **Design Mode** — editing view with the widget palette, grid, canvas
-  selection/resize handles, and the Property Inspector. Design Mode is
-  automatically disabled while acquisition is running; stop measurement first.
-  The widget palette on the left and the Property Inspector on the right keep
-  fixed widths when the panel window is enlarged; the canvas and its grid
-  expand to fill the remaining space.
+  selection/resize handles, and the Property Inspector. Design Mode stays
+  available while acquisition is running: bound widgets continue to show live
+  values but are read-only, so they never accept clicks/drags or write to their
+  bindings while you calibrate thresholds. A green **● Live (read-only)**
+  indicator appears in the toolbar when Design Mode is live. The widget palette
+  on the left and the Property Inspector on the right keep fixed widths when
+  the panel window is enlarged; the canvas and its grid expand to fill the
+  remaining space.
+
+Closing a panel window with unsaved design changes opens an **Unsaved panel
+changes** prompt with **Save Panel...** (export a `.panel.json` file and close
+after a successful write), **Discard** (close without saving), and **Cancel**
+(keep editing). Behaviour is unchanged when there are no unsaved changes.
+Saving the workspace session with **Save Config** also marks every panel as
+saved.
 
 In Design Mode the toolbar also shows:
 
@@ -55,8 +65,12 @@ In Design Mode the toolbar also shows:
   Mode, **Cmd/Ctrl + mouse wheel** zooms around the pointer.
 - **Rulers** / **Guides** / **Minimap** — toggle the screen-space rulers,
   draggable guide lines, and bottom-right canvas overview.
+- **Diagnostics** — toggles a small overlay showing FPS, frame time, estimated
+  UI work per frame, widget totals (drawn/culled), and the number of widgets
+  whose live value changed on the latest snapshot rebuild.
 - **Export Panel** — writes a self-contained `.panel.json` file (see
-  [Panel export format](#panel-export-format)).
+  [Panel export format](#panel-export-format)) and clears the panel's unsaved
+  state.
 - **Env Vars** — shortcut button in the panel toolbar. Environment variables
   are workspace-global, so this opens the same global Environment Variables
   editor as the main toolbar's **Env Vars** button.
@@ -207,6 +221,13 @@ and **Visibility** tabs let you focus on one property group at a time. Under
 - **Environment Variable** — choose a variable from the **Variable** drop-down.
   Variables are defined in the Environment Variables window.
 
+Under **Write access**, enable **Read-only binding** to display live bound
+values while preventing the widget from writing to its binding in Preview Mode
+(the widget remains fully editable in the designer). Display-only widget kinds
+such as LEDs, numeric displays, gauges, progress bars, text outputs, and group
+boxes are always read-only automatically. The setting is stored per widget as
+`"read_only": true` and defaults to `false` for older files.
+
 ### Runtime behavior
 
 - Frames recorded in the trace (RX and TX) are decoded against the loaded DBC
@@ -234,6 +255,27 @@ and **Visibility** tabs let you focus on one property group at a time. Under
   shows prefix + text + suffix; `Text Input` edits the string value of an
   environment variable), while all other widgets read and write numeric
   (`f64`) values. Text Label is static text and ignores its binding.
+
+### Performance on large panels
+
+The designer is designed to stay responsive with 100+ widgets:
+
+- Widget draw order (Group Box background layer first, then z-order) is cached
+  and only recomputed when widget IDs or layers change. Moving/resizing does
+  not invalidate it.
+- Widgets outside the visible canvas viewport are culled from painting and
+  interaction; the background grid is also clipped to the visible area.
+- Live DBC values are tracked per panel: a signal update only bumps the
+  revision of panels bound to that signal, and each panel rebuilds its value
+  snapshot only when one of its own bound values or referenced environment
+  variables changes. Value snapshots also report which widget IDs changed.
+- Undo/redo history stores compact reversible deltas (only added, removed, or
+  modified widgets plus ID order arrays) instead of full panel snapshots, and
+  coalesces rapid edits such as drags and typing. Inspector edits clone only the
+  edited widget. Copy/paste stores only the selected widgets in the shared
+  clipboard.
+- Bindings are synchronized into the runtime only when the panel's DBC binding
+  fingerprint changes; snapshot reads reuse the cached value table.
 
 ## Environment Variables
 
@@ -333,7 +375,8 @@ restart, variables with **Reset on Restart** enabled return to
             "label": "Ignition"
           }
         },
-        "hidden": false
+        "hidden": false,
+        "read_only": false
       }
     ]
   },
@@ -364,6 +407,9 @@ restart, variables with **Reset on Restart** enabled return to
 - Colors are `[r, g, b, a]` byte arrays.
 - `guides` is an optional list of `{ "axis": "Vertical"|"Horizontal", "position": 123.0 }`
   layout guides; older files without `guides` load with no guides.
+- `read_only` is an optional per-widget boolean; older files without it load
+  with writable interactive bindings (`false`). Display-only widget kinds are
+  implicitly read-only regardless of this field.
 - On **Import Panel...**, both the envelope above and a legacy bare
   `PanelDefinition` object (just the `panel` contents) are accepted. The bare
   form imports with no environment variables.

@@ -108,6 +108,23 @@ pub struct PanelEditorTransientState {
     /// Fingerprint of the DBC bindings last synchronized into the runtime.
     /// When unchanged, no per-repaint binding registry work is done.
     pub(crate) synced_bindings_fingerprint: Option<u64>,
+    /// Cached widget draw order (GroupBox layer first, then z-order) keyed by
+    /// a fingerprint of widget IDs and layers.
+    layer_cache_fingerprint: Option<u64>,
+    layer_order: Vec<usize>,
+    /// Widgets whose display value changed on the last snapshot rebuild.
+    last_changed_widgets: Vec<u64>,
+    /// Unsaved-changes prompt visibility for the panel close button.
+    close_prompt: bool,
+    /// Diagnostics overlay toggle and rolling frame metrics.
+    pub show_diagnostics: bool,
+    diag_last_frame: Option<std::time::Instant>,
+    diag_frame_ema_ms: f32,
+    diag_work_ema_ms: f32,
+    diag_fps: f32,
+    diag_total_widgets: usize,
+    diag_drawn_widgets: usize,
+    diag_culled_widgets: usize,
 }
 
 impl Default for PanelEditorTransientState {
@@ -147,6 +164,18 @@ impl Default for PanelEditorTransientState {
             cached_env_fingerprint: 0,
             cached_values: None,
             synced_bindings_fingerprint: None,
+            layer_cache_fingerprint: None,
+            layer_order: Vec::new(),
+            last_changed_widgets: Vec::new(),
+            close_prompt: false,
+            show_diagnostics: false,
+            diag_last_frame: None,
+            diag_frame_ema_ms: 0.0,
+            diag_work_ema_ms: 0.0,
+            diag_fps: 0.0,
+            diag_total_widgets: 0,
+            diag_drawn_widgets: 0,
+            diag_culled_widgets: 0,
         }
     }
 }
@@ -257,6 +286,24 @@ fn dbc_bindings_fingerprint(panel: &PanelDefinition) -> u64 {
             }
             _ => hash = fnv_update(hash, &[0]),
         }
+    }
+    hash
+}
+
+/// Fingerprint of widget IDs and their background layer (Group Box vs.
+/// normal) so the draw order can be cached across repaints. Moving/resizing a
+/// widget does not change the order; add/delete/reorder does.
+fn layer_order_fingerprint(panel: &PanelDefinition) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv_update(hash, &(panel.widgets.len() as u64).to_le_bytes());
+    for widget in &panel.widgets {
+        hash = fnv_update(hash, &widget.id.to_le_bytes());
+        let layer = if matches!(widget.kind, WidgetKind::GroupBox { .. }) {
+            0u8
+        } else {
+            1u8
+        };
+        hash = fnv_update(hash, &[layer]);
     }
     hash
 }
@@ -585,6 +632,9 @@ fn render_panel_canvas(
             ui.allocate_exact_size(virtual_size, egui::Sense::click_and_drag());
         let canvas_origin = canvas_rect.min;
         let painter = ui.painter_at(canvas_rect);
+        // Visible viewport in screen coordinates, used to skip painting and
+        // interacting with widgets outside the visible canvas area.
+        let visible_rect = canvas_rect.intersect(ui.clip_rect());
         let to_screen =
             |x: f32, y: f32| egui::pos2(canvas_origin.x + x * zoom, canvas_origin.y + y * zoom);
         let to_world = |p: egui::Pos2| {
@@ -612,11 +662,14 @@ fn render_panel_canvas(
             );
             painter.rect_filled(panel_rect, 0.0, egui::Color32::from_gray(40));
             let step = grid_size * zoom;
-            if step >= 3.0 {
-                let mut x = canvas_origin.x;
-                while x <= canvas_rect.right() {
-                    let mut y = canvas_origin.y;
-                    while y <= canvas_rect.bottom() {
+            if step >= 3.0 && visible_rect.is_positive() {
+                let mut x = canvas_origin.x
+                    + ((visible_rect.left() - canvas_origin.x) / step).floor() * step;
+                let y_start = canvas_origin.y
+                    + ((visible_rect.top() - canvas_origin.y) / step).floor() * step;
+                while x <= visible_rect.right() {
+                    let mut y = y_start;
+                    while y <= visible_rect.bottom() {
                         painter.circle_filled(
                             egui::Pos2::new(x, y),
                             1.0,
@@ -640,18 +693,33 @@ fn render_panel_canvas(
         let mut widget_interaction_this_frame = false;
         let mut widget_clicked_this_frame = false;
 
-        // sort: GroupBox first (background layer), everything else on top.
-        // Within each layer the Vec order is the z-order (undoable).
-        let mut order: Vec<usize> = (0..panel.widgets.len()).collect();
-        order.sort_by_key(|&i| {
-            if matches!(panel.widgets[i].kind, WidgetKind::GroupBox { .. }) {
-                0
-            } else {
-                1
-            }
-        });
+        // GroupBox first (background layer), everything else on top. Within
+        // each layer the Vec order is the z-order (undoable). The order is
+        // cached and only recomputed when widget IDs/layers change.
+        let layer_fp = layer_order_fingerprint(panel);
+        if transient.layer_cache_fingerprint != Some(layer_fp)
+            || transient.layer_order.len() != panel.widgets.len()
+        {
+            let mut order: Vec<usize> = (0..panel.widgets.len()).collect();
+            order.sort_by_key(|&i| {
+                if matches!(panel.widgets[i].kind, WidgetKind::GroupBox { .. }) {
+                    0
+                } else {
+                    1
+                }
+            });
+            transient.layer_cache_fingerprint = Some(layer_fp);
+            transient.layer_order = order;
+        }
+        let order_len = transient.layer_order.len();
+        let mut drawn_widgets = 0usize;
+        let mut culled_widgets = 0usize;
 
-        for &idx in &order {
+        for order_pos in 0..order_len {
+            let idx = transient.layer_order[order_pos];
+            if idx >= panel.widgets.len() {
+                continue;
+            }
             let (widget_id, pos, size, hidden) = {
                 let w = &panel.widgets[idx];
                 (w.id, w.pos, w.size, w.hidden)
@@ -660,6 +728,11 @@ fn render_panel_canvas(
                 to_screen(pos[0], pos[1]),
                 egui::vec2(size[0] * zoom, size[1] * zoom),
             );
+            if !widget_rect.intersects(visible_rect) {
+                culled_widgets += 1;
+                continue;
+            }
+            drawn_widgets += 1;
 
             // Render the widget (or hide it). Hidden widgets are omitted
             // from Preview Mode and shown as a ghost outline in Design Mode.
@@ -708,7 +781,7 @@ fn render_panel_canvas(
                                 },
                             )
                             .inner;
-                        if !design_mode {
+                        if w.can_write_binding(design_mode) {
                             if let Some(txt) = new_text {
                                 pending_text_writes.push((w.binding.clone(), txt));
                             }
@@ -754,7 +827,7 @@ fn render_panel_canvas(
                                 },
                             )
                             .inner;
-                        if !design_mode {
+                        if w.can_write_binding(design_mode) {
                             if let Some(val) = new_val {
                                 pending_writes.push((w.binding.clone(), val));
                             }
@@ -918,6 +991,10 @@ fn render_panel_canvas(
                 }
             }
         }
+
+        transient.diag_total_widgets = panel.widgets.len();
+        transient.diag_drawn_widgets = drawn_widgets;
+        transient.diag_culled_widgets = culled_widgets;
 
         // Rubber-band marquee selection on empty canvas.
         if design_mode && !space_held && !widget_interaction_this_frame {
@@ -1850,7 +1927,9 @@ fn render_inspector_panel(
     let sel_id = transient.primary_selected();
     let mut delete_requested = false;
     if let Some(sel_id) = sel_id {
-        let before = PanelSnapshot::capture(panel);
+        // Only the edited widget is cloned so inspector edits avoid cloning
+        // the whole panel every repaint and history entries stay deltas.
+        let before_widget = panel.widgets.iter().find(|w| w.id == sel_id).cloned();
         let sel_before = transient.selected_widgets.clone();
         let env_var_names: Vec<String> = {
             let mut names: Vec<String> = env_vars.keys().cloned().collect();
@@ -1916,15 +1995,16 @@ fn render_inspector_panel(
                 },
             );
         } else if changed {
-            let after = PanelSnapshot::capture(panel);
-            let key = format!("inspector:{sel_id}");
-            transient.history.record_change(
-                before,
-                after,
-                sel_before,
-                transient.selected_widgets.clone(),
-                Some(&key),
-            );
+            if let Some(before_widget) = before_widget {
+                let key = format!("inspector:{sel_id}");
+                transient.history.record_widget_change(
+                    panel,
+                    &before_widget,
+                    sel_before,
+                    transient.selected_widgets.clone(),
+                    Some(&key),
+                );
+            }
         }
         if let Some(message) = transient.editor_message.as_deref() {
             ui.add_space(4.0);
@@ -1972,19 +2052,36 @@ pub fn show_panel_popup(
             .with_title(title)
             .with_inner_size(canvas_size),
         move |popup_ctx, _class| {
+            let frame_start = std::time::Instant::now();
             theme::apply_theme(popup_ctx, dark_mode);
+            stats.register_panel_repaint_context(panel_id, popup_ctx.clone());
 
             let is_running = stats.is_running.load(Ordering::Relaxed);
 
             if popup_ctx.input(|i| i.viewport().close_requested()) {
-                win_state.lock().unwrap().is_open = false;
-                stats.panel_runtime.release_panel_bindings(panel_id);
-                if let Ok(mut transient_guard) = transient.lock() {
-                    transient_guard.synced_bindings_fingerprint = None;
-                    transient_guard.cached_values = None;
-                    transient_guard.cached_runtime_revision = None;
+                let dirty = transient
+                    .lock()
+                    .map(|guard| guard.history.is_dirty())
+                    .unwrap_or(false);
+                if dirty {
+                    // Intercept the OS close request and let the user decide
+                    // whether to save, discard, or keep editing.
+                    popup_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if let Ok(mut guard) = transient.lock() {
+                        guard.close_prompt = true;
+                    }
+                } else {
+                    win_state.lock().unwrap().is_open = false;
+                    stats.panel_runtime.release_panel_bindings(panel_id);
+                    stats.unregister_panel_repaint_context(panel_id);
+                    if let Ok(mut transient_guard) = transient.lock() {
+                        transient_guard.synced_bindings_fingerprint = None;
+                        transient_guard.cached_values = None;
+                        transient_guard.cached_runtime_revision = None;
+                        transient_guard.cached_env_fingerprint = 0;
+                    }
+                    return;
                 }
-                return;
             }
 
             let mut env_guard = match stats.env_vars.lock() {
@@ -2011,11 +2108,17 @@ pub fn show_panel_popup(
             // the focused viewport; treat this panel as focused while drawn.
             transient_guard.focused = true;
 
-            let mut design_mode = win_guard.design_mode && !is_running;
+            // Design Mode stays available while acquisition is running so
+            // designers can calibrate thresholds against live read-only values.
+            let mut design_mode = win_guard.design_mode;
 
             // 1. Per-panel toolbar: prominent two-state mode switcher.
-            let toolbar_before = PanelSnapshot::capture(&panel_guard);
-            let toolbar_sel_before = transient_guard.selected_widgets.clone();
+            // Editable toolbar values are copied locally and committed only
+            // when they actually changed, avoiding a full snapshot clone every
+            // frame.
+            let mut toolbar_title = panel_guard.title.clone();
+            let mut toolbar_grid = panel_guard.grid_size;
+            let mut toolbar_canvas = panel_guard.canvas_size;
             let mut undo_clicked = false;
             let mut redo_clicked = false;
             egui::TopBottomPanel::top(egui::Id::new(("panel_toolbar", panel_id))).show(
@@ -2025,11 +2128,23 @@ pub fn show_panel_popup(
                         if ui.selectable_label(!design_mode, "Preview Mode").clicked() {
                             design_mode = false;
                         }
-                        ui.add_enabled_ui(!is_running, |ui| {
-                            if ui.selectable_label(design_mode, "Design Mode").clicked() {
-                                design_mode = true;
-                            }
-                        });
+                        if ui
+                            .selectable_label(design_mode, "Design Mode")
+                            .on_hover_text("Edit layout while live bound values update read-only")
+                            .clicked()
+                        {
+                            design_mode = true;
+                        }
+                        if design_mode && is_running {
+                            ui.label(
+                                egui::RichText::new("● Live (read-only)")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(46, 160, 67)),
+                            )
+                            .on_hover_text("Bound widgets show live values while Design Mode is active");
+                        }
+                        ui.toggle_value(&mut transient_guard.show_diagnostics, "Diagnostics")
+                            .on_hover_text("Show FPS, frame/CPU timing, culling and value-change stats");
 
                         if design_mode {
                             ui.separator();
@@ -2056,27 +2171,25 @@ pub fn show_panel_popup(
                             ui.separator();
                             ui.label("Title:");
                             ui.add(
-                                egui::TextEdit::singleline(&mut panel_guard.title)
+                                egui::TextEdit::singleline(&mut toolbar_title)
                                     .desired_width(140.0),
                             );
                             ui.separator();
                             ui.label("Grid:");
-                            let mut grid = panel_guard.grid_size;
-                            ui.add(egui::DragValue::new(&mut grid).range(4.0..=64.0));
-                            panel_guard.grid_size = grid;
+                            ui.add(egui::DragValue::new(&mut toolbar_grid).range(4.0..=64.0));
                             ui.toggle_value(&mut transient_guard.snap_to_grid, "Snap");
                             ui.toggle_value(&mut transient_guard.smart_guides, "Smart Snaps")
                                 .on_hover_text("Snap to widget edges/centers and guide lines");
                             ui.separator();
                             ui.label("Canvas:");
                             ui.add(
-                                egui::DragValue::new(&mut panel_guard.canvas_size[0])
+                                egui::DragValue::new(&mut toolbar_canvas[0])
                                     .range(240.0..=4096.0)
                                     .speed(1.0)
                                     .prefix("W "),
                             );
                             ui.add(
-                                egui::DragValue::new(&mut panel_guard.canvas_size[1])
+                                egui::DragValue::new(&mut toolbar_canvas[1])
                                     .range(240.0..=4096.0)
                                     .speed(1.0)
                                     .prefix("H "),
@@ -2084,8 +2197,8 @@ pub fn show_panel_popup(
                             let current_preset = CANVAS_PRESETS
                                 .iter()
                                 .find(|(_, size)| {
-                                    (size[0] - panel_guard.canvas_size[0]).abs() < 0.5
-                                        && (size[1] - panel_guard.canvas_size[1]).abs() < 0.5
+                                    (size[0] - toolbar_canvas[0]).abs() < 0.5
+                                        && (size[1] - toolbar_canvas[1]).abs() < 0.5
                                 })
                                 .map(|(label, _)| *label)
                                 .unwrap_or("Custom");
@@ -2104,7 +2217,7 @@ pub fn show_panel_popup(
                                     }
                                 });
                             if let Some(size) = chosen_preset {
-                                panel_guard.canvas_size = size;
+                                toolbar_canvas = size;
                             }
                             ui.separator();
                             ui.label("Zoom:");
@@ -2128,7 +2241,7 @@ pub fn show_panel_popup(
                                 .on_hover_text("Fit canvas to view")
                                 .clicked()
                             {
-                                transient_guard.fit_to_view(panel_guard.canvas_size);
+                                transient_guard.fit_to_view(toolbar_canvas);
                             }
                             ui.separator();
                             ui.toggle_value(&mut transient_guard.show_rulers, "Rulers");
@@ -2145,7 +2258,10 @@ pub fn show_panel_popup(
                                     let export =
                                         PanelExportFile::from_panel(&*panel_guard, &*env_guard);
                                     if let Ok(json) = serde_json::to_string_pretty(&export) {
-                                        let _ = std::fs::write(path, json);
+                                        if std::fs::write(path, json).is_ok() {
+                                            transient_guard.history.mark_saved();
+                                            transient_guard.set_editor_message("Panel saved");
+                                        }
                                     }
                                 }
                             }
@@ -2180,18 +2296,18 @@ pub fn show_panel_popup(
                 let selection = &mut t.selected_widgets;
                 history.redo(&mut *panel_guard, selection);
                 transient_guard.clear_editor_message();
-            } else {
-                let toolbar_after = PanelSnapshot::capture(&panel_guard);
-                if toolbar_before != toolbar_after {
-                    let sel_after = transient_guard.selected_widgets.clone();
-                    transient_guard.history.record_change(
-                        toolbar_before,
-                        toolbar_after,
-                        toolbar_sel_before,
-                        sel_after,
-                        Some("toolbar"),
-                    );
-                }
+            } else if panel_guard.title != toolbar_title
+                || panel_guard.grid_size != toolbar_grid
+                || panel_guard.canvas_size != toolbar_canvas
+            {
+                let t = &mut *transient_guard;
+                let history = &mut t.history;
+                let selection = &mut t.selected_widgets;
+                history.record_mutation(&mut *panel_guard, selection, Some("toolbar"), |p, _| {
+                    p.title = toolbar_title;
+                    p.grid_size = toolbar_grid;
+                    p.canvas_size = toolbar_canvas;
+                });
             }
 
             // 2. Body: fixed-width palette and inspector side panels in Design
@@ -2243,6 +2359,7 @@ pub fn show_panel_popup(
                                                             binding: DataBinding::None,
                                                             kind,
                                                             hidden: false,
+                                                            read_only: false,
                                                         });
                                                         *sel = vec![new_id];
                                                     },
@@ -2277,15 +2394,20 @@ pub fn show_panel_popup(
             if transient_guard.synced_bindings_fingerprint != Some(bindings_fingerprint) {
                 runtime.sync_panel_bindings(panel_id, &panel_guard.widgets);
                 transient_guard.synced_bindings_fingerprint = Some(bindings_fingerprint);
+                // Newly bound/rebound widgets must resolve their current value
+                // on the next snapshot rebuild.
+                transient_guard.cached_runtime_revision = None;
             }
-            let revision = runtime.revision();
+            let revision = runtime.panel_revision(panel_id);
             let env_fingerprint = env_binding_fingerprint(&panel_guard, &env_guard);
             if transient_guard.cached_values.is_none()
                 || transient_guard.cached_runtime_revision != Some(revision)
                 || transient_guard.cached_env_fingerprint != env_fingerprint
             {
-                transient_guard.cached_values =
-                    Some(runtime.snapshot_panel(&panel_guard, &env_guard));
+                let previous = transient_guard.cached_values.take().unwrap_or_default();
+                let next = runtime.snapshot_panel(&panel_guard, &env_guard);
+                transient_guard.last_changed_widgets = next.changed_widget_ids(&previous);
+                transient_guard.cached_values = Some(next);
                 transient_guard.cached_runtime_revision = Some(revision);
                 transient_guard.cached_env_fingerprint = env_fingerprint;
             }
@@ -2333,6 +2455,158 @@ pub fn show_panel_popup(
                         });
                     });
                 popup_ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+
+            // Diagnostics overlay: FPS/frame timing, UI work estimate, widget
+            // counts, culling and live value-change tracking.
+            let diag_snapshot = if transient_guard.show_diagnostics {
+                let now = std::time::Instant::now();
+                if let Some(last) = transient_guard.diag_last_frame {
+                    let dt_ms = now.duration_since(last).as_secs_f32() * 1000.0;
+                    if dt_ms > 0.0001 {
+                        let clamped = dt_ms.min(1000.0);
+                        transient_guard.diag_frame_ema_ms = if transient_guard.diag_frame_ema_ms
+                            <= 0.0
+                        {
+                            clamped
+                        } else {
+                            transient_guard.diag_frame_ema_ms * 0.85 + clamped * 0.15
+                        };
+                        transient_guard.diag_fps =
+                            1000.0 / transient_guard.diag_frame_ema_ms.max(0.001);
+                    }
+                }
+                transient_guard.diag_last_frame = Some(now);
+                let work_ms = now.duration_since(frame_start).as_secs_f32() * 1000.0;
+                transient_guard.diag_work_ema_ms = if transient_guard.diag_work_ema_ms <= 0.0 {
+                    work_ms
+                } else {
+                    transient_guard.diag_work_ema_ms * 0.85 + work_ms * 0.15
+                };
+                Some((
+                    transient_guard.diag_fps,
+                    transient_guard.diag_frame_ema_ms,
+                    transient_guard.diag_work_ema_ms,
+                    transient_guard.diag_total_widgets,
+                    transient_guard.diag_drawn_widgets,
+                    transient_guard.diag_culled_widgets,
+                    transient_guard.last_changed_widgets.len(),
+                ))
+            } else {
+                transient_guard.diag_last_frame = None;
+                None
+            };
+            if let Some((
+                fps,
+                frame_ms,
+                work_ms,
+                total_widgets,
+                drawn_widgets,
+                culled_widgets,
+                changed_widgets,
+            )) = diag_snapshot
+            {
+                egui::Area::new(egui::Id::new(("panel_diagnostics", panel_id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 48.0))
+                    .interactable(false)
+                    .show(popup_ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{fps:.1} FPS  |  {frame_ms:.1} ms"))
+                                    .strong()
+                                    .monospace(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "UI work: {work_ms:.2} ms  |  Changed: {changed_widgets}"
+                                ))
+                                .small()
+                                .monospace(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Widgets: {total_widgets}  Drawn: {drawn_widgets}  Culled: {culled_widgets}"
+                                ))
+                                .small()
+                                .monospace(),
+                            );
+                        });
+                    });
+                popup_ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+
+            if transient_guard.close_prompt {
+                let mut save_clicked = false;
+                let mut discard_clicked = false;
+                let mut cancel_clicked = false;
+                egui::Modal::new(egui::Id::new(("panel_close_prompt", panel_id))).show(
+                    popup_ctx,
+                    |ui| {
+                        ui.set_max_width(420.0);
+                        ui.heading("Unsaved panel changes");
+                        ui.add_space(4.0);
+                        ui.label(
+                            "This panel has unsaved design changes. Save a panel file before closing?",
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Save Panel...")
+                                .on_hover_text("Export the panel to a .panel.json file")
+                                .clicked()
+                            {
+                                save_clicked = true;
+                            }
+                            if ui
+                                .button("Discard")
+                                .on_hover_text("Close without saving design changes")
+                                .clicked()
+                            {
+                                discard_clicked = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel_clicked = true;
+                            }
+                        });
+                    },
+                );
+
+                let mut close_now = false;
+                if save_clicked {
+                    let default_name = format!("{}.panel.json", panel_guard.title);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Panel JSON", &["panel.json", "json"])
+                        .set_file_name(&default_name)
+                        .save_file()
+                    {
+                        let export = PanelExportFile::from_panel(&*panel_guard, &*env_guard);
+                        if let Ok(json) = serde_json::to_string_pretty(&export) {
+                            if std::fs::write(path, json).is_ok() {
+                                transient_guard.history.mark_saved();
+                                close_now = true;
+                            } else {
+                                transient_guard.set_editor_message("Failed to save panel");
+                            }
+                        }
+                    }
+                } else if discard_clicked {
+                    close_now = true;
+                } else if cancel_clicked {
+                    transient_guard.close_prompt = false;
+                }
+
+                if close_now {
+                    transient_guard.close_prompt = false;
+                    win_guard.is_open = false;
+                    stats.panel_runtime.release_panel_bindings(panel_id);
+                    stats.unregister_panel_repaint_context(panel_id);
+                    transient_guard.synced_bindings_fingerprint = None;
+                    transient_guard.cached_values = None;
+                    transient_guard.cached_runtime_revision = None;
+                    transient_guard.cached_env_fingerprint = 0;
+                    return;
+                }
             }
 
             win_guard.design_mode = design_mode;

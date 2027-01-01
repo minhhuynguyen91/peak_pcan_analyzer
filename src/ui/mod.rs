@@ -324,6 +324,27 @@ mod tests {
     }
 
     #[test]
+    fn save_config_marks_panel_history_saved() {
+        use crate::ui::panel_panel::PanelEditorTransientState;
+
+        let mut app = test_app();
+        let transient = Arc::new(Mutex::new(PanelEditorTransientState::default()));
+        {
+            let mut t = transient.lock().unwrap();
+            let mut panel = app.panels[0].lock().unwrap();
+            let mut selection = Vec::new();
+            t.history
+                .record_mutation(&mut panel, &mut selection, Some("test"), |p, _| {
+                    p.title = "Edited".to_string();
+                });
+            assert!(t.history.is_dirty());
+        }
+        app.panel_editor_transient.insert(1, transient.clone());
+        app.mark_all_panels_saved();
+        assert!(!transient.lock().unwrap().history.is_dirty());
+    }
+
+    #[test]
     fn import_panel_supports_export_envelope_and_legacy_definition() {
         let mut app = test_app();
         let export = PanelExportFile::from_panel(
@@ -342,6 +363,7 @@ mod tests {
                     },
                     kind: WidgetKind::default(),
                     hidden: false,
+                    read_only: false,
                 }],
             },
             &HashMap::from([(
@@ -520,6 +542,7 @@ impl PcanProFdApp {
                                 label: "Switch".to_string(),
                             },
                             hidden: false,
+                            read_only: false,
                         },
                         PanelWidget {
                             id: 2,
@@ -534,6 +557,7 @@ impl PcanProFdApp {
                                 label: "LED".to_string(),
                             },
                             hidden: false,
+                            read_only: false,
                         },
                         PanelWidget {
                             id: 3,
@@ -549,6 +573,7 @@ impl PcanProFdApp {
                                 send_on_change: false,
                             },
                             hidden: false,
+                            read_only: false,
                         },
                     ],
                 };
@@ -589,11 +614,22 @@ impl PcanProFdApp {
             state.lock().unwrap().is_open = false;
         }
         self.stats.panel_runtime.release_panel_bindings(panel_id);
+        self.stats.unregister_panel_repaint_context(panel_id);
         if let Some(transient) = self.panel_editor_transient.get(&panel_id) {
             if let Ok(mut transient_guard) = transient.lock() {
                 transient_guard.synced_bindings_fingerprint = None;
                 transient_guard.cached_values = None;
                 transient_guard.cached_runtime_revision = None;
+                transient_guard.cached_env_fingerprint = 0;
+            }
+        }
+    }
+
+    /// Mark every open panel's editor history as saved (workspace Save Config).
+    pub fn mark_all_panels_saved(&mut self) {
+        for transient in self.panel_editor_transient.values() {
+            if let Ok(mut guard) = transient.lock() {
+                guard.history.mark_saved();
             }
         }
     }
@@ -601,6 +637,7 @@ impl PcanProFdApp {
     /// Remove a panel and its window state, keeping `active_panel_idx` valid.
     pub fn remove_panel(&mut self, panel_id: u64) {
         self.stats.panel_runtime.release_panel_bindings(panel_id);
+        self.stats.unregister_panel_repaint_context(panel_id);
         self.panels.retain(|p| p.lock().unwrap().id != panel_id);
         self.panel_windows.remove(&panel_id);
         self.panel_editor_transient.remove(&panel_id);

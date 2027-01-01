@@ -48,7 +48,10 @@ pub fn render_widget(
 ) -> Option<f64> {
     let rect = rect.shrink(2.0);
     let base_id = ui.id().with(("panel_widget_id", widget.id));
-    match &widget.kind {
+    // Design Mode and read-only bindings still display live values but never
+    // accept widget interaction or produce writes back to the binding.
+    let edit_mode = edit_mode || widget.is_binding_read_only();
+    let outcome = match &widget.kind {
         WidgetKind::Led {
             on_value,
             off_value,
@@ -443,6 +446,11 @@ pub fn render_widget(
             None
         }
         WidgetKind::TextInput { .. } | WidgetKind::TextOutput { .. } => None,
+    };
+    if edit_mode {
+        None
+    } else {
+        outcome
     }
 }
 
@@ -455,6 +463,7 @@ pub fn render_text_widget(
     edit_mode: bool,
 ) -> Option<String> {
     let rect = rect.shrink(2.0);
+    let edit_mode = edit_mode || widget.is_binding_read_only();
     match &widget.kind {
         WidgetKind::TextInput {
             placeholder,
@@ -906,7 +915,9 @@ fn render_numeric_input(
     if !unit.is_empty() {
         drag = drag.suffix(format!(" {unit}"));
     }
-    let drag_response = ui.put(dv_rect, drag);
+    let drag_response = ui
+        .add_enabled_ui(!edit_mode, |ui| ui.put(dv_rect, drag))
+        .inner;
     let painter = ui.painter();
     if !label.is_empty() {
         let galley = painter.layout_no_wrap(
@@ -990,8 +1001,10 @@ fn render_slider(
         crate::panel::Orientation::Horizontal => {
             let mut slider = egui::Slider::new(&mut value, min..=max);
             slider = slider.text("");
-            let sr = ui.put(slider_rect, slider);
-            if sr.changed() {
+            let sr = ui
+                .add_enabled_ui(!edit_mode, |ui| ui.put(slider_rect, slider))
+                .inner;
+            if !edit_mode && sr.changed() {
                 value = value.clamp(min, max);
                 return Some(value);
             }
@@ -1017,7 +1030,7 @@ fn render_slider(
                 Vec2::new(track_w, thumb_h),
             );
             let mut changed = false;
-            if response.dragged() {
+            if !edit_mode && response.dragged() {
                 let delta = response.drag_delta().y;
                 let range = track_h - thumb_h;
                 let new_t = ((thumb_y - track_rect.top()) - delta) / range.max(1.0);
@@ -1070,7 +1083,7 @@ fn render_button(
     edit_mode: bool,
 ) -> Response {
     let sense = if edit_mode {
-        Sense::click()
+        Sense::hover()
     } else {
         Sense::click_and_drag()
     };
