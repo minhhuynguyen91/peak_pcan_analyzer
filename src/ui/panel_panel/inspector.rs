@@ -1,3 +1,4 @@
+use crate::panel::editor::widget_size_presets;
 use crate::panel::{ChannelId, DataBinding, PanelWidget, WidgetKind};
 use crate::ui::panel_panel::InspectorTab;
 use eframe::egui;
@@ -79,6 +80,21 @@ pub fn render_inspector(
                     changed = true;
                 }
             });
+            let mut preset_size: Option<[f32; 2]> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Presets:");
+                for &(label, size) in widget_size_presets(&widget.kind) {
+                    if ui.small_button(label).clicked() {
+                        preset_size = Some(size);
+                    }
+                }
+            });
+            if let Some(size) = preset_size {
+                if widget.size != size {
+                    widget.size = size;
+                    changed = true;
+                }
+            }
 
             ui.add_space(4.0);
             if ui.button("Delete Widget").clicked() {

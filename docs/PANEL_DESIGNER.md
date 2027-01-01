@@ -45,8 +45,16 @@ In Design Mode the toolbar also shows:
   name).
 - **Grid** — grid spacing in canvas units, 4–64 (default 16).
 - **Undo / Redo** — step through the panel's edit history (up to 100 steps).
-- **Snap** — snap widget positions/sizes to the grid while dragging, resizing,
-  and nudging.
+- **Grid** / **Snap** / **Smart Snaps** — grid spacing; snap moves/resizes to
+  the grid; and smart snap to widget edges, widget centers, canvas bounds, and
+  guide lines (pink alignment indicators show the active snap).
+- **Canvas** — resize the nominal panel canvas with the W/H fields or choose a
+  preset (**800×480**, **1024×600**, **1280×800**). The nominal panel bounds are
+  outlined on the design canvas and saved/exported with the panel.
+- **Zoom** — **−** / percentage / **+** / **Fit** controls (25%–300%). In Design
+  Mode, **Cmd/Ctrl + mouse wheel** zooms around the pointer.
+- **Rulers** / **Guides** / **Minimap** — toggle the screen-space rulers,
+  draggable guide lines, and bottom-right canvas overview.
 - **Export Panel** — writes a self-contained `.panel.json` file (see
   [Panel export format](#panel-export-format)).
 - **Env Vars** — shortcut button in the panel toolbar. Environment variables
@@ -70,6 +78,16 @@ In Design Mode the toolbar also shows:
   (type, geometry, style, binding, hidden flag). A **Copied** popup appears;
   press **Cmd/Ctrl+V** over a canvas to paste copies with fresh IDs and a
   cascading offset. **Cmd/Ctrl+X** cuts and **Cmd/Ctrl+D** duplicates.
+- **Zoom** with the toolbar controls, **Cmd/Ctrl + mouse wheel**, or use
+  **Fit** to frame the nominal canvas. Drag the bottom-right **minimap** to
+  pan across large canvases.
+- **Rulers** show canvas coordinates. Drag from the top ruler to create a
+  vertical guide, or from the left ruler to create a horizontal guide. Drag
+  existing guides to move them; right-click a guide to delete it. Guides are
+  saved in the panel definition and participate in smart snapping.
+- **Smart snapping** aligns the selection's edges and centers (or a resized
+  edge) to other widgets, canvas bounds, and guides; grid snapping is used on
+  axes without a smart-snap match.
 - Middle-mouse drag, or hold **Space** and drag with the left mouse button, to
   pan the scrollable canvas.
 - Widget coordinates stay anchored to the canvas origin, so resizing the OS
@@ -100,7 +118,8 @@ Shortcuts apply when the panel popup has focus and no text field is active:
 
 The palette contains 22 widget types. Each widget has a name/label, geometry,
 and a data binding; the Property Inspector exposes the type-specific properties
-listed below.
+listed below. The **Widget** tab also offers three type-appropriate **Size
+presets** (click a preset button to resize the widget).
 
 | Widget | Purpose | Properties |
 | --- | --- | --- |
@@ -153,6 +172,11 @@ actions:
 - **Copy Binding** / **Paste Binding** — copies the data binding and applies it
   to compatible selected widgets. Text Label widgets are skipped, and Text
   Input/Text Output only accept environment-variable bindings.
+- **Auto Layout** — arrange selected widgets as a **Row**, **Column**, **Grid**,
+  **Stack** (overlap at the same position), or **Form** (two-column
+  label/field pairs).
+- **Size → Match Size** — resize all selected widgets to the primary selection's
+  size.
 - **Align** — left, right, top, bottom, center horizontally, or center
   vertically relative to the selection bounding box.
 - **Z-Order** — bring to front, bring forward, send backward, or send to back.
@@ -338,6 +362,8 @@ restart, variables with **Reset on Restart** enabled return to
   variants such as `DataBinding::None` serialize as the string `"None"`.
 - `ChannelId` serializes as its numeric value (`1` = CAN 1, `2` = CAN 2).
 - Colors are `[r, g, b, a]` byte arrays.
+- `guides` is an optional list of `{ "axis": "Vertical"|"Horizontal", "position": 123.0 }`
+  layout guides; older files without `guides` load with no guides.
 - On **Import Panel...**, both the envelope above and a legacy bare
   `PanelDefinition` object (just the `panel` contents) are accepted. The bare
   form imports with no environment variables.

@@ -332,6 +332,7 @@ mod tests {
                 title: "Panel".to_string(),
                 canvas_size: [640.0, 480.0],
                 grid_size: 8.0,
+                guides: Vec::new(),
                 widgets: vec![PanelWidget {
                     id: 1,
                     pos: [48.0, 48.0],
@@ -384,6 +385,7 @@ mod tests {
             title: "Legacy".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: Vec::new(),
         };
         let legacy_path = temp_panel_path("legacy");
@@ -505,6 +507,7 @@ impl PcanProFdApp {
                     title: "Panel".to_string(),
                     canvas_size: [800.0, 600.0],
                     grid_size: 16.0,
+                    guides: Vec::new(),
                     widgets: vec![
                         PanelWidget {
                             id: 1,
@@ -662,6 +665,7 @@ impl PcanProFdApp {
             title: format!("Panel {}", new_id),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: Vec::new(),
         })));
         self.active_panel_idx = self.panels.len() - 1;

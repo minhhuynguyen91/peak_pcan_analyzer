@@ -365,6 +365,7 @@ mod tests {
             title: "Test Panel".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets,
         };
 
@@ -402,6 +403,7 @@ mod tests {
                 title: "Panel".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: vec![
                     widget(
                         1,
@@ -435,6 +437,7 @@ mod tests {
                 title: "Demo".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: vec![widget(10, DataBinding::None)],
             };
             let mut existing_panels = vec![Arc::new(Mutex::new(existing))];
@@ -452,6 +455,7 @@ mod tests {
                 title: "Demo".to_string(),
                 canvas_size: [640.0, 480.0],
                 grid_size: 8.0,
+                guides: Vec::new(),
                 widgets: vec![
                     widget(
                         1,
@@ -509,6 +513,7 @@ mod tests {
                 title: "A".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: vec![widget(7, DataBinding::None)],
             };
             let second = PanelDefinition {
@@ -516,6 +521,7 @@ mod tests {
                 title: "B".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: vec![widget(20, DataBinding::None)],
             };
             let mut existing_panels =
@@ -526,6 +532,7 @@ mod tests {
                 title: "Fresh".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: vec![widget(1, DataBinding::None)],
             };
             let export = PanelExportFile::from_panel(&exported, &EnvVarStore::new());
@@ -1279,6 +1286,22 @@ pub struct PanelWidget {
     pub hidden: bool,
 }
 
+/// Orientation of a canvas guide line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuideAxis {
+    /// Vertical line at `Guide::position` (canvas X coordinate).
+    Vertical,
+    /// Horizontal line at `Guide::position` (canvas Y coordinate).
+    Horizontal,
+}
+
+/// A non-printing layout guide drawn on the design canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    pub axis: GuideAxis,
+    pub position: f32,
+}
+
 /// A single drag-and-drop HMI panel definition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PanelDefinition {
@@ -1287,6 +1310,8 @@ pub struct PanelDefinition {
     pub canvas_size: [f32; 2],
     pub grid_size: f32,
     pub widgets: Vec<PanelWidget>,
+    #[serde(default)]
+    pub guides: Vec<Guide>,
 }
 
 /// Per-panel popup window persistence: whether the panel's popup window is open

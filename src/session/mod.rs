@@ -873,6 +873,7 @@ impl SessionConfig {
                 title: "Panel".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: Vec::new(),
             })));
         }
@@ -1725,6 +1726,7 @@ mod tests {
             title: "Imported Panel".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: vec![],
         };
         let mut cfg = sample_session_config();

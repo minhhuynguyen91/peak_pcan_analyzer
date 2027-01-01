@@ -1223,6 +1223,7 @@ BO_ 256 TestFd: 16 Node
             title: format!("Panel {id}"),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets,
         }
     }

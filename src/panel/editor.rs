@@ -4,7 +4,7 @@
 //! These types do not depend on egui so the editing model can be unit tested
 //! independently of the Panel Designer UI.
 
-use super::{DataBinding, PanelDefinition, PanelWidget, WidgetKind};
+use super::{DataBinding, GuideAxis, PanelDefinition, PanelWidget, WidgetKind};
 use std::time::{Duration, Instant};
 
 /// Maximum number of undo entries kept per panel.
@@ -21,6 +21,7 @@ pub struct PanelSnapshot {
     pub canvas_size: [f32; 2],
     pub grid_size: f32,
     pub widgets: Vec<PanelWidget>,
+    pub guides: Vec<super::Guide>,
 }
 
 impl PanelSnapshot {
@@ -30,6 +31,7 @@ impl PanelSnapshot {
             canvas_size: panel.canvas_size,
             grid_size: panel.grid_size,
             widgets: panel.widgets.clone(),
+            guides: panel.guides.clone(),
         }
     }
 
@@ -38,6 +40,7 @@ impl PanelSnapshot {
         panel.canvas_size = self.canvas_size;
         panel.grid_size = self.grid_size;
         panel.widgets = self.widgets.clone();
+        panel.guides = self.guides.clone();
     }
 }
 
@@ -488,6 +491,427 @@ pub fn widgets_intersecting_rect(
         .collect()
 }
 
+/// Arrangement modes offered by the multi-selection auto-layout helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoLayoutKind {
+    Row,
+    Column,
+    Grid,
+    Stack,
+    Form,
+}
+
+/// Arrange the selected widgets into rows, columns, a grid, a stack, or a
+/// label/field form. Returns true when any position changed.
+pub fn apply_auto_layout(panel: &mut PanelDefinition, ids: &[u64], kind: AutoLayoutKind) -> bool {
+    let selected: Vec<usize> = panel
+        .widgets
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| ids.contains(&w.id))
+        .map(|(i, _)| i)
+        .collect();
+    if selected.len() < 2 {
+        return false;
+    }
+    let gap = panel.grid_size.max(8.0);
+    let start_x = selected
+        .iter()
+        .map(|&i| panel.widgets[i].pos[0])
+        .fold(f32::INFINITY, f32::min);
+    let start_y = selected
+        .iter()
+        .map(|&i| panel.widgets[i].pos[1])
+        .fold(f32::INFINITY, f32::min);
+    let before: Vec<[f32; 2]> = selected.iter().map(|&i| panel.widgets[i].pos).collect();
+
+    match kind {
+        AutoLayoutKind::Row => {
+            let mut x = start_x;
+            for &i in &selected {
+                panel.widgets[i].pos = [x, start_y];
+                x += panel.widgets[i].size[0] + gap;
+            }
+        }
+        AutoLayoutKind::Column => {
+            let mut y = start_y;
+            for &i in &selected {
+                panel.widgets[i].pos = [start_x, y];
+                y += panel.widgets[i].size[1] + gap;
+            }
+        }
+        AutoLayoutKind::Grid => {
+            let cols = (selected.len() as f32).sqrt().ceil().max(1.0) as usize;
+            let cell_w = selected
+                .iter()
+                .map(|&i| panel.widgets[i].size[0])
+                .fold(0.0_f32, f32::max);
+            let cell_h = selected
+                .iter()
+                .map(|&i| panel.widgets[i].size[1])
+                .fold(0.0_f32, f32::max);
+            for (slot, &i) in selected.iter().enumerate() {
+                let col = slot % cols;
+                let row = slot / cols;
+                panel.widgets[i].pos = [
+                    start_x + col as f32 * (cell_w + gap),
+                    start_y + row as f32 * (cell_h + gap),
+                ];
+            }
+        }
+        AutoLayoutKind::Stack => {
+            for &i in &selected {
+                panel.widgets[i].pos = [start_x, start_y];
+            }
+        }
+        AutoLayoutKind::Form => {
+            let left_width = selected
+                .iter()
+                .step_by(2)
+                .map(|&i| panel.widgets[i].size[0])
+                .fold(0.0_f32, f32::max);
+            let mut y = start_y;
+            for pair in selected.chunks(2) {
+                let left = pair[0];
+                let left_h = panel.widgets[left].size[1];
+                panel.widgets[left].pos = [start_x, y];
+                if let Some(&right) = pair.get(1) {
+                    let right_h = panel.widgets[right].size[1];
+                    panel.widgets[right].pos = [start_x + left_width + gap, y];
+                    y += left_h.max(right_h) + gap;
+                } else {
+                    y += left_h + gap;
+                }
+            }
+        }
+    }
+
+    for &i in &selected {
+        panel.widgets[i].pos[0] = panel.widgets[i].pos[0].max(0.0);
+        panel.widgets[i].pos[1] = panel.widgets[i].pos[1].max(0.0);
+    }
+    selected
+        .iter()
+        .zip(before)
+        .any(|(&i, old)| panel.widgets[i].pos != old)
+}
+
+/// Resize every selected widget to match the primary (last) selected widget.
+pub fn match_selection_size(panel: &mut PanelDefinition, ids: &[u64]) -> bool {
+    let source = ids
+        .last()
+        .copied()
+        .and_then(|id| panel.widgets.iter().find(|w| w.id == id))
+        .or_else(|| panel.widgets.iter().rev().find(|w| ids.contains(&w.id)));
+    let Some(source_size) = source.map(|w| w.size) else {
+        return false;
+    };
+    let mut changed = false;
+    for w in &mut panel.widgets {
+        if ids.contains(&w.id) && w.size != source_size {
+            w.size = source_size;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Suggested size presets for the widget's type.
+pub fn widget_size_presets(kind: &WidgetKind) -> &'static [(&'static str, [f32; 2])] {
+    const SMALL_CONTROL: &[(&str, [f32; 2])] = &[
+        ("Compact", [72.0, 28.0]),
+        ("Default", [100.0, 40.0]),
+        ("Wide", [160.0, 44.0]),
+    ];
+    const FORM_CONTROL: &[(&str, [f32; 2])] = &[
+        ("Compact", [120.0, 32.0]),
+        ("Default", [140.0, 44.0]),
+        ("Wide", [220.0, 44.0]),
+    ];
+    const SQUARE_GAUGE: &[(&str, [f32; 2])] = &[
+        ("Small", [100.0, 100.0]),
+        ("Default", [140.0, 140.0]),
+        ("Large", [200.0, 200.0]),
+    ];
+    const TALL_INDICATOR: &[(&str, [f32; 2])] = &[
+        ("Small", [56.0, 120.0]),
+        ("Default", [90.0, 150.0]),
+        ("Large", [120.0, 200.0]),
+    ];
+    const LABEL: &[(&str, [f32; 2])] = &[
+        ("Small", [80.0, 24.0]),
+        ("Default", [140.0, 32.0]),
+        ("Wide", [240.0, 48.0]),
+    ];
+    const GROUP: &[(&str, [f32; 2])] = &[
+        ("Small", [160.0, 120.0]),
+        ("Default", [240.0, 160.0]),
+        ("Large", [320.0, 240.0]),
+    ];
+    const RADIO: &[(&str, [f32; 2])] = &[
+        ("Compact", [100.0, 64.0]),
+        ("Default", [140.0, 80.0]),
+        ("Wide", [200.0, 100.0]),
+    ];
+    const READOUT: &[(&str, [f32; 2])] = &[
+        ("Compact", [100.0, 36.0]),
+        ("Default", [120.0, 44.0]),
+        ("Wide", [180.0, 50.0]),
+    ];
+
+    match kind {
+        WidgetKind::Led { .. }
+        | WidgetKind::Switch { .. }
+        | WidgetKind::Checkbox { .. }
+        | WidgetKind::Button { .. } => SMALL_CONTROL,
+        WidgetKind::NumericInput { .. }
+        | WidgetKind::Slider { .. }
+        | WidgetKind::EnumComboBox { .. }
+        | WidgetKind::HexDisplay { .. }
+        | WidgetKind::ProgressBar { .. }
+        | WidgetKind::TextInput { .. }
+        | WidgetKind::TextOutput { .. } => FORM_CONTROL,
+        WidgetKind::Gauge { .. } | WidgetKind::Dial { .. } => SQUARE_GAUGE,
+        WidgetKind::Thermometer { .. }
+        | WidgetKind::TankLevel { .. }
+        | WidgetKind::SignalTower { .. } => TALL_INDICATOR,
+        WidgetKind::TextLabel { .. } => LABEL,
+        WidgetKind::GroupBox { .. } => GROUP,
+        WidgetKind::RadioGroup { .. } | WidgetKind::MultiStateLed { .. } => RADIO,
+        WidgetKind::Odometer { .. } | WidgetKind::NumericDisplay { .. } => READOUT,
+    }
+}
+
+/// Result of smart edge/center/guide snapping for a drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SmartSnap {
+    pub delta: [f32; 2],
+    pub guide_x: Option<f32>,
+    pub guide_y: Option<f32>,
+}
+
+/// Result of smart edge/guide snapping for a resize.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResizeSnap {
+    pub size: [f32; 2],
+    pub guide_x: Option<f32>,
+    pub guide_y: Option<f32>,
+}
+
+fn snap_axis(anchors: &[f32], targets: &[f32], threshold: f32) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    for &anchor in anchors {
+        for &target in targets {
+            let correction = target - anchor;
+            if correction.abs() <= threshold
+                && best.map_or(true, |(current, _)| correction.abs() < current.abs())
+            {
+                best = Some((correction, target));
+            }
+        }
+    }
+    best
+}
+
+fn collect_snap_targets(panel: &PanelDefinition, excluded: &[u64]) -> (Vec<f32>, Vec<f32>) {
+    let mut xs = vec![0.0, panel.canvas_size[0] / 2.0, panel.canvas_size[0]];
+    let mut ys = vec![0.0, panel.canvas_size[1] / 2.0, panel.canvas_size[1]];
+    for w in &panel.widgets {
+        if excluded.contains(&w.id) {
+            continue;
+        }
+        xs.push(w.pos[0]);
+        xs.push(w.pos[0] + w.size[0] / 2.0);
+        xs.push(w.pos[0] + w.size[0]);
+        ys.push(w.pos[1]);
+        ys.push(w.pos[1] + w.size[1] / 2.0);
+        ys.push(w.pos[1] + w.size[1]);
+    }
+    for guide in &panel.guides {
+        match guide.axis {
+            GuideAxis::Vertical => xs.push(guide.position),
+            GuideAxis::Horizontal => ys.push(guide.position),
+        }
+    }
+    (xs, ys)
+}
+
+fn grid_snap_correction(value: f32, grid_size: f32) -> f32 {
+    if grid_size > 0.0 {
+        (value / grid_size).round() * grid_size - value
+    } else {
+        0.0
+    }
+}
+
+/// Compute the final movement delta for dragging the selection, applying smart
+/// edge/center/guide snapping when close to a target and falling back to grid
+/// snapping on axes with no smart match.
+#[allow(clippy::too_many_arguments)]
+pub fn smart_snap_drag(
+    panel: &PanelDefinition,
+    ids: &[u64],
+    origins: &[(u64, [f32; 2])],
+    raw_delta: [f32; 2],
+    grid_size: f32,
+    snap_to_grid: bool,
+    smart_guides: bool,
+    threshold: f32,
+) -> SmartSnap {
+    if origins.is_empty() {
+        return SmartSnap {
+            delta: raw_delta,
+            ..SmartSnap::default()
+        };
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(id, origin) in origins {
+        if !ids.contains(&id) {
+            continue;
+        }
+        let size = panel
+            .widgets
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.size)
+            .unwrap_or([0.0, 0.0]);
+        let x = origin[0] + raw_delta[0];
+        let y = origin[1] + raw_delta[1];
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + size[0]);
+        max_y = max_y.max(y + size[1]);
+    }
+    if !min_x.is_finite() {
+        return SmartSnap {
+            delta: raw_delta,
+            ..SmartSnap::default()
+        };
+    }
+    let (targets_x, targets_y) = collect_snap_targets(panel, ids);
+    let x_anchors = [min_x, (min_x + max_x) / 2.0, max_x];
+    let y_anchors = [min_y, (min_y + max_y) / 2.0, max_y];
+
+    let (dx, guide_x) = if smart_guides {
+        if let Some((correction, target)) = snap_axis(&x_anchors, &targets_x, threshold) {
+            (correction, Some(target))
+        } else if snap_to_grid {
+            (grid_snap_correction(min_x, grid_size), None)
+        } else {
+            (0.0, None)
+        }
+    } else if snap_to_grid {
+        (grid_snap_correction(min_x, grid_size), None)
+    } else {
+        (0.0, None)
+    };
+    let (dy, guide_y) = if smart_guides {
+        if let Some((correction, target)) = snap_axis(&y_anchors, &targets_y, threshold) {
+            (correction, Some(target))
+        } else if snap_to_grid {
+            (grid_snap_correction(min_y, grid_size), None)
+        } else {
+            (0.0, None)
+        }
+    } else if snap_to_grid {
+        (grid_snap_correction(min_y, grid_size), None)
+    } else {
+        (0.0, None)
+    };
+    SmartSnap {
+        delta: [raw_delta[0] + dx, raw_delta[1] + dy],
+        guide_x,
+        guide_y,
+    }
+}
+
+/// Compute a snapped widget size while resizing its bottom-right corner.
+#[allow(clippy::too_many_arguments)]
+pub fn smart_snap_resize(
+    panel: &PanelDefinition,
+    widget_id: u64,
+    pos: [f32; 2],
+    origin_size: [f32; 2],
+    raw_delta: [f32; 2],
+    grid_size: f32,
+    snap_to_grid: bool,
+    smart_guides: bool,
+    threshold: f32,
+) -> ResizeSnap {
+    let raw_w = (origin_size[0] + raw_delta[0]).max(24.0);
+    let raw_h = (origin_size[1] + raw_delta[1]).max(24.0);
+    let (targets_x, targets_y) = collect_snap_targets(panel, &[widget_id]);
+    let right = pos[0] + raw_w;
+    let bottom = pos[1] + raw_h;
+
+    let (w, guide_x) = if smart_guides {
+        if let Some((correction, target)) = snap_axis(&[right], &targets_x, threshold) {
+            ((right + correction - pos[0]).max(24.0), Some(target))
+        } else if snap_to_grid {
+            (
+                if grid_size > 0.0 {
+                    (raw_w / grid_size).round() * grid_size
+                } else {
+                    raw_w
+                }
+                .max(24.0),
+                None,
+            )
+        } else {
+            (raw_w, None)
+        }
+    } else if snap_to_grid {
+        (
+            if grid_size > 0.0 {
+                (raw_w / grid_size).round() * grid_size
+            } else {
+                raw_w
+            }
+            .max(24.0),
+            None,
+        )
+    } else {
+        (raw_w, None)
+    };
+    let (h, guide_y) = if smart_guides {
+        if let Some((correction, target)) = snap_axis(&[bottom], &targets_y, threshold) {
+            ((bottom + correction - pos[1]).max(24.0), Some(target))
+        } else if snap_to_grid {
+            (
+                if grid_size > 0.0 {
+                    (raw_h / grid_size).round() * grid_size
+                } else {
+                    raw_h
+                }
+                .max(24.0),
+                None,
+            )
+        } else {
+            (raw_h, None)
+        }
+    } else if snap_to_grid {
+        (
+            if grid_size > 0.0 {
+                (raw_h / grid_size).round() * grid_size
+            } else {
+                raw_h
+            }
+            .max(24.0),
+            None,
+        )
+    } else {
+        (raw_h, None)
+    };
+    ResizeSnap {
+        size: [w.max(24.0), h.max(24.0)],
+        guide_x,
+        guide_y,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +934,7 @@ mod tests {
             title: "P".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets,
         }
     }
@@ -575,7 +1000,7 @@ mod tests {
     #[test]
     fn transaction_records_only_real_changes() {
         let mut p = panel(vec![widget(1, [0.0, 0.0], switch("A"))]);
-        let mut sel = vec![1];
+        let sel = vec![1];
         let mut h = PanelHistory::new();
         h.begin_transaction(&p, &sel);
         assert!(!h.commit_transaction(&p, &sel));
@@ -671,6 +1096,186 @@ mod tests {
             widgets_intersecting_rect(&p, [0.0, 0.0], [50.0, 50.0]),
             vec![1]
         );
+    }
+
+    #[test]
+    fn auto_layout_helpers_arrange_selected_widgets() {
+        let mut p = panel(vec![
+            widget(1, [0.0, 0.0], switch("A")),
+            widget(2, [0.0, 0.0], switch("B")),
+            widget(3, [0.0, 0.0], switch("C")),
+        ]);
+        // All test widgets are 100x40; gap is grid_size = 16.
+        assert!(apply_auto_layout(&mut p, &[1, 2, 3], AutoLayoutKind::Row));
+        assert_eq!(p.widgets[0].pos, [0.0, 0.0]);
+        assert_eq!(p.widgets[1].pos, [116.0, 0.0]);
+        assert_eq!(p.widgets[2].pos, [232.0, 0.0]);
+
+        assert!(apply_auto_layout(
+            &mut p,
+            &[1, 2, 3],
+            AutoLayoutKind::Column
+        ));
+        assert_eq!(p.widgets[0].pos, [0.0, 0.0]);
+        assert_eq!(p.widgets[1].pos, [0.0, 56.0]);
+        assert_eq!(p.widgets[2].pos, [0.0, 112.0]);
+
+        assert!(apply_auto_layout(&mut p, &[1, 2, 3], AutoLayoutKind::Grid));
+        assert_eq!(p.widgets[0].pos, [0.0, 0.0]);
+        assert_eq!(p.widgets[1].pos, [116.0, 0.0]);
+        assert_eq!(p.widgets[2].pos, [0.0, 56.0]);
+
+        assert!(apply_auto_layout(&mut p, &[1, 2, 3], AutoLayoutKind::Stack));
+        assert!(p.widgets.iter().all(|w| w.pos == [0.0, 0.0]));
+
+        assert!(apply_auto_layout(&mut p, &[1, 2, 3], AutoLayoutKind::Form));
+        assert_eq!(p.widgets[0].pos, [0.0, 0.0]);
+        assert_eq!(p.widgets[1].pos, [116.0, 0.0]);
+        assert_eq!(p.widgets[2].pos, [0.0, 56.0]);
+    }
+
+    #[test]
+    fn match_selection_size_uses_primary_selection() {
+        let mut p = panel(vec![
+            widget(1, [0.0, 0.0], switch("A")),
+            widget(2, [0.0, 0.0], switch("B")),
+        ]);
+        p.widgets[0].size = [80.0, 30.0];
+        p.widgets[1].size = [200.0, 70.0];
+        assert!(match_selection_size(&mut p, &[1, 2]));
+        assert_eq!(p.widgets[0].size, [200.0, 70.0]);
+        assert_eq!(p.widgets[1].size, [200.0, 70.0]);
+    }
+
+    #[test]
+    fn size_presets_are_available_for_every_widget_kind() {
+        for p in [
+            widget_size_presets(&switch("A")),
+            widget_size_presets(&WidgetKind::TextLabel {
+                text: "x".into(),
+                font_size: 14.0,
+            }),
+            widget_size_presets(&WidgetKind::group_box("G", [1, 2, 3, 4])),
+        ] {
+            assert!(p.len() >= 3);
+            assert!(p
+                .iter()
+                .all(|(name, size)| { !name.is_empty() && size[0] >= 24.0 && size[1] >= 24.0 }));
+        }
+    }
+
+    #[test]
+    fn smart_snap_drag_snaps_edges_centers_and_guides() {
+        let mut p = panel(vec![
+            widget(1, [0.0, 0.0], switch("Moving")),
+            widget(2, [200.0, 100.0], switch("Fixed")),
+        ]);
+        // Moving widget bbox right edge at 100 + raw 95 = 195; fixed left edge
+        // is 200, within threshold 6 -> snap delta to 100.
+        let snap = smart_snap_drag(
+            &p,
+            &[1],
+            &[(1, [0.0, 0.0])],
+            [95.0, 0.0],
+            16.0,
+            true,
+            true,
+            6.0,
+        );
+        assert_eq!(snap.delta[0], 100.0);
+        assert_eq!(snap.guide_x, Some(200.0));
+
+        // Guide snap wins over grid when within threshold.
+        p.guides.push(super::super::Guide {
+            axis: GuideAxis::Vertical,
+            position: 43.0,
+        });
+        let snap = smart_snap_drag(
+            &p,
+            &[1],
+            &[(1, [0.0, 0.0])],
+            [40.0, 0.0],
+            16.0,
+            true,
+            true,
+            6.0,
+        );
+        assert_eq!(snap.delta[0], 43.0);
+        assert_eq!(snap.guide_x, Some(43.0));
+
+        // With no smart target, grid snapping still applies.
+        let snap = smart_snap_drag(
+            &p,
+            &[1],
+            &[(1, [0.0, 0.0])],
+            [10.0, 10.0],
+            16.0,
+            true,
+            false,
+            6.0,
+        );
+        assert_eq!(snap.delta, [16.0, 16.0]);
+    }
+
+    #[test]
+    fn smart_snap_drag_snaps_widget_centers() {
+        let mut p = panel(vec![
+            widget(1, [0.0, 0.0], switch("Moving")),
+            widget(2, [230.0, 100.0], switch("Fixed")),
+        ]);
+        p.widgets[0].size = [100.0, 40.0];
+        p.widgets[1].size = [60.0, 40.0];
+        let snap = smart_snap_drag(
+            &p,
+            &[1],
+            &[(1, [0.0, 0.0])],
+            [205.0, 0.0],
+            16.0,
+            true,
+            true,
+            6.0,
+        );
+        assert_eq!(snap.delta[0], 210.0);
+        assert_eq!(snap.guide_x, Some(260.0));
+    }
+
+    #[test]
+    fn smart_snap_resize_snaps_right_and_bottom_edges() {
+        let p = panel(vec![
+            widget(1, [0.0, 0.0], switch("Resize")),
+            widget(2, [200.0, 120.0], switch("Fixed")),
+        ]);
+        let snap = smart_snap_resize(
+            &p,
+            1,
+            [0.0, 0.0],
+            [100.0, 40.0],
+            [95.0, 75.0],
+            16.0,
+            true,
+            true,
+            6.0,
+        );
+        assert_eq!(snap.size, [200.0, 120.0]);
+        assert_eq!(snap.guide_x, Some(200.0));
+        assert_eq!(snap.guide_y, Some(120.0));
+    }
+
+    #[test]
+    fn guides_default_empty_and_round_trip() {
+        let legacy: PanelDefinition = serde_json::from_str(
+            r#"{"id":1,"title":"P","canvas_size":[800.0,600.0],"grid_size":16.0,"widgets":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy.guides.is_empty());
+        let mut p = legacy;
+        p.guides.push(super::super::Guide {
+            axis: GuideAxis::Horizontal,
+            position: 64.0,
+        });
+        let json = serde_json::to_string(&p).unwrap();
+        let loaded: PanelDefinition = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, p);
     }
 
     #[test]
