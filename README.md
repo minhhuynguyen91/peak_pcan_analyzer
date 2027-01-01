@@ -6,129 +6,55 @@ Built with `eframe`/`egui`, `tokio`, `RustPython`, and `autors-blf`.
 
 ## Quick Start
 
-### LIN hardware setup
+### 1. Driver & Hardware Setup
+Install the required PEAK-System drivers for live hardware capture (offline trace replay, DBC/ARXML/LDF decoding, and the virtual Control API work without drivers):
 
-* **Windows:** Install the PEAK-System driver package, which includes the LIN driver. If the application reports that `PLinApi.dll` is missing, place that DLL beside the application executable.
-* **Linux:** Install PEAK's [PLIN-Linux driver package](https://www.peak-system.com/fileadmin/media/linux/lin.php) for your running kernel; follow its [Quick Start Guide](https://www.peak-system.com/fileadmin/media/linux/files/lin/PLIN-Linux-Driver_QuickStart_eng.pdf). PEAK recommends DKMS so the driver is rebuilt for kernel updates. After installation, connect the interface and confirm `/dev/plin0` or `/dev/plin1` exists and `libplin.so` is installed in a standard library location or beside the application. Ensure your user has permission to access the device nodes.
-* **macOS:** Live LIN hardware capture is not supported by this application on macOS. MacCAN provides CAN/CAN FD only; installing the Linux PLIN driver does not enable LIN on macOS. Use Windows or Linux for live LIN. On macOS, LIN trace replay and offline LDF decoding are available.
+* **Windows:** Install the PEAK-System device and LIN drivers. If `PCANBasic.dll` or `PLinApi.dll` are not in `C:\Windows\System32` (or the system PATH), place them beside the application executable.
+* **Linux:** Install PEAK's PCAN-Linux (`libpcanbasic.so`) and [PLIN-Linux](https://peak-system.com) (`libplin.so`) drivers [0.1.1, cite: 5] (DKMS is recommended for kernel updates) [0.1.1, cite: 5]. Ensure your user has permissions for `/dev/plin0` and `/dev/plin1`, and place the `.so` files in a standard library path (`/usr/lib`, `/usr/local/lib`) or beside the executable.
+* **macOS:** Install MacCAN (`libPCBUSB.dylib`) in `/usr/local/lib`, `/opt/homebrew/lib`, or inside `.app/Contents/Frameworks`. **Note:** Live capture on macOS supports **Channel A CAN/CAN FD only**—Channel B and live LIN hardware are unsupported.
 
-On a supported platform, start the application, enable the channel connected to the LIN bus, select **LIN**, set the bus baud rate, then click **Start**.
+### 2. Running the App
+* **GUI Mode:** Launch `pcan_pro_fd_analysis.exe` (or the macOS/Linux binary), enable your channels, choose **CAN/CAN FD** or **LIN**, set the baud rate, and click **Start**.
+* **Control API:** Append `--control-port 8080` to expose the virtual API alongside the GUI, or add `--headless` to run without a UI. Use `--control-token <token>` to set a custom key (otherwise, one is generated at startup).
 
-### Windows release
+---
 
-1. Install the PEAK-System device and LIN drivers.
-2. Ensure `PCANBasic.dll` is beside the executable or in `C:\Windows\System32`.
-3. If `PLinApi.dll` is not available from the PEAK driver installation, place it beside the executable.
-4. Run `pcan_pro_fd_analysis.exe`.
-5. Enable Channel A and/or Channel B, select CAN/CAN FD or LIN, then click **Start**.
-6. Open channel traces, views, HMI panels, and tools from the card-based launcher rows.
+## Building & Packaging from Source
 
-The Windows packaging script includes `PCANBasic.dll` and `PLinApi.dll` from `lib/x64/` when present.
+Libraries are loaded dynamically at runtime via `libloading`, so no compile-time `.lib` or `.so` linking is required. To run locally during development, use `cargo run`.
 
-### Control API
-
-**Headless virtual mode:**
+### Linux Native Build
+**Prerequisites:** Rust/Cargo, X11/Wayland dev libraries (for `eframe`/`egui`), and `xdg-desktop-portal` at runtime for native file dialogs. *(To cross-compile for x86_64 Linux from macOS, install Docker and [`cross`](https://github.com).)*
 
 ```bash
-pcan_pro_fd_analysis.exe --headless --control-port 8080 --control-token my-secret-token
+chmod +x package_linux.sh && ./package_linux.sh v0.1.0
 ```
 
-**GUI mode with the virtual API server:**
+Outputs dist/pcan_pro_fd_analysis-v0.1.0-linux-<arch>.tar.gz (plus an extracted folder containing install_desktop.sh to install into ~/.local).
+
+
+### macOS Native Build
+
+**Prerequisites**: Rust/Cargo with aarch64-apple-darwin and/or x86_64-apple-darwin targets installed.
+```bash
+chmod +x package_macos.sh && ./package_macos.sh v0.1.0
+```
+Builds a universal .app bundle (if both targets are installed) and packages it into dist/pcan_pro_fd_analysis-v0.1.0-macos-<arch>.zip.
+
+### Windows Cross-Build (from macOS or Linux)
+
+**Prerequisites**: Rust/Cargo, cargo-xwin, and optional DLLs placed in lib/x64/ (PCANBasic.dll, PLinApi.dll) to bundle them automatically.
 
 ```bash
-pcan_pro_fd_analysis.exe --control-port 8080
+rustup target add x86_64-pc-windows-msvc && cargo install cargo-xwin
+chmod +x package_windows.sh && ./package_windows.sh v0.1.0
 ```
 
-> **Note:** If `--control-token` is omitted, a random token is printed at startup.
+Outputs dist/pcan_pro_fd_analysis-v0.1.0-windows-x64.zip.
 
-## Building from Source
+### Multi-Platform Packaging
 
-PCAN-Basic is loaded dynamically at runtime with `libloading`, so no compile-time
-linker dependency on `PCANBasic.lib` is required on any platform. The application
-still builds and runs offline (trace replay, DBC/ARXML/LDF decoding, Python
-automation, and the virtual Control API) when no PEAK driver is installed.
-
-Runtime PCAN-Basic lookup order:
-* **Windows:** `PCANBasic.dll` beside the executable, then the system search path (`C:\Windows\System32`).
-* **Linux:** `libpcanbasic.so` beside the executable or `./`, `/usr/lib`, `/usr/local/lib`, architecture library directories, then the dynamic loader path.
-* **macOS:** `libPCBUSB.dylib` beside the executable (or `.app/Contents/Frameworks`), `/usr/local/lib`, `/opt/homebrew/lib`, then the dynamic loader path.
-
-### Linux native build and packaging
-
-**Prerequisites:**
-* Rust toolchain and Cargo
-* Linux desktop build dependencies for `eframe`/`egui` (X11/Wayland development libraries)
-* `xdg-desktop-portal` at runtime for native file dialogs (`rfd` uses the `xdg-portal` backend)
-* PEAK PCAN-Linux driver and `libpcanbasic.so` for live hardware capture (not bundled with the package)
-* PEAK PLIN-Linux (`/dev/plin0`, `/dev/plin1`, and `libplin.so`) for live LIN hardware capture
-* For cross-compiling from macOS: Docker and [`cross`](https://github.com/cross-rs/cross) (`cargo install cross --locked`); this builds the x86_64 Linux target
-
-```bash
-chmod +x package_linux.sh
-./package_linux.sh v0.1.0
-```
-
-The package script creates:
-* `dist/pcan_pro_fd_analysis-v0.1.0-linux-<arch>/` containing the stripped executable, `install_desktop.sh`, `pcan_pro_fd_analysis.desktop`, `README.md`, and `docs/`
-* `dist/pcan_pro_fd_analysis-v0.1.0-linux-<arch>.tar.gz`
-
-The binary does not link against or bundle `libpcanbasic.so`; install the PEAK driver and shared library separately, then run `./install_desktop.sh` to install the binary and desktop entry under `~/.local`.
-
-### macOS native build and packaging
-
-**Prerequisites:**
-* Rust toolchain and Cargo with `aarch64-apple-darwin` and/or `x86_64-apple-darwin` targets
-* PEAK MacCAN `libPCBUSB.dylib` for live CAN/CAN FD capture (not bundled with the package)
-
-```bash
-chmod +x package_macos.sh
-./package_macos.sh v0.1.0
-```
-
-The package script builds the installed macOS target(s), uses `lipo` to create a
-universal binary when both targets are installed, generates `AppIcon.icns` with
-`iconutil`, ad-hoc signs the bundle, and zips it with `ditto`. It creates:
-* `dist/PCAN-USB Pro FD Analysis.app` (with `NSHighResolutionCapable=true` and bundled docs)
-* `dist/pcan_pro_fd_analysis-v0.1.0-macos-universal.zip` when both architectures are available, otherwise `...-macos-arm64.zip` (or the host architecture)
-
-On macOS, MacCAN `libPCBUSB` supports CAN/CAN FD only. Live LIN hardware are not supported; offline LDF decoding, LIN trace replay, and offline CAN/CAN FD analysis remain available.
-
-### Windows cross-build from macOS or Linux
-
-**Prerequisites:**
-* Rust toolchain and Cargo
-* `cargo-xwin`
-* The `x86_64-pc-windows-msvc` Rust target
-* Optional `lib/x64/PCANBasic.dll`
-* Optional `lib/x64/PLinApi.dll`
-
-```bash
-rustup target add x86_64-pc-windows-msvc
-cargo install cargo-xwin
-chmod +x package_windows.sh
-./package_windows.sh v0.1.0
-```
-
-The package script creates:
-* `dist/pcan_pro_fd_analysis-v0.1.0-windows-x64/`
-* `dist/pcan_pro_fd_analysis-v0.1.0-windows-x64.zip`
-
-### Native development
-
-Run the native build in an environment with the required PEAK drivers and hardware support for live capture:
-
-```bash
-cargo run
-```
-
-### Platform Notes & Known Deviations
-
-- **Dynamic PCAN-Basic loading:** PEAK PCAN-Basic is loaded at runtime via `libloading` on all platforms, so no compile-time `PCANBasic.lib` link is required. When the shared library is missing, Startup/Start reports a clear hardware error in the status banner and Console, while offline trace replay, decoding, Python automation, and the virtual Control API remain functional.
-- **macOS live capture is Channel A only:** MacCAN `libPCBUSB` supports Channel A CAN/CAN FD only. Channel B is not supported for live capture, and live LIN hardware capture is not supported. The UI does not display a persistent platform note; the limitation is documented here. Selecting Channel B for live capture reports an error at Start. Offline CAN/CAN FD trace replay, DBC/ARXML decoding, offline LDF decoding, LIN trace replay, and virtual bus workflows remain available.
-- **Linux live capture requires external PEAK components:** The Linux package does not bundle `libpcanbasic.so`; install PEAK PCAN-Linux separately (the binary also fails its packaging check if linked against `libpcanbasic.so`). Live LIN requires the PEAK PLIN-Linux devices (`/dev/plin0`, `/dev/plin1`) and `libplin.so`; otherwise live LIN reports a clear unsupported/missing-driver error while offline LDF/replay remains available.
-- **Linux file dialogs:** `rfd` uses the `xdg-portal` + `async-std` backend on Linux, so an `xdg-desktop-portal` service is required at runtime for native open/save dialogs.
-- **macOS packaging arch selection:** `package_macos.sh` creates a universal binary with `lipo` when both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets are installed; otherwise it emits an architecture-specific zip (`-macos-arm64.zip` on Apple Silicon).
-- **Cross-platform packaging:** `package_all.sh` packages platforms buildable on the current host (`macos` + `windows` by default on macOS, `linux` + `windows` on Linux, `windows` on Windows). On macOS, explicitly request Linux with `./package_all.sh v0.1.0 linux` or `all`; this requires [`cross`](https://github.com/cross-rs/cross) and Docker and produces an x86_64 Linux package. The Linux package script writes the tarball directly to `dist/`, regardless of the directory from which it is invoked.
+Use ./package_all.sh v0.1.0 to build all targets supported by your current host (e.g., macOS + Windows on a Mac). Pass linux or all as a second argument on macOS to include the Docker-based Linux build.
 
 ## Features
 
