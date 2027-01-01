@@ -2124,162 +2124,207 @@ pub fn show_panel_popup(
             egui::TopBottomPanel::top(egui::Id::new(("panel_toolbar", panel_id))).show(
                 popup_ctx,
                 |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.selectable_label(!design_mode, "Preview Mode").clicked() {
-                            design_mode = false;
-                        }
-                        if ui
-                            .selectable_label(design_mode, "Design Mode")
-                            .on_hover_text("Edit layout while live bound values update read-only")
-                            .clicked()
-                        {
-                            design_mode = true;
-                        }
-                        if design_mode && is_running {
-                            ui.label(
-                                egui::RichText::new("● Live (read-only)")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(46, 160, 67)),
+                    ui.vertical(|ui| {
+                        // Row 1: mode switcher, diagnostics, history and title.
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(!design_mode, "Preview Mode").clicked() {
+                                design_mode = false;
+                            }
+                            if ui
+                                .selectable_label(design_mode, "Design Mode")
+                                .on_hover_text(
+                                    "Edit layout while live bound values update read-only",
+                                )
+                                .clicked()
+                            {
+                                design_mode = true;
+                            }
+                            if design_mode && is_running {
+                                ui.label(
+                                    egui::RichText::new("● Live (read-only)")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(46, 160, 67)),
+                                )
+                                .on_hover_text(
+                                    "Bound widgets show live values while Design Mode is active",
+                                );
+                            }
+                            ui.toggle_value(
+                                &mut transient_guard.show_diagnostics,
+                                "Diagnostics",
                             )
-                            .on_hover_text("Bound widgets show live values while Design Mode is active");
-                        }
-                        ui.toggle_value(&mut transient_guard.show_diagnostics, "Diagnostics")
-                            .on_hover_text("Show FPS, frame/CPU timing, culling and value-change stats");
+                            .on_hover_text(
+                                "Show FPS, frame/CPU timing, culling and value-change stats",
+                            );
+
+                            if design_mode {
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        transient_guard.history.can_undo(),
+                                        egui::Button::new("↶ Undo"),
+                                    )
+                                    .on_hover_text("Undo (Cmd/Ctrl+Z)")
+                                    .clicked()
+                                {
+                                    undo_clicked = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        transient_guard.history.can_redo(),
+                                        egui::Button::new("↷ Redo"),
+                                    )
+                                    .on_hover_text("Redo (Cmd/Ctrl+Shift+Z)")
+                                    .clicked()
+                                {
+                                    redo_clicked = true;
+                                }
+                                ui.separator();
+                                ui.label("Title:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut toolbar_title)
+                                        .desired_width(160.0),
+                                );
+                            }
+                        });
 
                         if design_mode {
                             ui.separator();
-                            if ui
-                                .add_enabled(
-                                    transient_guard.history.can_undo(),
-                                    egui::Button::new("↶ Undo"),
-                                )
-                                .on_hover_text("Undo (Cmd/Ctrl+Z)")
-                                .clicked()
-                            {
-                                undo_clicked = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    transient_guard.history.can_redo(),
-                                    egui::Button::new("↷ Redo"),
-                                )
-                                .on_hover_text("Redo (Cmd/Ctrl+Shift+Z)")
-                                .clicked()
-                            {
-                                redo_clicked = true;
-                            }
-                            ui.separator();
-                            ui.label("Title:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut toolbar_title)
-                                    .desired_width(140.0),
-                            );
-                            ui.separator();
-                            ui.label("Grid:");
-                            ui.add(egui::DragValue::new(&mut toolbar_grid).range(4.0..=64.0));
-                            ui.toggle_value(&mut transient_guard.snap_to_grid, "Snap");
-                            ui.toggle_value(&mut transient_guard.smart_guides, "Smart Snaps")
-                                .on_hover_text("Snap to widget edges/centers and guide lines");
-                            ui.separator();
-                            ui.label("Canvas:");
-                            ui.add(
-                                egui::DragValue::new(&mut toolbar_canvas[0])
-                                    .range(240.0..=4096.0)
-                                    .speed(1.0)
-                                    .prefix("W "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut toolbar_canvas[1])
-                                    .range(240.0..=4096.0)
-                                    .speed(1.0)
-                                    .prefix("H "),
-                            );
-                            let current_preset = CANVAS_PRESETS
-                                .iter()
-                                .find(|(_, size)| {
-                                    (size[0] - toolbar_canvas[0]).abs() < 0.5
-                                        && (size[1] - toolbar_canvas[1]).abs() < 0.5
-                                })
-                                .map(|(label, _)| *label)
-                                .unwrap_or("Custom");
-                            let mut chosen_preset: Option<[f32; 2]> = None;
-                            egui::ComboBox::from_id_salt(("canvas_preset", panel_id))
-                                .selected_text(current_preset)
-                                .width(84.0)
-                                .show_ui(ui, |ui| {
-                                    for &(label, size) in CANVAS_PRESETS {
-                                        if ui
-                                            .selectable_label(current_preset == label, label)
-                                            .clicked()
-                                        {
-                                            chosen_preset = Some(size);
+                            // Row 2: canvas/grid settings and view overlays.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Canvas:");
+                                ui.add(
+                                    egui::DragValue::new(&mut toolbar_canvas[0])
+                                        .range(240.0..=4096.0)
+                                        .speed(1.0)
+                                        .prefix("W "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut toolbar_canvas[1])
+                                        .range(240.0..=4096.0)
+                                        .speed(1.0)
+                                        .prefix("H "),
+                                );
+                                let current_preset = CANVAS_PRESETS
+                                    .iter()
+                                    .find(|(_, size)| {
+                                        (size[0] - toolbar_canvas[0]).abs() < 0.5
+                                            && (size[1] - toolbar_canvas[1]).abs() < 0.5
+                                    })
+                                    .map(|(label, _)| *label)
+                                    .unwrap_or("Custom");
+                                let mut chosen_preset: Option<[f32; 2]> = None;
+                                egui::ComboBox::from_id_salt(("canvas_preset", panel_id))
+                                    .selected_text(current_preset)
+                                    .width(84.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(label, size) in CANVAS_PRESETS {
+                                            if ui
+                                                .selectable_label(current_preset == label, label)
+                                                .clicked()
+                                            {
+                                                chosen_preset = Some(size);
+                                            }
                                         }
-                                    }
-                                });
-                            if let Some(size) = chosen_preset {
-                                toolbar_canvas = size;
-                            }
+                                    });
+                                if let Some(size) = chosen_preset {
+                                    toolbar_canvas = size;
+                                }
+                                ui.separator();
+                                ui.label("Grid:");
+                                ui.add(egui::DragValue::new(&mut toolbar_grid).range(4.0..=64.0));
+                                ui.toggle_value(&mut transient_guard.snap_to_grid, "Snap");
+                                ui.toggle_value(&mut transient_guard.smart_guides, "Smart Snaps")
+                                    .on_hover_text("Snap to widget edges/centers and guide lines");
+                                ui.separator();
+                                ui.toggle_value(&mut transient_guard.show_rulers, "Rulers");
+                                ui.toggle_value(&mut transient_guard.show_guides, "Guides");
+                                ui.toggle_value(&mut transient_guard.show_minimap, "Minimap");
+                            });
+
                             ui.separator();
-                            ui.label("Zoom:");
-                            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
-                                let zoom = transient_guard.zoom / 1.25;
-                                transient_guard.set_zoom_centered(zoom);
-                            }
-                            if ui
-                                .button(format!("{:.0}%", transient_guard.zoom * 100.0))
-                                .on_hover_text("Reset zoom to 100%")
-                                .clicked()
-                            {
-                                transient_guard.set_zoom_centered(1.0);
-                            }
-                            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
-                                let zoom = transient_guard.zoom * 1.25;
-                                transient_guard.set_zoom_centered(zoom);
-                            }
-                            if ui
-                                .button("Fit")
-                                .on_hover_text("Fit canvas to view")
-                                .clicked()
-                            {
-                                transient_guard.fit_to_view(toolbar_canvas);
-                            }
-                            ui.separator();
-                            ui.toggle_value(&mut transient_guard.show_rulers, "Rulers");
-                            ui.toggle_value(&mut transient_guard.show_guides, "Guides");
-                            ui.toggle_value(&mut transient_guard.show_minimap, "Minimap");
-                            ui.separator();
-                            if ui.button("Export Panel").clicked() {
-                                let default_name = format!("{}.panel.json", panel_guard.title);
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Panel JSON", &["panel.json", "json"])
-                                    .set_file_name(&default_name)
-                                    .save_file()
+                            // Row 3: zoom, export, environment variables, delete.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Zoom:");
+                                if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                                    let zoom = transient_guard.zoom / 1.25;
+                                    transient_guard.set_zoom_centered(zoom);
+                                }
+                                if ui
+                                    .button(format!("{:.0}%", transient_guard.zoom * 100.0))
+                                    .on_hover_text("Reset zoom to 100%")
+                                    .clicked()
                                 {
-                                    let export =
-                                        PanelExportFile::from_panel(&*panel_guard, &*env_guard);
-                                    if let Ok(json) = serde_json::to_string_pretty(&export) {
-                                        if std::fs::write(path, json).is_ok() {
-                                            transient_guard.history.mark_saved();
-                                            transient_guard.set_editor_message("Panel saved");
+                                    transient_guard.set_zoom_centered(1.0);
+                                }
+                                if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                                    let zoom = transient_guard.zoom * 1.25;
+                                    transient_guard.set_zoom_centered(zoom);
+                                }
+                                if ui
+                                    .button("Fit")
+                                    .on_hover_text("Fit canvas to view")
+                                    .clicked()
+                                {
+                                    transient_guard.fit_to_view(toolbar_canvas);
+                                }
+                                ui.separator();
+                                if ui.button("Export Panel").clicked() {
+                                    let default_name = format!("{}.panel.json", panel_guard.title);
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Panel JSON", &["panel.json", "json"])
+                                        .set_file_name(&default_name)
+                                        .save_file()
+                                    {
+                                        let export = PanelExportFile::from_panel(
+                                            &*panel_guard,
+                                            &*env_guard,
+                                        );
+                                        if let Ok(json) = serde_json::to_string_pretty(&export) {
+                                            if std::fs::write(path, json).is_ok() {
+                                                transient_guard.history.mark_saved();
+                                                transient_guard.set_editor_message("Panel saved");
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if ui.button("Env Vars").clicked() {
-                                transient_guard.env_vars_requested = true;
-                            }
-                            if transient_guard.confirm_delete {
-                                ui.label("Delete panel?");
-                                if ui.button("Yes").clicked() {
-                                    transient_guard.delete_requested = true;
-                                    transient_guard.confirm_delete = false;
+                                if ui.button("Env Vars").clicked() {
+                                    transient_guard.env_vars_requested = true;
                                 }
-                                if ui.button("No").clicked() {
-                                    transient_guard.confirm_delete = false;
+                                ui.separator();
+                                if transient_guard.confirm_delete {
+                                    ui.label(
+                                        egui::RichText::new("⚠ Delete panel?")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(235, 80, 80)),
+                                    );
+                                    let yes_button = egui::Button::new(
+                                        egui::RichText::new("Yes").color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(170, 45, 50));
+                                    if ui.add(yes_button).clicked() {
+                                        transient_guard.delete_requested = true;
+                                        transient_guard.confirm_delete = false;
+                                    }
+                                    if ui.button("No").clicked() {
+                                        transient_guard.confirm_delete = false;
+                                    }
+                                } else {
+                                    let delete_button = egui::Button::new(
+                                        egui::RichText::new("⚠ Delete Panel")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(235, 80, 80)),
+                                    )
+                                    .fill(egui::Color32::from_rgba_unmultiplied(170, 45, 50, 40));
+                                    if ui
+                                        .add(delete_button)
+                                        .on_hover_text("Remove this panel from the workspace")
+                                        .clicked()
+                                    {
+                                        transient_guard.confirm_delete = true;
+                                    }
                                 }
-                            } else if ui.button("Delete Panel").clicked() {
-                                transient_guard.confirm_delete = true;
-                            }
+                            });
                         }
                     });
                 },
