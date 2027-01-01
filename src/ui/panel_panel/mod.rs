@@ -3,9 +3,8 @@ pub mod widgets;
 
 use crate::dbc::DbcDatabase;
 use crate::panel::editor::{
-    align_selection, paste_binding_to_selection, paste_style_to_selection,
-    reorder_selection_in_panel, widgets_intersecting_rect, AlignOp, PanelClipboard, PanelHistory,
-    PanelSnapshot, ZOrderOp,
+    align_selection, paste_binding_to_selection, reorder_selection_in_panel,
+    widgets_intersecting_rect, AlignOp, PanelClipboard, PanelHistory, PanelSnapshot, ZOrderOp,
 };
 use crate::panel::runtime::PanelValueSnapshot;
 use crate::panel::{
@@ -67,6 +66,7 @@ pub struct PanelEditorTransientState {
     pub inspector_tab: InspectorTab,
     pub history: PanelHistory,
     pub editor_message: Option<String>,
+    editor_message_until: Option<std::time::Instant>,
     window_rect: Option<egui::Rect>,
     focused: bool,
     env_vars_requested: bool,
@@ -98,6 +98,7 @@ impl Default for PanelEditorTransientState {
             inspector_tab: InspectorTab::default(),
             history: PanelHistory::new(),
             editor_message: None,
+            editor_message_until: None,
             window_rect: None,
             focused: false,
             env_vars_requested: false,
@@ -137,6 +138,17 @@ impl PanelEditorTransientState {
         } else {
             self.selected_widgets.push(id);
         }
+    }
+
+    pub fn set_editor_message(&mut self, message: impl Into<String>) {
+        self.editor_message = Some(message.into());
+        self.editor_message_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1400));
+    }
+
+    pub fn clear_editor_message(&mut self) {
+        self.editor_message = None;
+        self.editor_message_until = None;
     }
 
     fn apply_click_selection(&mut self, id: u64, shift: bool, cmd: bool, toggle: bool) {
@@ -941,20 +953,30 @@ fn render_panel_canvas(
                         if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                             deselect_requested = true;
                         }
-                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
+                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)
+                            || i.consume_key(egui::Modifiers::CTRL, egui::Key::D)
+                        {
                             duplicate_requested = true;
                         }
-                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::C) {
+                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                            || i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+                        {
                             copy_requested = true;
                         }
-                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::X) {
+                        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::X)
+                            || i.consume_key(egui::Modifiers::CTRL, egui::Key::X)
+                        {
                             cut_requested = true;
                         }
                     }
-                    if i.consume_key(egui::Modifiers::COMMAND, egui::Key::V) {
+                    if i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
+                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::V)
+                    {
                         paste_requested = true;
                     }
-                    if i.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
+                    if i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)
+                        || i.consume_key(egui::Modifiers::CTRL, egui::Key::A)
+                    {
                         select_all_requested = true;
                     }
                 });
@@ -967,13 +989,13 @@ fn render_panel_canvas(
                     transient
                         .history
                         .undo(panel, &mut transient.selected_widgets);
-                    transient.editor_message = None;
+                    transient.clear_editor_message();
                 }
                 if redo_requested {
                     transient
                         .history
                         .redo(panel, &mut transient.selected_widgets);
-                    transient.editor_message = None;
+                    transient.clear_editor_message();
                 }
 
                 if !ids.is_empty() && (move_delta != egui::Vec2::ZERO || resize_single.is_some()) {
@@ -1036,7 +1058,7 @@ fn render_panel_canvas(
                     );
                 } else if copy_requested && !ids.is_empty() {
                     if clipboard.copy_widgets(panel, &ids) {
-                        transient.editor_message = Some(format!("Copied {} widget(s)", ids.len()));
+                        transient.set_editor_message("Copied");
                     }
                 } else if cut_requested && !ids.is_empty() {
                     if clipboard.copy_widgets(panel, &ids) {
@@ -1049,7 +1071,7 @@ fn render_panel_canvas(
                                 sel.clear();
                             },
                         );
-                        transient.editor_message = Some(format!("Cut {} widget(s)", ids.len()));
+                        transient.set_editor_message("Cut");
                     }
                 } else if paste_requested && clipboard.has_widgets() {
                     let grid = panel.grid_size;
@@ -1064,7 +1086,7 @@ fn render_panel_canvas(
                             }
                         },
                     );
-                    transient.editor_message = Some("Pasted widget(s)".to_string());
+                    transient.set_editor_message("Pasted");
                 }
             }
 
@@ -1100,7 +1122,7 @@ fn render_panel_canvas(
 }
 
 /// Renders the property inspector for the selected widget(s) of a single
-/// panel, including multi-selection actions, style/binding copy, alignment,
+/// panel, including multi-selection actions, binding copy, alignment,
 /// z-order, and undoable property edits.
 #[allow(clippy::too_many_arguments)]
 fn render_inspector_panel(
@@ -1155,34 +1177,10 @@ fn render_inspector_panel(
                 ui.separator();
                 ui.label("Clipboard");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy Style").clicked() {
-                        if let Some(primary) = ids.last().copied() {
-                            if clipboard.copy_kind(panel, primary) {
-                                transient.editor_message = Some("Style copied".to_string());
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(clipboard.has_style(), egui::Button::new("Paste Style"))
-                        .clicked()
-                    {
-                        let (applied, skipped) = transient.history.record_mutation(
-                            panel,
-                            &mut transient.selected_widgets,
-                            None,
-                            |p, sel| paste_style_to_selection(clipboard, p, sel),
-                        );
-                        if applied > 0 || skipped > 0 {
-                            transient.editor_message =
-                                Some(format!("Style applied to {applied}, skipped {skipped}"));
-                        }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
                     if ui.button("Copy Binding").clicked() {
                         if let Some(primary) = ids.last().copied() {
                             if clipboard.copy_binding(panel, primary) {
-                                transient.editor_message = Some("Binding copied".to_string());
+                                transient.set_editor_message("Binding copied");
                             }
                         }
                     }
@@ -1271,30 +1269,9 @@ fn render_inspector_panel(
         };
 
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Copy Style").clicked() {
-                if clipboard.copy_kind(panel, sel_id) {
-                    transient.editor_message = Some("Style copied".to_string());
-                }
-            }
-            if ui
-                .add_enabled(clipboard.has_style(), egui::Button::new("Paste Style"))
-                .clicked()
-            {
-                let target = transient.selected_widgets.clone();
-                let (applied, skipped) = transient.history.record_mutation(
-                    panel,
-                    &mut transient.selected_widgets,
-                    None,
-                    |p, _| paste_style_to_selection(clipboard, p, &target),
-                );
-                if applied > 0 || skipped > 0 {
-                    transient.editor_message =
-                        Some(format!("Style applied to {applied}, skipped {skipped}"));
-                }
-            }
             if ui.button("Copy Binding").clicked() {
                 if clipboard.copy_binding(panel, sel_id) {
-                    transient.editor_message = Some("Binding copied".to_string());
+                    transient.set_editor_message("Binding copied");
                 }
             }
             if ui
@@ -1309,8 +1286,9 @@ fn render_inspector_panel(
                     |p, _| paste_binding_to_selection(clipboard, p, &target),
                 );
                 if applied > 0 || skipped > 0 {
-                    transient.editor_message =
-                        Some(format!("Binding applied to {applied}, skipped {skipped}"));
+                    transient.set_editor_message(format!(
+                        "Binding applied to {applied}, skipped {skipped}"
+                    ));
                 }
             }
         });
@@ -1536,13 +1514,13 @@ pub fn show_panel_popup(
                 let history = &mut t.history;
                 let selection = &mut t.selected_widgets;
                 history.undo(&mut *panel_guard, selection);
-                transient_guard.editor_message = None;
+                transient_guard.clear_editor_message();
             } else if redo_clicked {
                 let t = &mut *transient_guard;
                 let history = &mut t.history;
                 let selection = &mut t.selected_widgets;
                 history.redo(&mut *panel_guard, selection);
-                transient_guard.editor_message = None;
+                transient_guard.clear_editor_message();
             } else {
                 let toolbar_after = PanelSnapshot::capture(&panel_guard);
                 if toolbar_before != toolbar_after {
@@ -1611,7 +1589,7 @@ pub fn show_panel_popup(
                                                     },
                                                 );
                                                 transient_guard.signal_search_query.clear();
-                                                transient_guard.editor_message = None;
+                                                transient_guard.clear_editor_message();
                                             }
                                         }
                                     },
@@ -1679,6 +1657,24 @@ pub fn show_panel_popup(
                 transient_guard.window_rect = Some(ui.max_rect());
             });
             transient_guard.cached_values = Some(snapshot);
+
+            if let Some(until) = transient_guard.editor_message_until {
+                if std::time::Instant::now() >= until {
+                    transient_guard.clear_editor_message();
+                }
+            }
+            if let Some(message) = transient_guard.editor_message.clone() {
+                egui::Area::new(egui::Id::new(("panel_editor_toast", panel_id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                    .interactable(false)
+                    .show(popup_ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(egui::RichText::new(message).strong());
+                        });
+                    });
+                popup_ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
 
             win_guard.design_mode = design_mode;
         },

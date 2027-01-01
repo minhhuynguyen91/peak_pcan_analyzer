@@ -66,6 +66,10 @@ In Design Mode the toolbar also shows:
 - Drag a selected widget to move the whole selection; drag the corner handle
   of a single selection to resize it. Positions and sizes are clamped
   (position ≥ 0, size ≥ 24) and snapped to the grid when **Snap** is on.
+- Press **Cmd/Ctrl+C** to copy the selected widget(s) with all properties
+  (type, geometry, style, binding, hidden flag). A **Copied** popup appears;
+  press **Cmd/Ctrl+V** over a canvas to paste copies with fresh IDs and a
+  cascading offset. **Cmd/Ctrl+X** cuts and **Cmd/Ctrl+D** duplicates.
 - Middle-mouse drag, or hold **Space** and drag with the left mouse button, to
   pan the scrollable canvas.
 - Widget coordinates stay anchored to the canvas origin, so resizing the OS
@@ -146,10 +150,6 @@ When more than one widget is selected, the Property Inspector shows bulk
 actions:
 
 - **Delete Selected**, **Duplicate Selected**
-- **Copy Style** / **Paste Style** — copies the widget kind/type-specific
-  properties (colors, labels, ranges, options, etc.) from the primary
-  selection and applies them to selected widgets of the same type; other
-  widget types are skipped with a status message.
 - **Copy Binding** / **Paste Binding** — copies the data binding and applies it
   to compatible selected widgets. Text Label widgets are skipped, and Text
   Input/Text Output only accept environment-variable bindings.

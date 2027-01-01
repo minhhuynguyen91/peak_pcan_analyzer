@@ -1,5 +1,5 @@
 //! Pure panel editing helpers: undo/redo history, cross-panel clipboard,
-//! style/binding copy, alignment, and z-order operations.
+//! binding copy, alignment, and z-order operations.
 //!
 //! These types do not depend on egui so the editing model can be unit tested
 //! independently of the Panel Designer UI.
@@ -223,23 +223,18 @@ pub fn normalize_selection(selection: &mut Vec<u64>, panel: &PanelDefinition) {
     selection.retain(|id| existing.contains(id) && seen.insert(*id));
 }
 
-/// Shared clipboard for panel widgets, widget styles, and data bindings.
+/// Shared clipboard for panel widgets and data bindings.
 /// Owned by the application so it works across all open panel windows.
 #[derive(Clone, Debug, Default)]
 pub struct PanelClipboard {
     widgets: Vec<PanelWidget>,
     paste_serial: u32,
-    pub style: Option<WidgetKind>,
     pub binding: Option<DataBinding>,
 }
 
 impl PanelClipboard {
     pub fn has_widgets(&self) -> bool {
         !self.widgets.is_empty()
-    }
-
-    pub fn has_style(&self) -> bool {
-        self.style.is_some()
     }
 
     pub fn has_binding(&self) -> bool {
@@ -257,15 +252,6 @@ impl PanelClipboard {
             .collect();
         self.paste_serial = 0;
         !self.widgets.is_empty()
-    }
-
-    pub fn copy_kind(&mut self, panel: &PanelDefinition, id: u64) -> bool {
-        if let Some(w) = panel.widgets.iter().find(|w| w.id == id) {
-            self.style = Some(w.kind.clone());
-            true
-        } else {
-            false
-        }
     }
 
     pub fn copy_binding(&mut self, panel: &PanelDefinition, id: u64) -> bool {
@@ -321,36 +307,6 @@ impl PanelClipboard {
         }
         new_ids
     }
-}
-
-pub fn same_widget_variant(a: &WidgetKind, b: &WidgetKind) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b)
-}
-
-/// Apply the copied widget style to matching selected widgets. Returns
-/// `(applied, skipped)` counts. Only widgets of the same type are restyled.
-pub fn paste_style_to_selection(
-    clipboard: &PanelClipboard,
-    panel: &mut PanelDefinition,
-    ids: &[u64],
-) -> (usize, usize) {
-    let Some(style) = clipboard.style.as_ref() else {
-        return (0, 0);
-    };
-    let mut applied = 0;
-    let mut skipped = 0;
-    for w in &mut panel.widgets {
-        if !ids.contains(&w.id) {
-            continue;
-        }
-        if same_widget_variant(&w.kind, style) {
-            w.kind = style.clone();
-            applied += 1;
-        } else {
-            skipped += 1;
-        }
-    }
-    (applied, skipped)
 }
 
 fn widget_accepts_binding(widget: &PanelWidget, binding: &DataBinding) -> bool {
@@ -652,30 +608,6 @@ mod tests {
         let ids = PanelClipboard::duplicate_widgets(&mut p, &[1], 16.0);
         assert_eq!(ids, vec![2]);
         assert_eq!(p.widgets[1].pos, [56.0, 36.0]);
-    }
-
-    #[test]
-    fn style_copy_only_restyles_same_variant() {
-        let mut p = panel(vec![
-            widget(1, [0.0, 0.0], switch("Styled")),
-            widget(
-                2,
-                [0.0, 0.0],
-                WidgetKind::Led {
-                    on_value: 1.0,
-                    off_value: 0.0,
-                    on_color: [0, 255, 0, 255],
-                    off_color: [0, 0, 0, 255],
-                    label: "L".to_string(),
-                },
-            ),
-            widget(3, [0.0, 0.0], switch("Target")),
-        ]);
-        let mut clip = PanelClipboard::default();
-        assert!(clip.copy_kind(&p, 1));
-        let (applied, skipped) = paste_style_to_selection(&clip, &mut p, &[2, 3]);
-        assert_eq!((applied, skipped), (1, 1));
-        assert_eq!(p.widgets[2].kind, switch("Styled"));
     }
 
     #[test]
