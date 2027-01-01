@@ -17,6 +17,7 @@ Arguments:
                 macOS  -> macos windows
                 Linux  -> linux windows
                 Windows -> windows
+              Linux can also be requested on macOS with cross and Docker installed.
 
 Examples:
   ./package_all.sh
@@ -127,7 +128,7 @@ platform_supported() {
             [ "${HOST_OS}" = "macos" ]
             ;;
         linux)
-            [ "${HOST_OS}" = "linux" ]
+            [ "${HOST_OS}" = "linux" ] || [ "${HOST_OS}" = "macos" ]
             ;;
         windows)
             [ "${HOST_OS}" = "macos" ] || [ "${HOST_OS}" = "linux" ] || [ "${HOST_OS}" = "windows" ]
@@ -147,6 +148,7 @@ platform_script() {
 }
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${script_dir}"
 fail_fast="${PACKAGE_ALL_FAIL_FAST:-1}"
 
 echo "🚀 PCAN-USB Pro FD Analysis multi-platform packager"

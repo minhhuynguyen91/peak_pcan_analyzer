@@ -233,6 +233,7 @@ Runtime PCAN-Basic lookup order:
 * `xdg-desktop-portal` at runtime for native file dialogs (`rfd` uses the `xdg-portal` backend)
 * PEAK PCAN-Linux driver and `libpcanbasic.so` for live hardware capture (not bundled with the package)
 * PEAK PLIN-Linux (`/dev/plin0`, `/dev/plin1`, and `libplin.so`) for live LIN hardware capture
+* For cross-compiling from macOS: Docker and [`cross`](https://github.com/cross-rs/cross) (`cargo install cross --locked`); this builds the x86_64 Linux target
 
 ```bash
 chmod +x package_linux.sh
@@ -299,7 +300,7 @@ cargo run
 - **Linux live capture requires external PEAK components:** The Linux package does not bundle `libpcanbasic.so`; install PEAK PCAN-Linux separately (the binary also fails its packaging check if linked against `libpcanbasic.so`). Live LIN requires the PEAK PLIN-Linux devices (`/dev/plin0`, `/dev/plin1`) and `libplin.so`; otherwise live LIN reports a clear unsupported/missing-driver error while offline LDF/replay remains available.
 - **Linux file dialogs:** `rfd` uses the `xdg-portal` + `async-std` backend on Linux, so an `xdg-desktop-portal` service is required at runtime for native open/save dialogs.
 - **macOS packaging arch selection:** `package_macos.sh` creates a universal binary with `lipo` when both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets are installed; otherwise it emits an architecture-specific zip (`-macos-arm64.zip` on Apple Silicon).
-- **Host-limited cross packaging:** `package_all.sh` packages platforms buildable on the current host (`macos` + `windows` on macOS, `linux` + `windows` on Linux, `windows` on Windows). Use `./package_all.sh v0.1.0 all` to request all platforms; incompatible hosts are skipped with a warning.
+- **Cross-platform packaging:** `package_all.sh` packages platforms buildable on the current host (`macos` + `windows` by default on macOS, `linux` + `windows` on Linux, `windows` on Windows). On macOS, explicitly request Linux with `./package_all.sh v0.1.0 linux` or `all`; this requires [`cross`](https://github.com/cross-rs/cross) and Docker and produces an x86_64 Linux package. The Linux package script writes the tarball directly to `dist/`, regardless of the directory from which it is invoked.
 
 ## Tests
 

@@ -3,27 +3,50 @@ set -euo pipefail
 
 VERSION="${1:-v0.1.0}"
 APP_NAME="pcan_pro_fd_analysis"
-ARCH="$(uname -m)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST_KERNEL="$(uname -s)"
+TARGET=""
+
+cd "${SCRIPT_DIR}"
+
+if [ "${HOST_KERNEL}" = "Linux" ]; then
+    ARCH="$(uname -m)"
+    BIN_PATH="target/release/${APP_NAME}"
+elif [ "${HOST_KERNEL}" = "Darwin" ]; then
+    TARGET="x86_64-unknown-linux-gnu"
+    ARCH="x86_64"
+    if ! command -v cross >/dev/null 2>&1; then
+        echo "❌ Cross-compiling Linux packages from macOS requires 'cross' and Docker." >&2
+        echo "   Install cross with: cargo install cross --locked" >&2
+        exit 1
+    fi
+    BIN_PATH="target/${TARGET}/release/${APP_NAME}"
+else
+    echo "❌ Linux packaging requires a Linux host or macOS with cross and Docker." >&2
+    exit 1
+fi
+
 STAGE_NAME="${APP_NAME}-${VERSION}-linux-${ARCH}"
 DIST_DIR="dist/${STAGE_NAME}"
 TAR_FILE="dist/${STAGE_NAME}.tar.gz"
 
-echo "🔨 Building Linux release executable..."
-cargo build --release
+if [ -n "${TARGET}" ]; then
+    echo "🔨 Cross-compiling Linux release executable (${TARGET})..."
+    CARGO_PROFILE_RELEASE_STRIP=symbols cross build --release --target "${TARGET}"
+else
+    echo "🔨 Building Linux release executable..."
+    CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release
+fi
 
 echo "📦 Assembling Linux package in ${DIST_DIR}..."
 rm -rf "${DIST_DIR}" "${TAR_FILE}"
 mkdir -p "${DIST_DIR}/docs"
 
-cp "target/release/${APP_NAME}" "${DIST_DIR}/${APP_NAME}"
+cp "${BIN_PATH}" "${DIST_DIR}/${APP_NAME}"
 
-if command -v strip >/dev/null 2>&1; then
-    echo "🪶 Stripping release binary..."
-    strip "${DIST_DIR}/${APP_NAME}" || true
-fi
 chmod +x "${DIST_DIR}/${APP_NAME}"
 
-if ldd "${DIST_DIR}/${APP_NAME}" 2>/dev/null | grep -q "libpcanbasic"; then
+if [ "${HOST_KERNEL}" = "Linux" ] && ldd "${DIST_DIR}/${APP_NAME}" 2>/dev/null | grep -q "libpcanbasic"; then
     echo "❌ Release binary must not link against libpcanbasic.so (PCAN-Basic is loaded at runtime)." >&2
     exit 1
 fi
@@ -82,6 +105,6 @@ EOF
 chmod +x "${DIST_DIR}/install_desktop.sh"
 
 echo "🗜️  Creating ${TAR_FILE}..."
-tar -C dist -czf "${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+tar -czf "${TAR_FILE}" -C dist "${STAGE_NAME}"
 
 echo "🎉 Done! Ready to upload: ${TAR_FILE}"
