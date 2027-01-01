@@ -54,8 +54,7 @@
           "Switch": {
             "on_value": 1.0,
             "off_value": 0.0,
-            "label": "Ignition",
-            "send_on_change": true
+            "label": "Ignition"
           }
         }
       },

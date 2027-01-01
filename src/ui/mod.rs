@@ -24,6 +24,7 @@ use crate::control_api::SharedScriptController;
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
+use crate::panel::editor::PanelClipboard;
 use crate::panel::{
     DataBinding, PanelDefinition, PanelExportFile, PanelWidget, PanelWindowState, WidgetKind,
 };
@@ -323,6 +324,27 @@ mod tests {
     }
 
     #[test]
+    fn save_config_marks_panel_history_saved() {
+        use crate::ui::panel_panel::PanelEditorTransientState;
+
+        let mut app = test_app();
+        let transient = Arc::new(Mutex::new(PanelEditorTransientState::default()));
+        {
+            let mut t = transient.lock().unwrap();
+            let mut panel = app.panels[0].lock().unwrap();
+            let mut selection = Vec::new();
+            t.history
+                .record_mutation(&mut panel, &mut selection, Some("test"), |p, _| {
+                    p.title = "Edited".to_string();
+                });
+            assert!(t.history.is_dirty());
+        }
+        app.panel_editor_transient.insert(1, transient.clone());
+        app.mark_all_panels_saved();
+        assert!(!transient.lock().unwrap().history.is_dirty());
+    }
+
+    #[test]
     fn import_panel_supports_export_envelope_and_legacy_definition() {
         let mut app = test_app();
         let export = PanelExportFile::from_panel(
@@ -331,6 +353,7 @@ mod tests {
                 title: "Panel".to_string(),
                 canvas_size: [640.0, 480.0],
                 grid_size: 8.0,
+                guides: Vec::new(),
                 widgets: vec![PanelWidget {
                     id: 1,
                     pos: [48.0, 48.0],
@@ -339,6 +362,8 @@ mod tests {
                         name: "mode".to_string(),
                     },
                     kind: WidgetKind::default(),
+                    hidden: false,
+                    read_only: false,
                 }],
             },
             &HashMap::from([(
@@ -382,6 +407,7 @@ mod tests {
             title: "Legacy".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: Vec::new(),
         };
         let legacy_path = temp_panel_path("legacy");
@@ -447,6 +473,8 @@ pub struct PcanProFdApp {
     /// Per-panel popup window state (open/closed + Design/Preview mode).
     pub(crate) panel_windows: HashMap<u64, Arc<Mutex<PanelWindowState>>>,
     pub(crate) panel_editor_transient: HashMap<u64, Arc<Mutex<PanelEditorTransientState>>>,
+    /// Shared in-process clipboard for panel widgets/styles/bindings.
+    pub(crate) panel_clipboard: Arc<Mutex<PanelClipboard>>,
     pub(crate) active_panel_idx: usize,
     pub(crate) show_env_vars_window: bool,
     pub(crate) new_env_var_name: String,
@@ -501,6 +529,7 @@ impl PcanProFdApp {
                     title: "Panel".to_string(),
                     canvas_size: [800.0, 600.0],
                     grid_size: 16.0,
+                    guides: Vec::new(),
                     widgets: vec![
                         PanelWidget {
                             id: 1,
@@ -511,8 +540,9 @@ impl PcanProFdApp {
                                 on_value: 1.0,
                                 off_value: 0.0,
                                 label: "Switch".to_string(),
-                                send_on_change: true,
                             },
+                            hidden: false,
+                            read_only: false,
                         },
                         PanelWidget {
                             id: 2,
@@ -526,6 +556,8 @@ impl PcanProFdApp {
                                 off_color: [80, 80, 80, 255],
                                 label: "LED".to_string(),
                             },
+                            hidden: false,
+                            read_only: false,
                         },
                         PanelWidget {
                             id: 3,
@@ -540,6 +572,8 @@ impl PcanProFdApp {
                                 label: "Value".to_string(),
                                 send_on_change: false,
                             },
+                            hidden: false,
+                            read_only: false,
                         },
                     ],
                 };
@@ -548,6 +582,7 @@ impl PcanProFdApp {
             panel_windows: HashMap::from([(1, Arc::new(Mutex::new(PanelWindowState::new(1))))]),
             active_panel_idx: 0,
             panel_editor_transient: HashMap::new(),
+            panel_clipboard: Arc::new(Mutex::new(PanelClipboard::default())),
             show_env_vars_window: false,
             new_env_var_name: String::new(),
             new_env_var_type: 0,
@@ -579,11 +614,22 @@ impl PcanProFdApp {
             state.lock().unwrap().is_open = false;
         }
         self.stats.panel_runtime.release_panel_bindings(panel_id);
+        self.stats.unregister_panel_repaint_context(panel_id);
         if let Some(transient) = self.panel_editor_transient.get(&panel_id) {
             if let Ok(mut transient_guard) = transient.lock() {
                 transient_guard.synced_bindings_fingerprint = None;
                 transient_guard.cached_values = None;
                 transient_guard.cached_runtime_revision = None;
+                transient_guard.cached_env_fingerprint = 0;
+            }
+        }
+    }
+
+    /// Mark every open panel's editor history as saved (workspace Save Config).
+    pub fn mark_all_panels_saved(&mut self) {
+        for transient in self.panel_editor_transient.values() {
+            if let Ok(mut guard) = transient.lock() {
+                guard.history.mark_saved();
             }
         }
     }
@@ -591,6 +637,7 @@ impl PcanProFdApp {
     /// Remove a panel and its window state, keeping `active_panel_idx` valid.
     pub fn remove_panel(&mut self, panel_id: u64) {
         self.stats.panel_runtime.release_panel_bindings(panel_id);
+        self.stats.unregister_panel_repaint_context(panel_id);
         self.panels.retain(|p| p.lock().unwrap().id != panel_id);
         self.panel_windows.remove(&panel_id);
         self.panel_editor_transient.remove(&panel_id);
@@ -655,6 +702,7 @@ impl PcanProFdApp {
             title: format!("Panel {}", new_id),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: Vec::new(),
         })));
         self.active_panel_idx = self.panels.len() - 1;

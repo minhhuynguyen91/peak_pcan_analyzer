@@ -873,6 +873,7 @@ impl SessionConfig {
                 title: "Panel".to_string(),
                 canvas_size: [800.0, 600.0],
                 grid_size: 16.0,
+                guides: Vec::new(),
                 widgets: Vec::new(),
             })));
         }
@@ -895,6 +896,9 @@ impl SessionConfig {
             panel_windows.insert(pid, Arc::new(Mutex::new(state)));
         }
         app.panel_windows = panel_windows;
+        // Panels were just replaced by persisted definitions; drop stale
+        // editor history/selection/cache from any previously open panel IDs.
+        app.panel_editor_transient.clear();
 
         if cdd_errors.is_empty() {
             Ok(())
@@ -1725,6 +1729,7 @@ mod tests {
             title: "Imported Panel".to_string(),
             canvas_size: [800.0, 600.0],
             grid_size: 16.0,
+            guides: Vec::new(),
             widgets: vec![],
         };
         let mut cfg = sample_session_config();
@@ -1828,7 +1833,10 @@ mod tests {
 
         let cfg = SessionConfig::from_app(&app);
         assert_eq!(cfg.fault_rules.len(), 1);
-        assert!(cfg.fault_rules[0].enabled, "saved state reflects live arming");
+        assert!(
+            cfg.fault_rules[0].enabled,
+            "saved state reflects live arming"
+        );
 
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: SessionConfig = serde_json::from_str(&json).unwrap();

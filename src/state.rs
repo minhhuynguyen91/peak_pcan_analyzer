@@ -865,6 +865,10 @@ pub struct SharedStats {
     /// polling on a fixed timer.
     pub view_dirty: AtomicBool,
     repaint_handle: OnceLock<egui::Context>,
+    /// Repaint handles for open panel popup viewports keyed by panel id.
+    /// Signal updates request a repaint only for panels whose bound values
+    /// actually changed instead of waking every panel window.
+    panel_repaint_handles: Mutex<HashMap<u64, egui::Context>>,
     pub can1_rx: AtomicU64,
     pub can1_tx: AtomicU64,
     pub can2_rx: AtomicU64,
@@ -912,6 +916,7 @@ impl SharedStats {
             .map_err(|_| "Script Env Var subscriber lock is poisoned".to_string())?;
         subscribers.retain(|subscriber| subscriber.sender.send(name.to_string()).is_ok());
         drop(subscribers);
+        self.notify_panel_repaints();
         self.notify_view_data_changed();
         Ok(())
     }
@@ -983,6 +988,51 @@ impl SharedStats {
         self.view_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Registers the egui context of an open panel popup so live value changes
+    /// can wake only the panels that need repainting.
+    pub fn register_panel_repaint_context(&self, panel_id: u64, ctx: egui::Context) {
+        let mut handles = match self.panel_repaint_handles.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let needs_update = handles
+            .get(&panel_id)
+            .map(|existing| existing.viewport_id() != ctx.viewport_id())
+            .unwrap_or(true);
+        if needs_update {
+            handles.insert(panel_id, ctx);
+        }
+    }
+
+    pub fn unregister_panel_repaint_context(&self, panel_id: u64) {
+        let mut handles = match self.panel_repaint_handles.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handles.remove(&panel_id);
+    }
+
+    pub fn notify_panel_repaint(&self, panel_id: u64) {
+        let ctx = self
+            .panel_repaint_handles
+            .lock()
+            .ok()
+            .and_then(|handles| handles.get(&panel_id).cloned());
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    fn notify_panel_repaints(&self) {
+        let contexts: Vec<egui::Context> = match self.panel_repaint_handles.lock() {
+            Ok(handles) => handles.values().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+        };
+        for ctx in contexts {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn reset_counters(&self) {
         self.can1_rx.store(0, Ordering::Relaxed);
         self.can1_tx.store(0, Ordering::Relaxed);
@@ -1051,6 +1101,9 @@ impl SharedStats {
                     &frame.data,
                     dbc,
                 );
+                for panel_id in self.panel_runtime.take_changed_panels() {
+                    self.notify_panel_repaint(panel_id);
+                }
             }
         }
 
@@ -1251,7 +1304,10 @@ impl SharedStats {
 
     /// Number of currently armed fault rules (launcher badge / master bar).
     pub fn fault_active_count(&self) -> usize {
-        self.faults.lock().map(|guard| guard.active_count()).unwrap_or(0)
+        self.faults
+            .lock()
+            .map(|guard| guard.active_count())
+            .unwrap_or(0)
     }
 
     /// Applies the armed fault rules to an outbound CAN frame right before it
@@ -1313,10 +1369,8 @@ impl SharedStats {
         let action = store.apply(frame, now);
 
         for rule in store.rules.iter() {
-            let Some((_, previous_count, was_enabled)) = before
-                .iter()
-                .find(|(id, _, _)| *id == rule.id)
-                .copied()
+            let Some((_, previous_count, was_enabled)) =
+                before.iter().find(|(id, _, _)| *id == rule.id).copied()
             else {
                 continue;
             };
@@ -1884,9 +1938,11 @@ BO_ 291 TestMessage: 8 Node
         }
         {
             let logs = stats.console_logs.lock().unwrap();
-            assert!(logs.iter().any(|entry| entry.kind == ConsoleLogKind::FaultInjection
-                && entry.message.contains("auto-disarmed")
-                && entry.message.contains("listen-only")));
+            assert!(logs
+                .iter()
+                .any(|entry| entry.kind == ConsoleLogKind::FaultInjection
+                    && entry.message.contains("auto-disarmed")
+                    && entry.message.contains("listen-only")));
         }
 
         // Re-arm with both channels open: valid frame on Ch A + inverted copy on Ch B.

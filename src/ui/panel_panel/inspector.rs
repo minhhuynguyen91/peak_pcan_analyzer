@@ -1,4 +1,6 @@
+use crate::panel::editor::widget_size_presets;
 use crate::panel::{ChannelId, DataBinding, PanelWidget, WidgetKind};
+use crate::ui::panel_panel::InspectorTab;
 use eframe::egui;
 
 fn optional_range_field(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>) -> bool {
@@ -38,16 +40,23 @@ pub fn render_inspector(
     env_var_names: &[String],
     signal_search_query: &mut String,
     delete_requested: &mut bool,
+    active_tab: &mut InspectorTab,
 ) -> bool {
     let mut changed = false;
 
     ui.heading("Property Inspector");
+    ui.horizontal(|ui| {
+        ui.selectable_value(active_tab, InspectorTab::Widget, "Widget");
+        ui.selectable_value(active_tab, InspectorTab::Binding, "Binding");
+        ui.selectable_value(active_tab, InspectorTab::Visibility, "Visibility");
+    });
     ui.separator();
 
     egui::ScrollArea::vertical()
         .id_salt(("panel_inspector_inner_scroll", widget.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if *active_tab == InspectorTab::Widget {
             ui.label("Position");
             ui.horizontal(|ui| {
                 ui.label("X");
@@ -71,12 +80,29 @@ pub fn render_inspector(
                     changed = true;
                 }
             });
+            let mut preset_size: Option<[f32; 2]> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Presets:");
+                for &(label, size) in widget_size_presets(&widget.kind) {
+                    if ui.small_button(label).clicked() {
+                        preset_size = Some(size);
+                    }
+                }
+            });
+            if let Some(size) = preset_size {
+                if widget.size != size {
+                    widget.size = size;
+                    changed = true;
+                }
+            }
 
             ui.add_space(4.0);
             if ui.button("Delete Widget").clicked() {
                 *delete_requested = true;
             }
+            }
 
+            if *active_tab == InspectorTab::Binding {
             ui.separator();
             ui.label("Data Binding");
 
@@ -325,7 +351,55 @@ pub fn render_inspector(
             }
 
             ui.separator();
+            ui.label("Write access");
+            if widget.kind.is_display_only() {
+                let mut always_read_only = true;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut always_read_only, "Read-only binding"),
+                )
+                .on_hover_text("Display widgets show live values and never write to their binding");
+                ui.label(
+                    egui::RichText::new(
+                        "This widget only displays values, so its binding is always read-only.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else if ui
+                .checkbox(&mut widget.read_only, "Read-only binding")
+                .on_hover_text(
+                    "Show live bound values but ignore clicks/drags so the widget cannot write to its binding",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            }
 
+            if *active_tab == InspectorTab::Visibility {
+                if ui.checkbox(&mut widget.hidden, "Hide widget in Preview").changed() {
+                    changed = true;
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Hidden widgets are omitted from Preview Mode and shown as a faint ghost outline in Design Mode. Bindings and properties are preserved.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Use the tabs above to hide the binding editor or widget properties while designing.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+
+            ui.separator();
+            if *active_tab == InspectorTab::Widget {
             match &mut widget.kind {
                 WidgetKind::Led {
                     on_value,
@@ -352,7 +426,6 @@ pub fn render_inspector(
                     on_value,
                     off_value,
                     label,
-                    send_on_change,
                 } => {
                     ui.label("Label");
                     if ui.text_edit_singleline(label).changed() {
@@ -368,9 +441,6 @@ pub fn render_inspector(
                             changed = true;
                         }
                     });
-                    if ui.checkbox(send_on_change, "Send on change").changed() {
-                        changed = true;
-                    }
                 }
                 WidgetKind::Odometer {
                     digits,
@@ -457,7 +527,11 @@ pub fn render_inspector(
                             changed = true;
                         }
                     });
-                    if ui.checkbox(send_on_change, "Send on change").changed() {
+                    if ui
+                        .checkbox(send_on_change, "Send on change")
+                        .on_hover_text("On: transmit every edit. Off: commit on Enter, focus loss, or pointer release.")
+                        .changed()
+                    {
                         changed = true;
                     }
                 }
@@ -725,13 +799,9 @@ pub fn render_inspector(
                 WidgetKind::EnumComboBox {
                     options,
                     label,
-                    send_on_change,
                 } => {
                     ui.label("Label");
                     if ui.text_edit_singleline(label).changed() {
-                        changed = true;
-                    }
-                    if ui.checkbox(send_on_change, "Send on change").changed() {
                         changed = true;
                     }
                     if let DataBinding::DbcSignal {
@@ -949,7 +1019,6 @@ pub fn render_inspector(
                     on_value,
                     off_value,
                     label,
-                    send_on_change,
                 } => {
                     ui.label("Label");
                     if ui.text_edit_singleline(label).changed() {
@@ -965,20 +1034,13 @@ pub fn render_inspector(
                             changed = true;
                         }
                     });
-                    if ui.checkbox(send_on_change, "Send on change").changed() {
-                        changed = true;
-                    }
                 }
                 WidgetKind::RadioGroup {
                     options,
                     label,
-                    send_on_change,
                 } => {
                     ui.label("Label");
                     if ui.text_edit_singleline(label).changed() {
-                        changed = true;
-                    }
-                    if ui.checkbox(send_on_change, "Send on change").changed() {
                         changed = true;
                     }
                     if let DataBinding::DbcSignal {
@@ -1241,6 +1303,7 @@ pub fn render_inspector(
                         changed = true;
                     }
                 }
+            }
             }
         });
 
