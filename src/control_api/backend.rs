@@ -1,12 +1,15 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use super::validate_frame;
+use crate::sim::bus::{AcceptedFrame, SimFrame};
+use crate::sim::service::{MonitorHandle, ParticipantHandle, SimulationService};
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
 use crate::tx_generator::fault::OutboundCanFrame;
 
@@ -38,6 +41,9 @@ pub struct MessageQuery {
 }
 
 pub trait SimulationBackend: Send + Sync {
+    fn api_mode(&self) -> ApiBusMode {
+        ApiBusMode::Headless
+    }
     fn start(&self) -> Result<(), String>;
     fn stop(&self) -> Result<(), String>;
     fn snapshot(&self) -> Result<SimulationSnapshot, String>;
@@ -51,6 +57,329 @@ pub trait SimulationBackend: Send + Sync {
     fn clear_messages(&self) -> Result<usize, String>;
     fn script_command_sender(&self) -> mpsc::UnboundedSender<WorkerCommand>;
     fn stats(&self) -> Arc<SharedStats>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiBusMode {
+    Headless,
+    Gui,
+}
+
+struct GuiBusBinding {
+    service: SimulationService,
+    participant: ParticipantHandle,
+    monitor: MonitorHandle,
+    stop: Arc<AtomicBool>,
+    pump_thread: Option<thread::JoinHandle<()>>,
+    participant_id: crate::sim::bus::ParticipantId,
+    open_channels: [bool; 2],
+    state: Arc<Mutex<SimulationState>>,
+}
+
+impl Drop for GuiBusBinding {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.participant.close();
+        let _ = self.monitor.close();
+        if let Some(thread) = self.pump_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub struct ApiBusContext {
+    mode: ApiBusMode,
+    headless: Option<Arc<VirtualCanBackend>>,
+    gui: Mutex<Option<GuiBusBinding>>,
+    stats: Arc<SharedStats>,
+}
+
+impl ApiBusContext {
+    pub fn headless(stats: Arc<SharedStats>) -> Arc<Self> {
+        let headless = VirtualCanBackend::new(Arc::clone(&stats));
+        Arc::new(Self {
+            mode: ApiBusMode::Headless,
+            headless: Some(headless),
+            gui: Mutex::new(None),
+            stats,
+        })
+    }
+
+    pub fn gui(stats: Arc<SharedStats>) -> Arc<Self> {
+        Arc::new(Self {
+            mode: ApiBusMode::Gui,
+            headless: None,
+            gui: Mutex::new(None),
+            stats,
+        })
+    }
+
+    pub fn mode(&self) -> ApiBusMode {
+        self.mode
+    }
+
+    pub fn attach_gui_session(
+        &self,
+        service: &SimulationService,
+        open_channels: [bool; 2],
+    ) -> Result<(), String> {
+        let state = Arc::new(Mutex::new(SimulationState::default()));
+        let participant = service
+            .register_participant(4096)
+            .map_err(|error| error.to_string())?;
+        let monitor = service
+            .register_monitor(4096)
+            .map_err(|error| error.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump_stop = Arc::clone(&stop);
+        let pump_monitor = monitor.clone();
+        let pump_state = Arc::clone(&state);
+        let pump_stats = Arc::clone(&self.stats);
+        let participant_id = participant.id();
+        let pump_thread = thread::Builder::new()
+            .name("control-api-sim-monitor".to_string())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Relaxed) {
+                    match pump_monitor.receive_timeout(Some(Duration::from_millis(50))) {
+                        Ok(Some(accepted)) => {
+                            capture_accepted(&pump_state, &pump_stats, participant_id, accepted);
+                        }
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+
+        let mut gui = self
+            .gui
+            .lock()
+            .map_err(|_| "GUI bus state lock is poisoned")?;
+        *gui = Some(GuiBusBinding {
+            service: service.clone(),
+            participant,
+            monitor,
+            stop,
+            pump_thread: Some(pump_thread),
+            participant_id,
+            open_channels,
+            state,
+        });
+        Ok(())
+    }
+
+    pub fn detach_gui_session(&self) {
+        if let Ok(mut gui) = self.gui.lock() {
+            *gui = None;
+        }
+    }
+}
+
+fn capture_accepted(
+    state: &Arc<Mutex<SimulationState>>,
+    stats: &SharedStats,
+    participant_id: crate::sim::bus::ParticipantId,
+    accepted: AcceptedFrame,
+) {
+    if let Ok(mut state) = state.lock() {
+        if state.messages.len() >= MAX_CAPTURED_MESSAGES {
+            state.messages.pop_front();
+        }
+        let direction = if accepted.sender == participant_id {
+            "tx"
+        } else {
+            "rx"
+        };
+        state.messages.push_back(CapturedCanFrame {
+            timestamp_ms: (stats.elapsed_sec() * 1000.0) as u64,
+            channel: accepted.frame.channel,
+            id: accepted.frame.id,
+            is_fd: accepted.frame.is_fd,
+            dlc: accepted.frame.data.len(),
+            data: accepted.frame.data,
+            direction,
+        });
+        if direction == "tx" {
+            state.tx_frames += 1;
+        } else {
+            state.rx_frames += 1;
+        }
+    }
+}
+
+fn channel_is_open(open_channels: [bool; 2], channel: u8) -> bool {
+    match channel {
+        1 => open_channels[0],
+        2 => open_channels[1],
+        _ => false,
+    }
+}
+
+impl SimulationBackend for ApiBusContext {
+    fn api_mode(&self) -> ApiBusMode {
+        self.mode
+    }
+
+    fn start(&self) -> Result<(), String> {
+        if self.mode == ApiBusMode::Gui {
+            return Err("a GUI simulation or hardware measurement is already active".to_string());
+        }
+        self.headless
+            .as_ref()
+            .expect("headless API context has a virtual backend")
+            .start()
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        if self.mode == ApiBusMode::Gui {
+            return Err("GUI measurements must be stopped from the GUI".to_string());
+        }
+        self.headless
+            .as_ref()
+            .expect("headless API context has a virtual backend")
+            .stop()
+    }
+
+    fn snapshot(&self) -> Result<SimulationSnapshot, String> {
+        if self.mode == ApiBusMode::Gui {
+            let gui = self
+                .gui
+                .lock()
+                .map_err(|_| "GUI bus state lock is poisoned")?;
+            let Some(binding) = gui.as_ref() else {
+                return Ok(SimulationSnapshot {
+                    sim_running: false,
+                    tx_frames: 0,
+                    rx_frames: 0,
+                    frames_captured: 0,
+                });
+            };
+            let state = binding
+                .state
+                .lock()
+                .map_err(|_| "GUI capture state lock is poisoned")?;
+            return Ok(SimulationSnapshot {
+                sim_running: true,
+                tx_frames: state.tx_frames,
+                rx_frames: state.rx_frames,
+                frames_captured: state.messages.len(),
+            });
+        }
+        self.headless
+            .as_ref()
+            .expect("headless API context has a virtual backend")
+            .snapshot()
+    }
+
+    fn send_frame(&self, channel: u8, id: u32, is_fd: bool, data: Vec<u8>) -> Result<(), String> {
+        validate_frame(channel, id, is_fd, &data).map_err(|_| "invalid CAN frame".to_string())?;
+        if self.mode == ApiBusMode::Gui {
+            let gui = self
+                .gui
+                .lock()
+                .map_err(|_| "GUI bus state lock is poisoned")?;
+            let binding = gui
+                .as_ref()
+                .ok_or_else(|| "GUI measurement is not running".to_string())?;
+            if !channel_is_open(binding.open_channels, channel) {
+                return Err(format!(
+                    "channel {channel} is disabled or not configured for CAN"
+                ));
+            }
+            let plan = self.stats.plan_outbound_tx(
+                OutboundCanFrame::new(channel, id, id > 0x7FF, is_fd, data).with_brs(is_fd),
+                binding.open_channels,
+            );
+            for frame in plan.frames {
+                binding
+                    .participant
+                    .send(SimFrame::new(
+                        frame.channel,
+                        frame.can_id,
+                        frame.is_extended,
+                        frame.is_fd,
+                        is_fd && frame.brs,
+                        frame.data,
+                    ))
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
+        }
+        self.headless
+            .as_ref()
+            .expect("headless API context has a virtual backend")
+            .send_frame(channel, id, is_fd, data)
+    }
+
+    fn messages(
+        &self,
+        limit: usize,
+        id: Option<u32>,
+        channel: Option<u8>,
+    ) -> Result<MessageQuery, String> {
+        if self.mode == ApiBusMode::Gui {
+            let gui = self
+                .gui
+                .lock()
+                .map_err(|_| "GUI bus state lock is poisoned")?;
+            let Some(binding) = gui.as_ref() else {
+                return Ok(MessageQuery {
+                    messages: Vec::new(),
+                    count: 0,
+                });
+            };
+            let state = binding
+                .state
+                .lock()
+                .map_err(|_| "GUI capture state lock is poisoned")?;
+            let mut messages: Vec<_> = state
+                .messages
+                .iter()
+                .filter(|message| id.is_none_or(|id| message.id == id))
+                .filter(|message| channel.is_none_or(|channel| message.channel == channel))
+                .cloned()
+                .collect();
+            let count = messages.len();
+            if messages.len() > limit {
+                messages.drain(..messages.len() - limit);
+            }
+            return Ok(MessageQuery { messages, count });
+        }
+        self.headless.as_ref().unwrap().messages(limit, id, channel)
+    }
+
+    fn clear_messages(&self) -> Result<usize, String> {
+        if self.mode == ApiBusMode::Gui {
+            let gui = self
+                .gui
+                .lock()
+                .map_err(|_| "GUI bus state lock is poisoned")?;
+            let Some(binding) = gui.as_ref() else {
+                return Ok(0);
+            };
+            let mut state = binding
+                .state
+                .lock()
+                .map_err(|_| "GUI capture state lock is poisoned")?;
+            let cleared = state.messages.len();
+            state.messages.clear();
+            state.tx_frames = 0;
+            state.rx_frames = 0;
+            return Ok(cleared);
+        }
+        self.headless.as_ref().unwrap().clear_messages()
+    }
+
+    fn script_command_sender(&self) -> mpsc::UnboundedSender<WorkerCommand> {
+        if let Some(headless) = self.headless.as_ref() {
+            return headless.script_command_sender();
+        }
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    fn stats(&self) -> Arc<SharedStats> {
+        Arc::clone(&self.stats)
+    }
 }
 
 #[derive(Default)]
@@ -281,13 +610,8 @@ fn publish_virtual_outbound(
     frame: OutboundCanFrame,
     fault_tagged: bool,
 ) {
-    if VirtualCanBackend::validate_frame(
-        frame.channel,
-        frame.can_id,
-        frame.is_fd,
-        &frame.data,
-    )
-    .is_err()
+    if VirtualCanBackend::validate_frame(frame.channel, frame.can_id, frame.is_fd, &frame.data)
+        .is_err()
     {
         return;
     }

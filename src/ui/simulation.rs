@@ -202,7 +202,7 @@ fn submit_with_faults(
 }
 
 /// Configuration snapshot used to start a [`GuiSimulationSession`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GuiSimulationConfig<'a> {
     pub can1_enabled: bool,
     pub can2_enabled: bool,
@@ -210,6 +210,7 @@ pub struct GuiSimulationConfig<'a> {
     pub can2_protocol: ChannelProtocol,
     pub can1_bitrate: &'a str,
     pub can2_bitrate: &'a str,
+    pub control_bus: Option<Arc<crate::control_api::ApiBusContext>>,
 }
 
 /// Owns the active GUI-driven [`SimulationService`] session, dedicated GUI TX
@@ -230,6 +231,7 @@ pub struct GuiSimulationSession {
     can1_can_enabled: bool,
     can2_can_enabled: bool,
     stopped: bool,
+    control_bus: Option<Arc<crate::control_api::ApiBusContext>>,
 }
 
 impl GuiSimulationSession {
@@ -247,6 +249,9 @@ impl GuiSimulationSession {
         service
             .start(config.can1_enabled, config.can2_enabled)
             .map_err(|err| format!("Failed to start simulation service: {err}"))?;
+        if let Some(control_bus) = config.control_bus.as_ref() {
+            control_bus.attach_gui_session(&service, [can1_can_enabled, can2_can_enabled])?;
+        }
 
         let tx = match service.register_participant(GUI_ENDPOINT_CAPACITY) {
             Ok(handle) => handle,
@@ -404,6 +409,7 @@ impl GuiSimulationSession {
             can1_can_enabled,
             can2_can_enabled,
             stopped: false,
+            control_bus: config.control_bus.clone(),
         })
     }
 
@@ -472,6 +478,9 @@ impl GuiSimulationSession {
             return;
         }
         self.stopped = true;
+        if let Some(control_bus) = self.control_bus.as_ref() {
+            control_bus.detach_gui_session();
+        }
         self.stats.is_running.store(false, Ordering::Relaxed);
         let running_scripts: Vec<Arc<AtomicBool>> = if let Ok(ctrl) = self.script_ctrl.lock() {
             ctrl.scripts

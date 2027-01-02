@@ -21,7 +21,7 @@ use eframe::egui;
 use tokio::sync::mpsc;
 
 use crate::arxml::ArxmlDatabase;
-use crate::control_api::SharedScriptController;
+use crate::control_api::{ApiBusContext, SharedScriptController};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
@@ -483,6 +483,7 @@ pub struct PcanProFdApp {
     pub(crate) lin_scheduler_last_tick: Option<std::time::Instant>,
     pub(crate) dark_mode: bool,
     pub(crate) script: SharedScriptController,
+    pub(crate) control_bus: Option<Arc<ApiBusContext>>,
     pub(crate) offline_mode: bool,
     pub(crate) offline_file_name: Option<String>,
     pub(crate) offline_frame_count: usize,
@@ -512,6 +513,15 @@ impl PcanProFdApp {
         stats: Arc<SharedStats>,
         script: SharedScriptController,
     ) -> Self {
+        Self::new_with_control_bus(cmd_tx, stats, script, None)
+    }
+
+    pub fn new_with_control_bus(
+        cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+        stats: Arc<SharedStats>,
+        script: SharedScriptController,
+        control_bus: Option<Arc<ApiBusContext>>,
+    ) -> Self {
         Self {
             cmd_tx,
             stats,
@@ -540,6 +550,7 @@ impl PcanProFdApp {
             lin_scheduler_last_tick: None,
             dark_mode: true,
             script,
+            control_bus,
             offline_mode: false,
             offline_file_name: None,
             offline_frame_count: 0,
@@ -757,6 +768,7 @@ impl PcanProFdApp {
                 can2_protocol: self.can2_protocol,
                 can1_bitrate: &self.can1_bitrate,
                 can2_bitrate: &self.can2_bitrate,
+                control_bus: self.control_bus.clone(),
             },
             Arc::clone(&self.stats),
             Arc::clone(&self.script),

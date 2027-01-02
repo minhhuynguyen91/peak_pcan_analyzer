@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{parse_can_id_value, ApiError, ControlApiState};
+use super::{ensure_gui_route_unavailable, parse_can_id_value, ApiError, ControlApiState};
 use crate::tx_generator::fault::{FaultKind, FaultRule, InjectionDuration};
 
 #[derive(Serialize)]
@@ -16,6 +16,7 @@ pub(super) struct FaultListResponse {
 pub(super) async fn list_faults(
     State(state): State<ControlApiState>,
 ) -> Result<Json<FaultListResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let stats = state.backend.stats();
     let store = stats
         .faults
@@ -59,6 +60,7 @@ pub(super) async fn create_fault(
     State(state): State<ControlApiState>,
     Json(request): Json<CreateFaultRequest>,
 ) -> Result<Json<CreateFaultResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     if !(1..=2).contains(&request.channel) {
         return Err(ApiError::bad_request("channel must be 1 or 2"));
     }
@@ -108,6 +110,7 @@ pub(super) struct ClearFaultsResponse {
 pub(super) async fn clear_faults(
     State(state): State<ControlApiState>,
 ) -> Result<Json<ClearFaultsResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let stats = state.backend.stats();
     let mut store = stats
         .faults
@@ -252,7 +255,10 @@ mod tests {
         .unwrap();
         assert_eq!(created.rule.channel, 2);
         assert!(created.rule.is_extended);
-        assert!(!created.rule.enabled, "enabled=false creates a disarmed rule");
+        assert!(
+            !created.rule.enabled,
+            "enabled=false creates a disarmed rule"
+        );
         assert_eq!(created.active_count, 0);
 
         let Json(list) = list_faults(State(state.clone())).await.unwrap();
@@ -298,5 +304,3 @@ mod tests {
         .is_err());
     }
 }
-
-

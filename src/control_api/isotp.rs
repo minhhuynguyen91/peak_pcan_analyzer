@@ -7,7 +7,10 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use super::{ensure_sim_running, parse_can_id_value, validate_isotp_params, ApiError, ControlApiState};
+use super::{
+    ensure_gui_route_unavailable, ensure_sim_running, parse_can_id_value, validate_isotp_params,
+    ApiError, ControlApiState,
+};
 use crate::script_engine::{receive_isotp_payload, request_isotp_payload, send_isotp_payload};
 use crate::state::{SharedStats, WorkerCommand};
 
@@ -31,6 +34,7 @@ pub(super) async fn send_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpSendRequest>,
 ) -> Result<Json<IsoTpSendResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &request.data, true)
@@ -85,6 +89,7 @@ pub(super) async fn receive_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpReceiveRequest>,
 ) -> Result<Json<IsoTpReceiveResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &[], false)
@@ -149,6 +154,7 @@ pub(super) async fn request_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpRequestPayload>,
 ) -> Result<Json<IsoTpResponsePayload>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &request.data, true)
@@ -205,8 +211,9 @@ pub(super) fn wait_for_isotp_message_with_data(
 
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match receive_isotp_payload(tx, &stats, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining)
-        {
+        match receive_isotp_payload(
+            tx, &stats, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining,
+        ) {
             Ok(payload) if expected_data.is_none_or(|expected| payload.as_slice() == expected) => {
                 timestamp_ms = ((stats.elapsed_sec() * 1000.0).round() as u64).max(1);
                 break;

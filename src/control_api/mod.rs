@@ -26,7 +26,10 @@ use serde::Serialize;
 use crate::panel::EnvVarStore;
 use crate::script_engine::ScriptController;
 
-pub use backend::{MessageQuery, SimulationBackend, SimulationSnapshot, VirtualCanBackend};
+pub use backend::{
+    ApiBusContext, ApiBusMode, MessageQuery, SimulationBackend, SimulationSnapshot,
+    VirtualCanBackend,
+};
 
 pub(super) const MAX_QUERY_LIMIT: usize = 10_000;
 pub(super) const MAX_CAN_ID: u32 = 0x1FFF_FFFF;
@@ -209,6 +212,15 @@ pub(super) fn ensure_sim_running(state: &ControlApiState) -> Result<(), ApiError
     {
         return Err(ApiError::conflict(
             "simulation is stopped; start it before sending frames",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_gui_route_unavailable(state: &ControlApiState) -> Result<(), ApiError> {
+    if state.backend.api_mode() == ApiBusMode::Gui {
+        return Err(ApiError::conflict(
+            "this route is not available through the Control API in GUI mode",
         ));
     }
     Ok(())
@@ -458,9 +470,7 @@ mod tests {
         let Json(var) = env::set_env(
             State(state.clone()),
             Path("DoorOpen".to_string()),
-            Json(super::env::SetEnvRequest {
-                value: json!(1),
-            }),
+            Json(super::env::SetEnvRequest { value: json!(1) }),
         )
         .await
         .unwrap();

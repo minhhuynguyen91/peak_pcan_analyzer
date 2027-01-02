@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{ApiError, ControlApiState};
+use super::{ensure_gui_route_unavailable, ApiError, ControlApiState};
 use crate::script_engine::ScriptError;
 
 #[derive(Deserialize)]
@@ -29,6 +29,7 @@ pub(super) async fn run_script(
     State(state): State<ControlApiState>,
     Json(request): Json<RunScriptRequest>,
 ) -> Result<Json<RunScriptResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     if request.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty"));
     }
@@ -116,6 +117,7 @@ pub(super) async fn stop_script(
     State(state): State<ControlApiState>,
     Json(request): Json<StopScriptRequest>,
 ) -> Result<Json<StopScriptResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let scripts = state
         .scripts
         .lock()

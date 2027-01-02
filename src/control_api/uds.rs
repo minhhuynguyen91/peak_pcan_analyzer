@@ -6,7 +6,9 @@ use axum::response::Html;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{ensure_sim_running, ApiError, ControlApiState, MAX_QUERY_LIMIT};
+use super::{
+    ensure_gui_route_unavailable, ensure_sim_running, ApiError, ControlApiState, MAX_QUERY_LIMIT,
+};
 use crate::cdd::uds_test::{
     current_timestamp, run_uds_sequence, uds_service_name, TestRunHandle, UdsTestStep,
     UdsTestTransport,
@@ -140,6 +142,7 @@ pub(super) async fn run_sequence(
     State(state): State<ControlApiState>,
     Json(request): Json<UdsRunRequest>,
 ) -> Result<Json<UdsRunResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     ensure_sim_running(&state)?;
 
     let steps = build_steps(&request);
@@ -202,6 +205,7 @@ pub(super) async fn uds_report(
     State(state): State<ControlApiState>,
     Json(request): Json<UdsReportRequest>,
 ) -> Result<Html<String>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     ensure_sim_running(&state)?;
 
     let steps = build_steps(&request.run);
@@ -285,6 +289,7 @@ pub(super) async fn export_trace(
     State(state): State<ControlApiState>,
     Json(request): Json<TraceExportRequest>,
 ) -> Result<Json<TraceExportResponse>, ApiError> {
+    ensure_gui_route_unavailable(&state)?;
     let format = match request.format.to_ascii_lowercase().as_str() {
         "csv" => ExportFormat::Csv,
         "asc" => ExportFormat::Asc,

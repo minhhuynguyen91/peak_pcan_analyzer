@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::isotp::wait_for_isotp_message_with_data;
 use super::{
-    ensure_sim_running, parse_can_id, parse_can_id_value, validate_isotp_params, ApiError,
-    ControlApiState, MessageQuery, VirtualCanBackend, MAX_QUERY_LIMIT,
+    ensure_gui_route_unavailable, ensure_sim_running, parse_can_id, parse_can_id_value,
+    validate_isotp_params, ApiError, ControlApiState, MessageQuery, VirtualCanBackend,
+    MAX_QUERY_LIMIT,
 };
 use crate::script_engine::send_isotp_payload;
 use crate::state::SharedStats;
@@ -35,7 +36,11 @@ pub(super) async fn send_frame(
     Json(request): Json<SendFrameRequest>,
 ) -> Result<Json<SendFrameResponse>, ApiError> {
     if request.is_isotp {
-        let rx_id = request.rx_id.unwrap_or_else(|| request.id.saturating_add(8));
+        ensure_gui_route_unavailable(&state)?;
+        ensure_gui_route_unavailable(&state)?;
+        let rx_id = request
+            .rx_id
+            .unwrap_or_else(|| request.id.saturating_add(8));
         validate_isotp_params(request.channel, request.id, rx_id, &request.data, true)
             .map_err(ApiError::bad_request)?;
         ensure_sim_running(&state)?;
@@ -47,7 +52,9 @@ pub(super) async fn send_frame(
         let is_fd = request.is_fd;
         tokio::task::spawn_blocking(move || {
             let cancel = AtomicBool::new(false);
-            send_isotp_payload(&tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &data, None)
+            send_isotp_payload(
+                &tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &data, None,
+            )
         })
         .await
         .map_err(|e| ApiError::internal(format!("ISO-TP task failed: {e}")))?
