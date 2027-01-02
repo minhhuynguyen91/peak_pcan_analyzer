@@ -5,12 +5,14 @@ use super::send_current_uds_request;
 use crate::state::{
     parse_hex_bytes, DiagnosticsState, UdsFeedbackStatus, UdsServiceEntry, WorkerCommand,
 };
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_service_tree_panel(
     diag: &mut DiagnosticsState,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ctx: &egui::Context,
 ) {
     egui::SidePanel::left("diag_service_tree_panel")
@@ -38,7 +40,7 @@ pub(super) fn render_service_tree_panel(
                 egui::ScrollArea::vertical()
                     .id_salt("diag_tree_scroll")
                     .show(ui, |ui| {
-                        render_service_tree(diag, is_running, cmd_tx, ui);
+                        render_service_tree(diag, is_running, cmd_tx, diagnostics_handle, ui);
                     });
             }
         });
@@ -115,7 +117,11 @@ fn render_custom_dataset_section(diag: &mut DiagnosticsState, ui: &mut egui::Ui)
         } else {
             format!("{} B (ISO-TP Multi-Frame)", parsed.len())
         };
-        ui.label(RichText::new(isotp_mode).small().color(AppColors::TEXT_MUTED));
+        ui.label(
+            RichText::new(isotp_mode)
+                .small()
+                .color(AppColors::TEXT_MUTED),
+        );
 
         ui.horizontal(|ui| {
             if ui
@@ -156,6 +162,7 @@ fn render_service_tree(
     diag: &mut DiagnosticsState,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ui: &mut egui::Ui,
 ) {
     let grouped: Vec<(String, Vec<(usize, UdsServiceEntry)>)> = diag
@@ -198,7 +205,7 @@ fn render_service_tree(
                         if resp.double_clicked() && is_running {
                             diag.selected_idx = idx;
                             diag.custom_pdu_input = svc.request_hex.clone();
-                            send_current_uds_request(diag, Some(idx), cmd_tx);
+                            send_current_uds_request(diag, Some(idx), cmd_tx, diagnostics_handle);
                         }
                         if svc.is_custom
                             && ui

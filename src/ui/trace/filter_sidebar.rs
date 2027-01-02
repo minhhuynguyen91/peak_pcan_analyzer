@@ -234,9 +234,7 @@ fn render_frame_metadata(
     } else if frame.protocol == TraceProtocol::Can {
         dbc.lookup_name(frame.id, frame.is_extended)
     } else {
-        ldf_db
-            .frame(frame.id as u8)
-            .map(|info| info.name.as_str())
+        ldf_db.frame(frame.id as u8).map(|info| info.name.as_str())
     };
 
     let id = frame
@@ -248,7 +246,12 @@ fn render_frame_metadata(
 
     // Show Message Name as main title if known, otherwise show the Hex ID prominently
     if let Some(name) = message_name {
-        ui.label(RichText::new(name).size(15.0).strong().color(AppColors::dbc_name(dark_mode)));
+        ui.label(
+            RichText::new(name)
+                .size(15.0)
+                .strong()
+                .color(AppColors::dbc_name(dark_mode)),
+        );
     } else {
         ui.label(RichText::new(format!("Frame {id}")).size(15.0).strong());
     }
@@ -286,13 +289,20 @@ fn render_frame_metadata(
         });
 }
 
-
 fn render_payload(frame: &TraceFrame, dark_mode: bool, ui: &mut egui::Ui) {
-    ui.label(RichText::new("Payload").strong().color(AppColors::text_muted(dark_mode)));
+    ui.label(
+        RichText::new("Payload")
+            .strong()
+            .color(AppColors::text_muted(dark_mode)),
+    );
     ui.add_space(4.0);
 
     if frame.data.is_empty() {
-        ui.label(RichText::new("(empty)").italics().color(AppColors::text_muted(dark_mode)));
+        ui.label(
+            RichText::new("(empty)")
+                .italics()
+                .color(AppColors::text_muted(dark_mode)),
+        );
         return;
     }
 
@@ -325,7 +335,6 @@ fn render_payload(frame: &TraceFrame, dark_mode: bool, ui: &mut egui::Ui) {
             }
         });
 }
-
 
 fn render_decoded_signals(
     frame: &TraceFrame,

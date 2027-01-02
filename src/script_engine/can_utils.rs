@@ -3,8 +3,7 @@ use rustpython_vm as vm;
 #[vm::pymodule]
 pub(super) mod can_utils {
     use aes::cipher::{
-        block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, BlockSizeUser, KeyInit,
-        KeyIvInit,
+        block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, BlockSizeUser, KeyInit, KeyIvInit,
     };
     use aes::{Aes128, Aes256};
     use cmac::{Cmac, Mac};

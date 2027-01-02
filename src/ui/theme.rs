@@ -10,100 +10,160 @@ impl AppColors {
     // ---------------------------------------------------------------------------
     // Dark mode surfaces (soft charcoal, avoids pure #000000 glare)
     // ---------------------------------------------------------------------------
-    pub const BG_PRIMARY_DARK: Color32 = Color32::from_rgb(24, 26, 31);      // #181A1F
-    pub const BG_SECONDARY_DARK: Color32 = Color32::from_rgb(32, 35, 42);    // #20232A
-    pub const BG_ELEVATED_DARK: Color32 = Color32::from_rgb(42, 46, 55);     // #2A2E37
-    pub const BORDER_SUBTLE_DARK: Color32 = Color32::from_rgb(62, 68, 81);   // #3E4451
+    pub const BG_PRIMARY_DARK: Color32 = Color32::from_rgb(24, 26, 31); // #181A1F
+    pub const BG_SECONDARY_DARK: Color32 = Color32::from_rgb(32, 35, 42); // #20232A
+    pub const BG_ELEVATED_DARK: Color32 = Color32::from_rgb(42, 46, 55); // #2A2E37
+    pub const BORDER_SUBTLE_DARK: Color32 = Color32::from_rgb(62, 68, 81); // #3E4451
 
     // Dark text
     pub const TEXT_PRIMARY_DARK: Color32 = Color32::from_rgb(228, 232, 240); // #E4E8F0 (crisp off-white)
-    pub const TEXT_MUTED_DARK: Color32 = Color32::from_rgb(148, 156, 172);   // #949CAC
+    pub const TEXT_MUTED_DARK: Color32 = Color32::from_rgb(148, 156, 172); // #949CAC
 
     // Dark semantic CAN Trace & Status Colors
-    pub const RX_BADGE_DARK: Color32 = Color32::from_rgb(102, 187, 255);     // #66BBFF (soft sky blue)
-    pub const TX_BADGE_DARK: Color32 = Color32::from_rgb(255, 183, 77);      // #FFB74D (warm amber)
-    pub const CAN_ID_DARK: Color32 = Color32::from_rgb(130, 212, 187);       // #82D4BB (mint teal)
-    pub const DBC_NAME_DARK: Color32 = Color32::from_rgb(163, 190, 250);     // #A3BEFA (periwinkle blue)
-    pub const TIMESTAMP_DARK: Color32 = Color32::from_rgb(165, 173, 190);    // #A5ADBE
+    pub const RX_BADGE_DARK: Color32 = Color32::from_rgb(102, 187, 255); // #66BBFF (soft sky blue)
+    pub const TX_BADGE_DARK: Color32 = Color32::from_rgb(255, 183, 77); // #FFB74D (warm amber)
+    pub const CAN_ID_DARK: Color32 = Color32::from_rgb(130, 212, 187); // #82D4BB (mint teal)
+    pub const DBC_NAME_DARK: Color32 = Color32::from_rgb(163, 190, 250); // #A3BEFA (periwinkle blue)
+    pub const TIMESTAMP_DARK: Color32 = Color32::from_rgb(165, 173, 190); // #A5ADBE
 
     // Dark action & filter accents
-    pub const START_GREEN_DARK: Color32 = Color32::from_rgb(46, 139, 87);    // #2E8B57 (sea green)
-    pub const STOP_RED_DARK: Color32 = Color32::from_rgb(192, 64, 64);       // #C04040 (muted crimson)
-    pub const PASS_GREEN_DARK: Color32 = Color32::from_rgb(115, 201, 145);   // #73C991
-    pub const STOP_CORAL_DARK: Color32 = Color32::from_rgb(240, 113, 120);   // #F07178
+    pub const START_GREEN_DARK: Color32 = Color32::from_rgb(46, 139, 87); // #2E8B57 (sea green)
+    pub const STOP_RED_DARK: Color32 = Color32::from_rgb(192, 64, 64); // #C04040 (muted crimson)
+    pub const PASS_GREEN_DARK: Color32 = Color32::from_rgb(115, 201, 145); // #73C991
+    pub const STOP_CORAL_DARK: Color32 = Color32::from_rgb(240, 113, 120); // #F07178
 
     // ---------------------------------------------------------------------------
     // Light mode surfaces (very light gray-blue, avoids pure #FFFFFF glare)
     // ---------------------------------------------------------------------------
-    pub const BG_PRIMARY_LIGHT: Color32 = Color32::from_rgb(244, 245, 247);  // #F4F5F7
-    pub const BG_SECONDARY_LIGHT: Color32 = Color32::from_rgb(233, 235, 240);// #E9EBF0
+    pub const BG_PRIMARY_LIGHT: Color32 = Color32::from_rgb(244, 245, 247); // #F4F5F7
+    pub const BG_SECONDARY_LIGHT: Color32 = Color32::from_rgb(233, 235, 240); // #E9EBF0
     pub const BG_ELEVATED_LIGHT: Color32 = Color32::from_rgb(223, 227, 232); // #DFE3E8
-    pub const BORDER_SUBTLE_LIGHT: Color32 = Color32::from_rgb(201, 205, 214);// #C9CDD6
+    pub const BORDER_SUBTLE_LIGHT: Color32 = Color32::from_rgb(201, 205, 214); // #C9CDD6
 
     // Light text (dark enough to read on light backgrounds)
-    pub const TEXT_PRIMARY_LIGHT: Color32 = Color32::from_rgb(26, 31, 42);   // #1A1F2A (near-black slate)
-    pub const TEXT_MUTED_LIGHT: Color32 = Color32::from_rgb(91, 99, 114);    // #5B6372 (muted slate)
+    pub const TEXT_PRIMARY_LIGHT: Color32 = Color32::from_rgb(26, 31, 42); // #1A1F2A (near-black slate)
+    pub const TEXT_MUTED_LIGHT: Color32 = Color32::from_rgb(91, 99, 114); // #5B6372 (muted slate)
 
     // Light semantic CAN Trace & Status Colors (saturated/darkened for light bg)
-    pub const RX_BADGE_LIGHT: Color32 = Color32::from_rgb(11, 110, 158);     // #0B6E9E (deep sky blue)
-    pub const TX_BADGE_LIGHT: Color32 = Color32::from_rgb(180, 83, 9);       // #B45309 (deep amber)
-    pub const CAN_ID_LIGHT: Color32 = Color32::from_rgb(31, 122, 92);        // #1F7A5C (deep mint)
-    pub const DBC_NAME_LIGHT: Color32 = Color32::from_rgb(59, 91, 154);      // #3B5B9A (deep periwinkle)
-    pub const TIMESTAMP_LIGHT: Color32 = Color32::from_rgb(74, 85, 104);     // #4A5568
+    pub const RX_BADGE_LIGHT: Color32 = Color32::from_rgb(11, 110, 158); // #0B6E9E (deep sky blue)
+    pub const TX_BADGE_LIGHT: Color32 = Color32::from_rgb(180, 83, 9); // #B45309 (deep amber)
+    pub const CAN_ID_LIGHT: Color32 = Color32::from_rgb(31, 122, 92); // #1F7A5C (deep mint)
+    pub const DBC_NAME_LIGHT: Color32 = Color32::from_rgb(59, 91, 154); // #3B5B9A (deep periwinkle)
+    pub const TIMESTAMP_LIGHT: Color32 = Color32::from_rgb(74, 85, 104); // #4A5568
 
     // Light action & filter accents
-    pub const START_GREEN_LIGHT: Color32 = Color32::from_rgb(30, 122, 70);   // #1E7A46
-    pub const STOP_RED_LIGHT: Color32 = Color32::from_rgb(179, 58, 58);      // #B33A3A
-    pub const PASS_GREEN_LIGHT: Color32 = Color32::from_rgb(47, 126, 86);    // #2F7E56
-    pub const STOP_CORAL_LIGHT: Color32 = Color32::from_rgb(192, 57, 43);    // #C0392B
+    pub const START_GREEN_LIGHT: Color32 = Color32::from_rgb(30, 122, 70); // #1E7A46
+    pub const STOP_RED_LIGHT: Color32 = Color32::from_rgb(179, 58, 58); // #B33A3A
+    pub const PASS_GREEN_LIGHT: Color32 = Color32::from_rgb(47, 126, 86); // #2F7E56
+    pub const STOP_CORAL_LIGHT: Color32 = Color32::from_rgb(192, 57, 43); // #C0392B
 
     // ---------------------------------------------------------------------------
     // Mode-aware accessors
     // ---------------------------------------------------------------------------
     pub fn bg_primary(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::BG_PRIMARY_DARK } else { Self::BG_PRIMARY_LIGHT }
+        if dark_mode {
+            Self::BG_PRIMARY_DARK
+        } else {
+            Self::BG_PRIMARY_LIGHT
+        }
     }
     pub fn bg_secondary(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::BG_SECONDARY_DARK } else { Self::BG_SECONDARY_LIGHT }
+        if dark_mode {
+            Self::BG_SECONDARY_DARK
+        } else {
+            Self::BG_SECONDARY_LIGHT
+        }
     }
     pub fn bg_elevated(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::BG_ELEVATED_DARK } else { Self::BG_ELEVATED_LIGHT }
+        if dark_mode {
+            Self::BG_ELEVATED_DARK
+        } else {
+            Self::BG_ELEVATED_LIGHT
+        }
     }
     pub fn border_subtle(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::BORDER_SUBTLE_DARK } else { Self::BORDER_SUBTLE_LIGHT }
+        if dark_mode {
+            Self::BORDER_SUBTLE_DARK
+        } else {
+            Self::BORDER_SUBTLE_LIGHT
+        }
     }
     pub fn text_primary(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::TEXT_PRIMARY_DARK } else { Self::TEXT_PRIMARY_LIGHT }
+        if dark_mode {
+            Self::TEXT_PRIMARY_DARK
+        } else {
+            Self::TEXT_PRIMARY_LIGHT
+        }
     }
     pub fn text_muted(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::TEXT_MUTED_DARK } else { Self::TEXT_MUTED_LIGHT }
+        if dark_mode {
+            Self::TEXT_MUTED_DARK
+        } else {
+            Self::TEXT_MUTED_LIGHT
+        }
     }
     pub fn rx_badge(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::RX_BADGE_DARK } else { Self::RX_BADGE_LIGHT }
+        if dark_mode {
+            Self::RX_BADGE_DARK
+        } else {
+            Self::RX_BADGE_LIGHT
+        }
     }
     pub fn tx_badge(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::TX_BADGE_DARK } else { Self::TX_BADGE_LIGHT }
+        if dark_mode {
+            Self::TX_BADGE_DARK
+        } else {
+            Self::TX_BADGE_LIGHT
+        }
     }
     pub fn can_id(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::CAN_ID_DARK } else { Self::CAN_ID_LIGHT }
+        if dark_mode {
+            Self::CAN_ID_DARK
+        } else {
+            Self::CAN_ID_LIGHT
+        }
     }
     pub fn dbc_name(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::DBC_NAME_DARK } else { Self::DBC_NAME_LIGHT }
+        if dark_mode {
+            Self::DBC_NAME_DARK
+        } else {
+            Self::DBC_NAME_LIGHT
+        }
     }
     pub fn timestamp(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::TIMESTAMP_DARK } else { Self::TIMESTAMP_LIGHT }
+        if dark_mode {
+            Self::TIMESTAMP_DARK
+        } else {
+            Self::TIMESTAMP_LIGHT
+        }
     }
     pub fn start_green(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::START_GREEN_DARK } else { Self::START_GREEN_LIGHT }
+        if dark_mode {
+            Self::START_GREEN_DARK
+        } else {
+            Self::START_GREEN_LIGHT
+        }
     }
     pub fn stop_red(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::STOP_RED_DARK } else { Self::STOP_RED_LIGHT }
+        if dark_mode {
+            Self::STOP_RED_DARK
+        } else {
+            Self::STOP_RED_LIGHT
+        }
     }
     pub fn pass_green(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::PASS_GREEN_DARK } else { Self::PASS_GREEN_LIGHT }
+        if dark_mode {
+            Self::PASS_GREEN_DARK
+        } else {
+            Self::PASS_GREEN_LIGHT
+        }
     }
     pub fn stop_coral(dark_mode: bool) -> Color32 {
-        if dark_mode { Self::STOP_CORAL_DARK } else { Self::STOP_CORAL_LIGHT }
+        if dark_mode {
+            Self::STOP_CORAL_DARK
+        } else {
+            Self::STOP_CORAL_LIGHT
+        }
     }
 }
 
@@ -173,15 +233,9 @@ fn card_impl(
     const MARGIN_Y: i8 = 7;
 
     let (fill, border) = if dark_mode {
-        (
-            Color32::from_white_alpha(8),
-            Color32::from_white_alpha(24),
-        )
+        (Color32::from_white_alpha(8), Color32::from_white_alpha(24))
     } else {
-        (
-            Color32::from_black_alpha(5),
-            Color32::from_black_alpha(24),
-        )
+        (Color32::from_black_alpha(5), Color32::from_black_alpha(24))
     };
 
     egui::Frame::new()
@@ -241,14 +295,11 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
 
         // Interactive buttons & inputs
         visuals.widgets.inactive.bg_fill = AppColors::BG_ELEVATED_DARK;
-        visuals.widgets.inactive.fg_stroke =
-            Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_DARK);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_DARK);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 60, 72);
-        visuals.widgets.hovered.bg_stroke =
-            Stroke::new(1.0_f32, AppColors::RX_BADGE_DARK);
-        visuals.widgets.hovered.fg_stroke =
-            Stroke::new(1.5_f32, Color32::WHITE);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, AppColors::RX_BADGE_DARK);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
 
         visuals.widgets.active.bg_fill = Color32::from_rgb(66, 74, 90);
         visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
@@ -269,18 +320,14 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     visuals.extreme_bg_color = Color32::from_rgb(214, 218, 224);
 
     visuals.window_stroke = Stroke::new(1.0_f32, AppColors::BORDER_SUBTLE_LIGHT);
-    visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0_f32, AppColors::BORDER_SUBTLE_LIGHT);
-    visuals.widgets.noninteractive.fg_stroke =
-        Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_LIGHT);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, AppColors::BORDER_SUBTLE_LIGHT);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_LIGHT);
 
     visuals.widgets.inactive.bg_fill = AppColors::BG_ELEVATED_LIGHT;
-    visuals.widgets.inactive.fg_stroke =
-        Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_LIGHT);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AppColors::TEXT_PRIMARY_LIGHT);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(204, 210, 218);
-    visuals.widgets.hovered.bg_stroke =
-        Stroke::new(1.0_f32, AppColors::RX_BADGE_LIGHT);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, AppColors::RX_BADGE_LIGHT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, AppColors::TEXT_PRIMARY_LIGHT);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(184, 192, 200);

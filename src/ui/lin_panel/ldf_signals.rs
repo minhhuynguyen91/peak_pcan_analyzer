@@ -1,8 +1,8 @@
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
-use crate::lin_generator::LinMessageEntry;
 use crate::ldf::LdfFrame;
+use crate::lin_generator::LinMessageEntry;
 
 pub(super) fn render_ldf_signals_table(
     channel: u8,

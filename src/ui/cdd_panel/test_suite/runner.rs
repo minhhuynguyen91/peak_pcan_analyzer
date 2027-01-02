@@ -13,6 +13,7 @@ use crate::state::{
     ChannelDiagnosticsState, SecurityProviderType, SharedStats, UdsAddressing, WorkerCommand,
 };
 use crate::uds_security::{PythonProvider, SeedKeyProvider, VectorDllProvider};
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 
 fn provider_for(
     provider_type: SecurityProviderType,
@@ -33,6 +34,7 @@ pub(super) fn start_run(
     cmd_tx: &UnboundedSender<WorkerCommand>,
     script_ctrl: &Arc<Mutex<ScriptController>>,
     from_row: Option<usize>,
+    diagnostics_handle: Option<SimulationDiagnosticsHandle>,
 ) {
     let selected = diag.test_suite_selected_row;
     let mut steps: Vec<UdsTestStep> = diag.test_queue.clone();
@@ -56,6 +58,7 @@ pub(super) fn start_run(
     diag.test_run_error.clear();
 
     let handle = diag.test_run.clone();
+    let diagnostics_handle_for_thread = diagnostics_handle.clone();
     let cmd_tx = cmd_tx.clone();
     let script_ctrl = Arc::clone(script_ctrl);
     let channel = diag.transport.channel;
@@ -110,6 +113,9 @@ pub(super) fn start_run(
             &mut config,
             &mut provider_factory,
             &handle,
+            diagnostics_handle_for_thread
+                .as_ref()
+                .map(|h| h as &dyn crate::isotp::IsoTpTransport),
         );
     });
 }
@@ -134,7 +140,9 @@ fn build_report_metadata(diag: &ChannelDiagnosticsState) -> ReportMetadata {
     transport.use_can_fd = diag.is_fd;
 
     ReportMetadata::new(
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
         diag.transport.channel,
         cdd_filename,
@@ -174,16 +182,18 @@ pub(super) fn export_html(diag: &mut ChannelDiagnosticsState) {
 
     let status = Arc::clone(&diag.export_status);
     *status.lock().unwrap() = format!("Exporting report to {}...", path.display());
-    std::thread::spawn(move || match export_uds_html_report(&path, &metadata, &results) {
-        Ok(()) => {
-            let _ = status
-                .lock()
-                .map(|mut value| *value = format!("Report exported: {}", path.display()));
-        }
-        Err(error) => {
-            let _ = status
-                .lock()
-                .map(|mut value| *value = format!("Export failed: {error}"));
-        }
-    });
+    std::thread::spawn(
+        move || match export_uds_html_report(&path, &metadata, &results) {
+            Ok(()) => {
+                let _ = status
+                    .lock()
+                    .map(|mut value| *value = format!("Report exported: {}", path.display()));
+            }
+            Err(error) => {
+                let _ = status
+                    .lock()
+                    .map(|mut value| *value = format!("Export failed: {error}"));
+            }
+        },
+    );
 }

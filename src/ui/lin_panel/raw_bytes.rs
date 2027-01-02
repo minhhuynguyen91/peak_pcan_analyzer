@@ -1,5 +1,5 @@
-use eframe::egui::{self, RichText};
 use crate::lin_generator::LinMessageEntry;
+use eframe::egui::{self, RichText};
 
 pub(super) fn render_raw_byte_cells_lin(
     channel: u8,
@@ -28,8 +28,12 @@ pub(super) fn render_raw_byte_cells_lin(
                     );
 
                     for byte_idx in chunk_start..chunk_end {
-                        let cell_id =
-                            ui.make_persistent_id(("lin_raw_byte_cell", channel, row_idx, byte_idx));
+                        let cell_id = ui.make_persistent_id((
+                            "lin_raw_byte_cell",
+                            channel,
+                            row_idx,
+                            byte_idx,
+                        ));
                         let byte_val = entry.data.get(byte_idx).copied().unwrap_or(0x00);
                         let current_hex = format!("{byte_val:02X}");
 
@@ -54,8 +58,11 @@ pub(super) fn render_raw_byte_cells_lin(
                             );
 
                             if resp.changed() {
-                                let filtered: String =
-                                    buf.chars().filter(|c| c.is_ascii_hexdigit()).take(2).collect();
+                                let filtered: String = buf
+                                    .chars()
+                                    .filter(|c| c.is_ascii_hexdigit())
+                                    .take(2)
+                                    .collect();
                                 buf = filtered.to_uppercase();
                                 if let Ok(val) = u8::from_str_radix(&buf, 16) {
                                     if entry.data.len() <= byte_idx {

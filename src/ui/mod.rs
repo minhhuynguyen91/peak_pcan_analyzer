@@ -5,6 +5,7 @@ mod fault_panel;
 mod lin_panel;
 mod panel_panel;
 mod script_panel;
+pub(crate) mod simulation;
 mod statusbar;
 pub mod theme;
 mod toolbar;
@@ -20,7 +21,7 @@ use eframe::egui;
 use tokio::sync::mpsc;
 
 use crate::arxml::ArxmlDatabase;
-use crate::control_api::SharedScriptController;
+use crate::control_api::{ApiBusContext, SharedScriptController};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{AnalysisFilter, TraceFrame};
 use crate::ldf::LdfDatabase;
@@ -31,6 +32,22 @@ use crate::panel::{
 use crate::state::{ChannelProtocol, SharedStats, WorkerCommand};
 
 use panel_panel::{render_panel_popups, PanelEditorTransientState};
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementMode {
+    #[default]
+    Hardware,
+    Simulation,
+}
+
+impl MeasurementMode {
+    pub fn is_simulation(self) -> bool {
+        matches!(self, Self::Simulation)
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
@@ -438,6 +455,8 @@ mod tests {
 pub struct PcanProFdApp {
     pub(crate) cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
     pub(crate) stats: Arc<SharedStats>,
+    pub(crate) mode: MeasurementMode,
+    pub(crate) sim_session: Option<simulation::GuiSimulationSession>,
     pub(crate) start_time: Option<Instant>,
     pub(crate) show_test_suite_window: bool,
     /// Fault & Error Injection popup window visibility.
@@ -464,6 +483,7 @@ pub struct PcanProFdApp {
     pub(crate) lin_scheduler_last_tick: Option<std::time::Instant>,
     pub(crate) dark_mode: bool,
     pub(crate) script: SharedScriptController,
+    pub(crate) control_bus: Option<Arc<ApiBusContext>>,
     pub(crate) offline_mode: bool,
     pub(crate) offline_file_name: Option<String>,
     pub(crate) offline_frame_count: usize,
@@ -493,9 +513,20 @@ impl PcanProFdApp {
         stats: Arc<SharedStats>,
         script: SharedScriptController,
     ) -> Self {
+        Self::new_with_control_bus(cmd_tx, stats, script, None)
+    }
+
+    pub fn new_with_control_bus(
+        cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+        stats: Arc<SharedStats>,
+        script: SharedScriptController,
+        control_bus: Option<Arc<ApiBusContext>>,
+    ) -> Self {
         Self {
             cmd_tx,
             stats,
+            mode: MeasurementMode::Hardware,
+            sim_session: None,
             start_time: None,
             show_test_suite_window: false,
             show_fault_panel: false,
@@ -519,6 +550,7 @@ impl PcanProFdApp {
             lin_scheduler_last_tick: None,
             dark_mode: true,
             script,
+            control_bus,
             offline_mode: false,
             offline_file_name: None,
             offline_frame_count: 0,
@@ -712,11 +744,91 @@ impl PcanProFdApp {
         }
         new_id
     }
+    pub fn is_simulation_mode(&self) -> bool {
+        self.mode.is_simulation()
+    }
+
+    pub fn window_title(&self) -> &'static str {
+        match self.mode {
+            MeasurementMode::Hardware => "In-House CANoe-Style Analysis (PEAK PCAN-USB Pro FD)",
+            MeasurementMode::Simulation => "In-House CANoe-Style Analysis (Simulation Mode)",
+        }
+    }
+
+    /// Starts a GUI simulation session using the current channel configuration.
+    pub fn start_simulation(&mut self) -> Result<(), String> {
+        if self.sim_session.is_some() {
+            return Ok(());
+        }
+        let session = simulation::GuiSimulationSession::start(
+            simulation::GuiSimulationConfig {
+                can1_enabled: self.can1_enabled,
+                can2_enabled: self.can2_enabled,
+                can1_protocol: self.can1_protocol,
+                can2_protocol: self.can2_protocol,
+                can1_bitrate: &self.can1_bitrate,
+                can2_bitrate: &self.can2_bitrate,
+                control_bus: self.control_bus.clone(),
+            },
+            Arc::clone(&self.stats),
+            Arc::clone(&self.script),
+        )?;
+        self.sim_session = Some(session);
+        self.start_time = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Starts `script` on the active simulation session. Returns an error
+    /// without auto-starting if no simulation session is currently running.
+    pub fn start_script_in_simulation(
+        &self,
+        script: &crate::script_engine::ScriptEntry,
+    ) -> Result<(), String> {
+        let Some(session) = self.sim_session.as_ref() else {
+            return Err("Start simulation before running scripts".to_string());
+        };
+        session.start_script(script).map(|_| ())
+    }
+
+    /// Stops any active GUI simulation session cleanly.
+    pub fn stop_simulation(&mut self) {
+        if let Some(mut session) = self.sim_session.take() {
+            session.stop();
+        }
+        self.start_time = None;
+    }
+
+    /// Transmits a Quick TX test frame on `channel` via either the active
+    /// simulation session or the hardware worker.
+    pub fn send_quick_tx(&self, channel: u8) -> Result<(), String> {
+        if self.is_simulation_mode() {
+            let Some(session) = self.sim_session.as_ref() else {
+                return Err("Quick TX failed: simulation session is not running.".to_string());
+            };
+            session.send_quick_tx(channel)
+        } else {
+            self.cmd_tx
+                .send(WorkerCommand::SendTestFrame { channel })
+                .map_err(|err| format!("Hardware Quick TX failed: {err}"))
+        }
+    }
+
+    /// Resets trace frames, channel TX/RX counters, and bus statistics without
+    /// stopping an active hardware or simulation session.
+    pub fn reset_measurement_counters(&self) {
+        self.stats.reset_counters();
+        if let Ok(mut bus_stats) = self.stats.bus_stats.lock() {
+            bus_stats.reset_all();
+        }
+    }
 }
 
 impl eframe::App for PcanProFdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::apply_theme(ctx, self.dark_mode);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            self.window_title().to_string(),
+        ));
 
         self.stats.register_repaint_context(ctx.clone());
         self.stats.clear_view_dirty();

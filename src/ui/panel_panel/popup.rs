@@ -327,6 +327,7 @@ pub fn show_panel_popup(
     stats: Arc<crate::state::SharedStats>,
     trace_ui: Arc<Mutex<crate::ui::TraceUiState>>,
     cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+    is_simulation: bool,
     dark_mode: bool,
     transient: Arc<Mutex<PanelEditorTransientState>>,
     clipboard: Arc<Mutex<PanelClipboard>>,
@@ -770,6 +771,7 @@ pub fn show_panel_popup(
                     dbc_a,
                     dbc_b,
                     &cmd_tx,
+                    is_simulation,
                     dark_mode,
                     design_mode,
                     &mut *transient_guard,
@@ -1016,6 +1018,7 @@ pub fn render_panel_popups(
     let stats = Arc::clone(&app.stats);
     let trace_ui = Arc::clone(&app.trace_ui);
     let cmd_tx = app.cmd_tx.clone();
+    let is_simulation = app.is_simulation_mode();
     let clipboard = Arc::clone(&app.panel_clipboard);
 
     let mut to_delete: Vec<u64> = Vec::new();
@@ -1040,6 +1043,7 @@ pub fn render_panel_popups(
             stats.clone(),
             trace_ui.clone(),
             cmd_tx.clone(),
+            is_simulation,
             dark_mode,
             transient.clone(),
             clipboard.clone(),

@@ -89,7 +89,13 @@ pub(super) struct SimulationResponse {
 pub(super) async fn start_simulation(
     State(state): State<ControlApiState>,
 ) -> Result<Json<SimulationResponse>, ApiError> {
-    state.backend.start().map_err(ApiError::internal)?;
+    state.backend.start().map_err(|message| {
+        if state.backend.api_mode() == super::ApiBusMode::Gui || message.starts_with("a GUI") {
+            ApiError::conflict(message)
+        } else {
+            ApiError::internal(message)
+        }
+    })?;
     Ok(Json(SimulationResponse {
         sim_running: true,
         stopped_scripts: 0,
@@ -114,7 +120,13 @@ pub(super) async fn stop_simulation(
         }
         active
     };
-    state.backend.stop().map_err(ApiError::internal)?;
+    state.backend.stop().map_err(|message| {
+        if state.backend.api_mode() == super::ApiBusMode::Gui {
+            ApiError::conflict(message)
+        } else {
+            ApiError::internal(message)
+        }
+    })?;
     Ok(Json(SimulationResponse {
         sim_running: false,
         stopped_scripts: script_count,

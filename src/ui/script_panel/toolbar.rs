@@ -8,6 +8,7 @@ use crate::ui::theme::AppColors;
 pub(super) fn render_toolbar(
     script: &mut ScriptController,
     hw_running: bool,
+    is_simulation: bool,
     active_running: bool,
     trigger_start: &mut bool,
     trigger_stop: &mut bool,
@@ -17,7 +18,11 @@ pub(super) fn render_toolbar(
     egui::TopBottomPanel::top("script_toolbar").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let can_run = hw_running && !active_running;
+            let can_run = if is_simulation {
+                !active_running
+            } else {
+                hw_running && !active_running
+            };
             let run_btn =
                 egui::Button::new(RichText::new("▶ Run Script").strong().color(if can_run {
                     Color32::WHITE
@@ -32,10 +37,20 @@ pub(super) fn render_toolbar(
                     Color32::from_rgb(208, 211, 217)
                 });
 
+            let hover_tip = if is_simulation && !hw_running {
+                "Start simulation before running scripts"
+            } else if is_simulation {
+                "Run active script in simulation"
+            } else {
+                "Run active script"
+            };
+            let disabled_tip = "Start hardware measurement first";
             if ui
                 .add_enabled(can_run, run_btn)
-                .on_hover_text("Start hardware measurement first")
+                .on_hover_text(hover_tip)
+                .on_disabled_hover_text(disabled_tip)
                 .clicked()
+                && can_run
             {
                 *trigger_start = true;
             }

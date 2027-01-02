@@ -18,6 +18,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::mpsc;
 
+use super::simulation::SimulationGeneratorHandle;
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
 use crate::dbc::{pack_signal_bits, DbcDatabase, DbcMessage, DbcMessageSignal};
@@ -261,8 +262,9 @@ impl FaultDraft {
         self.channel = channel;
         self.target_search.clear();
         let target_channel = match &self.target {
-            TargetChoice::TxEntry { channel, .. }
-            | TargetChoice::DbcMessage { channel, .. } => Some(*channel),
+            TargetChoice::TxEntry { channel, .. } | TargetChoice::DbcMessage { channel, .. } => {
+                Some(*channel)
+            }
             TargetChoice::Manual => None,
         };
         if target_channel.is_some_and(|previous| previous != channel) {
@@ -328,7 +330,11 @@ impl FaultDraft {
         self.disturb_channel = if target.channel == 1 { 2 } else { 1 };
         self.preview_payload = target.sample_payload.clone();
         let max_index = if target.sample_payload.is_empty() {
-            if target.is_fd { 63 } else { 7 }
+            if target.is_fd {
+                63
+            } else {
+                7
+            }
         } else {
             target.sample_payload.len().saturating_sub(1)
         };
@@ -720,10 +726,7 @@ pub fn collect_targets(
     let ui_guard = trace_ui.lock().ok();
     let mut targets = Vec::new();
 
-    for (channel, entries) in [
-        (1u8, &tx_list.can1_entries),
-        (2u8, &tx_list.can2_entries),
-    ] {
+    for (channel, entries) in [(1u8, &tx_list.can1_entries), (2u8, &tx_list.can2_entries)] {
         let dbc_opt = ui_guard.as_ref().map(|guard| {
             if channel == 1 {
                 &guard.dbc_can1
@@ -743,7 +746,11 @@ pub fn collect_targets(
             let inspected = matched_dbc.map(inspect_dbc_message_signals);
             let id_text = format_can_id(entry.id, entry.is_extended);
             let label = if !message_name.is_empty() {
-                format!("Ch {} · {} ({message_name})", channel_label(channel), id_text)
+                format!(
+                    "Ch {} · {} ({message_name})",
+                    channel_label(channel),
+                    id_text
+                )
             } else {
                 format!("Ch {} · {}", channel_label(channel), id_text)
             };
@@ -965,7 +972,12 @@ pub(super) fn trigger_rule_now(
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     store: &mut FaultStore,
+    is_simulation: bool,
+    sim_gen: Option<&SimulationGeneratorHandle>,
 ) {
+    if is_simulation && sim_gen.is_none() {
+        return;
+    }
     let Some(rule) = store.find(rule_id).cloned() else {
         return;
     };
@@ -1015,14 +1027,20 @@ pub(super) fn trigger_rule_now(
         }
     }
     for tx in &frames {
-        let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
-            channel: tx.channel,
-            id: tx.can_id,
-            is_extended: tx.is_extended,
-            is_fd: tx.is_fd,
-            brs: tx.brs,
-            data: tx.data.clone(),
-        });
+        if is_simulation {
+            if let Some(sim) = sim_gen {
+                let _ = sim.send_raw(tx);
+            }
+        } else {
+            let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
+                channel: tx.channel,
+                id: tx.can_id,
+                is_extended: tx.is_extended,
+                is_fd: tx.is_fd,
+                brs: tx.brs,
+                data: tx.data.clone(),
+            });
+        }
     }
     if injected {
         if let Some(stored) = store.find_mut(rule_id) {
@@ -1053,6 +1071,8 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let stats = Arc::clone(&app.stats);
     let trace_ui = Arc::clone(&app.trace_ui);
     let cmd_tx = app.cmd_tx.clone();
+    let is_simulation = app.is_simulation_mode();
+    let sim_gen = app.sim_session.as_ref().map(|s| s.generator_handle());
     let dark_mode = app.dark_mode;
     let is_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let viewport_is_open = Arc::clone(&is_open);
@@ -1096,8 +1116,9 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 return;
             };
 
+            let controls_locked = is_simulation && !stats.is_running.load(Ordering::Relaxed);
             egui::TopBottomPanel::top("fault_master_bar").show(popup_ctx, |ui| {
-                render_master_bar(ui, &mut store, &stats, dark_mode);
+                render_master_bar(ui, &mut store, &stats, controls_locked, dark_mode);
             });
 
             let preview = current_preview(&ui_state, &targets, &store);
@@ -1118,6 +1139,7 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 &mut store,
                                 &stats,
                                 dark_mode,
+                                is_simulation,
                             );
                             table::render_rules_table(
                                 &mut cols[1],
@@ -1126,6 +1148,9 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 &mut store,
                                 &cmd_tx,
                                 &stats,
+                                is_simulation,
+                                controls_locked,
+                                sim_gen.as_ref(),
                                 dark_mode,
                             );
                         });
@@ -1144,6 +1169,7 @@ fn render_master_bar(
     ui: &mut egui::Ui,
     store: &mut FaultStore,
     stats: &SharedStats,
+    controls_locked: bool,
     dark_mode: bool,
 ) {
     ui.add_space(6.0);
@@ -1157,10 +1183,16 @@ fn render_master_bar(
             RichText::new("🔇 Master Bypass: OFF").strong()
         };
         if ui
-            .toggle_value(&mut master, master_label)
+            .add_enabled(
+                !controls_locked,
+                egui::Button::new(master_label).selected(master),
+            )
             .on_hover_text("Bypass every fault rule without disarming them")
-            .changed()
+            .on_disabled_hover_text("Start simulation measurement to arm or bypass faults")
+            .clicked()
+            && !controls_locked
         {
+            master = !master;
             store.master_enabled = master;
         }
 
@@ -1191,9 +1223,15 @@ fn render_master_bar(
             .fill(AppColors::stop_red(dark_mode))
             .corner_radius(egui::CornerRadius::same(5));
             if ui
-                .add_enabled(active > 0, stop_btn)
+                .add_enabled(!controls_locked && active > 0, stop_btn)
                 .on_hover_text("Disarm every fault rule immediately")
+                .on_disabled_hover_text(if controls_locked {
+                    "Start simulation measurement to manage faults"
+                } else {
+                    "No active fault rules to disarm"
+                })
                 .clicked()
+                && !controls_locked
             {
                 let disarmed = store.stop_all();
                 stats.push_console_log(ConsoleLogEntry {
@@ -1358,13 +1396,22 @@ mod tests {
 
         let rule = draft.build_rule(5, &targets).unwrap();
         assert_eq!(rule.id, 5);
-        assert_eq!(rule.kind, FaultKind::CorruptCrc { byte_index: 7, xor_mask: 0xFF });
+        assert_eq!(
+            rule.kind,
+            FaultKind::CorruptCrc {
+                byte_index: 7,
+                xor_mask: 0xFF
+            }
+        );
         assert_eq!(rule.duration, InjectionDuration::shot(3));
         assert!(!rule.enabled, "builder drafts start disarmed");
 
         let preview = build_preview(&rule, &targets).unwrap();
         assert_eq!(preview.action_tag, "MUTATED");
-        assert_eq!(preview.clean, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xC0]);
+        assert_eq!(
+            preview.clean,
+            vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xC0]
+        );
         assert_eq!(preview.corrupted[7], 0xC0 ^ 0xFF);
         assert_eq!(&preview.corrupted[..7], &preview.clean[..7]);
         assert!(!preview.dropped);
@@ -1562,9 +1609,11 @@ mod tests {
         let label = draft.target_button_label(&targets);
         assert_eq!(label, "Manual · 0x599");
         assert!(!label.contains("Ch B"));
-        assert!(filter_targets(&targets, draft.channel, &draft.target_search)
-            .iter()
-            .all(|t| t.channel == 1));
+        assert!(
+            filter_targets(&targets, draft.channel, &draft.target_search)
+                .iter()
+                .all(|t| t.channel == 1)
+        );
 
         // Selecting a Ch A target afterwards resolves normally.
         draft.sync_from_target(&targets[0]);
@@ -1573,7 +1622,3 @@ mod tests {
         assert_eq!(draft.name, "My CHM rule");
     }
 }
-
-
-
-

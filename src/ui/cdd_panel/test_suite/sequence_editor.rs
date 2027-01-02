@@ -243,7 +243,10 @@ mod tests {
 
     #[test]
     fn sync_security_into_template_replaces_or_appends_seed_level() {
-        assert_eq!(sync_security_into_template("10 03; 27 01", 0x03), "10 03; 27 03");
+        assert_eq!(
+            sync_security_into_template("10 03; 27 01", 0x03),
+            "10 03; 27 03"
+        );
         assert_eq!(sync_security_into_template("10 03", 0x05), "10 03; 27 05");
         assert_eq!(sync_security_into_template("", 0x01), "27 01");
     }

@@ -3,7 +3,9 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::dbc::DbcDatabase;
 use crate::state::WorkerCommand;
+use crate::tx_generator::fault::OutboundCanFrame;
 use crate::tx_generator::TxMessageEntry;
+use crate::ui::simulation::SimulationGeneratorHandle;
 use crate::ui::theme::AppColors;
 
 #[allow(clippy::too_many_arguments)]
@@ -11,6 +13,8 @@ pub(super) fn render_channel_tx_table(
     channel: u8,
     title: &str,
     can_transmit: bool,
+    is_simulation: bool,
+    sim_gen: Option<&SimulationGeneratorHandle>,
     entries: &mut Vec<TxMessageEntry>,
     dbc: &DbcDatabase,
     selected: &mut Option<(u8, usize)>,
@@ -62,16 +66,16 @@ pub(super) fn render_channel_tx_table(
                 .id_salt(format!("tx_gen_table_ch_{channel}"))
                 .striped(true)
                 .sense(egui::Sense::click())
-                .column(Column::exact(18.0))                // 0. Radio Select
-                .column(Column::exact(56.0))                // 1. ID (fits 29-bit ext IDs)
-                .column(Column::exact(22.0))                // 2. FD
-                .column(Column::exact(52.0))                // 3. DLC + Vertical Spinner
+                .column(Column::exact(18.0)) // 0. Radio Select
+                .column(Column::exact(56.0)) // 1. ID (fits 29-bit ext IDs)
+                .column(Column::exact(22.0)) // 2. FD
+                .column(Column::exact(52.0)) // 3. DLC + Vertical Spinner
                 .column(Column::remainder().at_least(92.0)) // 4. Data (Hex)
-                .column(Column::exact(76.0))                // 5. Comment
-                .column(Column::exact(58.0))                // 6. Cycle (ms)
-                .column(Column::exact(22.0))                // 7. Cyclic On/Off
-                .column(Column::exact(54.0))                // 8. Event Send
-                .column(Column::exact(22.0))                // 9. Delete
+                .column(Column::exact(76.0)) // 5. Comment
+                .column(Column::exact(58.0)) // 6. Cycle (ms)
+                .column(Column::exact(22.0)) // 7. Cyclic On/Off
+                .column(Column::exact(54.0)) // 8. Event Send
+                .column(Column::exact(22.0)) // 9. Delete
                 .header(22.0, |mut header| {
                     header.col(|_| {});
                     header.col(|ui| {
@@ -241,14 +245,17 @@ pub(super) fn render_channel_tx_table(
 
                         // 7. Cyclic Active
                         row.col(|ui| {
+                            let disabled_tip = if is_simulation {
+                                "Enable CAN protocol & start simulation to transmit"
+                            } else {
+                                "Enable CAN protocol & start hardware to transmit"
+                            };
                             let resp = ui
                                 .add_enabled(
                                     can_transmit,
                                     egui::Checkbox::new(&mut entry.cyclic_active, ""),
                                 )
-                                .on_disabled_hover_text(
-                                    "Enable CAN protocol & start hardware to transmit",
-                                );
+                                .on_disabled_hover_text(disabled_tip);
                             if resp.changed() || resp.clicked() {
                                 *selected = Some((channel, idx));
                             }
@@ -256,21 +263,37 @@ pub(super) fn render_channel_tx_table(
 
                         // 8. Event Send (sends zero-padded/clamped payload matching selected DLC)
                         row.col(|ui| {
+                            let disabled_tip = if is_simulation {
+                                "Enable CAN protocol & start simulation to transmit"
+                            } else {
+                                "Enable CAN protocol & start hardware to transmit"
+                            };
                             let send_btn = ui
                                 .add_enabled(can_transmit, egui::Button::new("⚡ Send").small())
-                                .on_disabled_hover_text(
-                                    "Enable CAN protocol & start hardware to transmit",
-                                );
-                            if send_btn.clicked() {
+                                .on_disabled_hover_text(disabled_tip);
+                            if send_btn.clicked() && can_transmit {
                                 *selected = Some((channel, idx));
-                                let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
-                                    channel,
-                                    id: entry.id,
-                                    is_extended: entry.is_extended,
-                                    is_fd: entry.is_fd,
-                                    brs: true,
-                                    data: entry.payload_for_tx(),
-                                });
+                                if is_simulation {
+                                    if let Some(sim) = sim_gen {
+                                        let frame = OutboundCanFrame::new(
+                                            channel,
+                                            entry.id,
+                                            entry.is_extended,
+                                            entry.is_fd,
+                                            entry.payload_for_tx(),
+                                        );
+                                        let _ = sim.send_frame(frame);
+                                    }
+                                } else {
+                                    let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
+                                        channel,
+                                        id: entry.id,
+                                        is_extended: entry.is_extended,
+                                        is_fd: entry.is_fd,
+                                        brs: true,
+                                        data: entry.payload_for_tx(),
+                                    });
+                                }
                             }
                         });
 

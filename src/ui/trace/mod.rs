@@ -231,9 +231,7 @@ fn render_launcher_bar(
                     RichText::new("⚡ Faults")
                 };
                 let fault_hover = if active_faults > 0 {
-                    format!(
-                        "Fault & Error Injection popup ({active_faults} armed rule(s) active)"
-                    )
+                    format!("Fault & Error Injection popup ({active_faults} armed rule(s) active)")
                 } else {
                     "Fault & Error Injection popup".to_string()
                 };

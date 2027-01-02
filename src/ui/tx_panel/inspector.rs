@@ -1,7 +1,7 @@
-use eframe::egui::{self, RichText};
 use crate::dbc::EditableDbcSignal;
 use crate::tx_generator::TxMessageEntry;
 use crate::ui::theme::AppColors;
+use eframe::egui::{self, RichText};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomTab {

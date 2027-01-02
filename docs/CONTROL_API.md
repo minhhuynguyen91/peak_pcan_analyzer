@@ -1,6 +1,7 @@
 # Control API Reference
 
-The Control API provides a local HTTP+JSON interface for headless test automation and external Python/script clients against the software-only `VirtualCanBackend`.
+The Control API provides a local HTTP+JSON interface for headless test automation
+and external Python/script clients against the software-only simulation bus.
 
 ---
 

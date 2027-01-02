@@ -21,6 +21,7 @@ use crate::state::{
     normalize_hex_bytes_input, parse_hex_bytes, ChannelProtocol, DiagTab, DiagnosticsState,
     WorkerCommand,
 };
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
@@ -36,10 +37,16 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
 
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let dark_mode = app.dark_mode;
     let stats = app.stats.clone();
     let cmd_tx = app.cmd_tx.clone();
     let script_ctrl = app.script.clone();
+    let diagnostics_handle = app
+        .sim_session
+        .as_ref()
+        .filter(|_| is_simulation)
+        .map(|session| session.diagnostics_handle());
     let can1_protocol = app.can1_protocol;
     let can2_protocol = app.can2_protocol;
 
@@ -72,8 +79,15 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 can2_protocol
             };
             let can_send = is_running && channel_protocol == ChannelProtocol::Can;
+            let diag_is_running = is_running;
             toolbar::render_top_bar(&mut diag, &stats, can1_protocol, can2_protocol, popup_ctx);
-            service_tree::render_service_tree_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
+            service_tree::render_service_tree_panel(
+                &mut diag,
+                can_send,
+                &cmd_tx,
+                diagnostics_handle.as_ref(),
+                popup_ctx,
+            );
             egui::CentralPanel::default().show(popup_ctx, |ui| {
                 let channel_id = diag.channel;
                 security::render_security_access_panel(
@@ -81,8 +95,9 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     &script_ctrl,
                     &mut diag,
                     channel_id,
-                    is_running,
+                    diag_is_running,
                     &cmd_tx,
+                    diagnostics_handle.as_ref(),
                     ui,
                 );
                 ui.separator();
@@ -107,11 +122,23 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     });
                 ui.separator();
                 match diag.diag_view_tab {
-                    DiagTab::Console => {
-                        console::render_console_panel(&mut diag, is_running, &cmd_tx, ui)
-                    }
+                    DiagTab::Console => console::render_console_panel(
+                        &mut diag,
+                        diag_is_running,
+                        &cmd_tx,
+                        diagnostics_handle.as_ref(),
+                        ui,
+                    ),
                     DiagTab::FaultMemory => dtc_view::render_dtc_view(
-                        &mut diag, is_running, can_send, &cmd_tx, popup_ctx, ui, &stats,
+                        &mut diag,
+                        diag_is_running,
+                        can_send,
+                        is_simulation,
+                        &cmd_tx,
+                        popup_ctx,
+                        ui,
+                        &stats,
+                        diagnostics_handle.as_ref(),
                     ),
                 }
             });
@@ -123,6 +150,7 @@ pub(super) fn send_current_uds_request(
     diag: &mut DiagnosticsState,
     service_idx: Option<usize>,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
     if let Some(normalized) = normalize_hex_bytes_input(&diag.custom_pdu_input) {
         diag.custom_pdu_input = normalized;
@@ -144,13 +172,25 @@ pub(super) fn send_current_uds_request(
     diag.mark_request_sent(req_sid, resolved_idx);
     let (req_id, is_extended) = diag.outgoing_request_target();
 
-    let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
-        channel: diag.channel,
-        req_id,
-        is_extended,
-        is_fd: diag.is_fd,
-        brs: diag.transport.brs,
-        pdu,
-        transport: diag.transport.clone(),
-    });
+    if let Some(handle) = diagnostics_handle {
+        let handle = handle.clone();
+        let _ = handle.send_uds_payload(
+            &std::sync::atomic::AtomicBool::new(false),
+            diag.channel,
+            diag.is_fd,
+            req_id,
+            diag.resp_id,
+            &pdu,
+        );
+    } else {
+        let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
+            channel: diag.channel,
+            req_id,
+            is_extended,
+            is_fd: diag.is_fd,
+            brs: diag.transport.brs,
+            pdu,
+            transport: diag.transport.clone(),
+        });
+    }
 }

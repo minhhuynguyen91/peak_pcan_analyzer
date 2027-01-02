@@ -10,6 +10,7 @@ pub(super) fn render_channel_lin_table(
     channel: u8,
     title: &str,
     lin_transmit: bool,
+    is_simulation: bool,
     entries: &mut Vec<LinMessageEntry>,
     selected: &mut Option<(u8, usize)>,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
@@ -61,16 +62,16 @@ pub(super) fn render_channel_lin_table(
                 .id_salt(format!("lin_gen_table_ch_{channel}"))
                 .striped(true)
                 .sense(egui::Sense::click())
-                .column(Column::exact(18.0))                // 0. Radio Select
-                .column(Column::exact(50.0))                // 1. Frame ID
-                .column(Column::exact(38.0))                // 2. Len
+                .column(Column::exact(18.0)) // 0. Radio Select
+                .column(Column::exact(50.0)) // 1. Frame ID
+                .column(Column::exact(38.0)) // 2. Len
                 .column(Column::remainder().at_least(92.0)) // 3. Data (Hex)
-                .column(Column::exact(74.0))                // 4. Comment
-                .column(Column::exact(58.0))                // 5. Cycle
-                .column(Column::exact(22.0))                // 6. On
-                .column(Column::exact(76.0))                // 7. Checksum
-                .column(Column::exact(54.0))                // 8. Event
-                .column(Column::exact(22.0))                // 9. Delete
+                .column(Column::exact(74.0)) // 4. Comment
+                .column(Column::exact(58.0)) // 5. Cycle
+                .column(Column::exact(22.0)) // 6. On
+                .column(Column::exact(76.0)) // 7. Checksum
+                .column(Column::exact(54.0)) // 8. Event
+                .column(Column::exact(22.0)) // 9. Delete
                 .header(22.0, |mut header| {
                     header.col(|_| {});
                     header.col(|ui| {
@@ -197,14 +198,17 @@ pub(super) fn render_channel_lin_table(
 
                         // 6. Cyclic Active
                         row.col(|ui| {
+                            let disabled_tip = if is_simulation {
+                                "LIN Generator is not available in simulation yet"
+                            } else {
+                                "Enable LIN protocol & start hardware to transmit"
+                            };
                             let resp = ui
                                 .add_enabled(
                                     lin_transmit,
                                     egui::Checkbox::new(&mut entry.cyclic_active, ""),
                                 )
-                                .on_disabled_hover_text(
-                                    "Enable LIN protocol & start hardware to transmit",
-                                );
+                                .on_disabled_hover_text(disabled_tip);
                             if resp.changed() || resp.clicked() {
                                 *selected = Some((channel, idx));
                             }
@@ -212,21 +216,22 @@ pub(super) fn render_channel_lin_table(
 
                         // 7. Checksum type (explicit width prevents column overflow)
                         row.col(|ui| {
-                            let combo_resp = egui::ComboBox::from_id_salt(("checksum", channel, idx))
-                                .width(72.0)
-                                .selected_text(entry.checksum_type.label())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut entry.checksum_type,
-                                        crate::state::LinChecksumType::Classic,
-                                        "Classic",
-                                    );
-                                    ui.selectable_value(
-                                        &mut entry.checksum_type,
-                                        crate::state::LinChecksumType::Enhanced,
-                                        "Enhanced",
-                                    );
-                                });
+                            let combo_resp =
+                                egui::ComboBox::from_id_salt(("checksum", channel, idx))
+                                    .width(72.0)
+                                    .selected_text(entry.checksum_type.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut entry.checksum_type,
+                                            crate::state::LinChecksumType::Classic,
+                                            "Classic",
+                                        );
+                                        ui.selectable_value(
+                                            &mut entry.checksum_type,
+                                            crate::state::LinChecksumType::Enhanced,
+                                            "Enhanced",
+                                        );
+                                    });
                             if combo_resp.response.clicked() {
                                 *selected = Some((channel, idx));
                             }
@@ -234,12 +239,15 @@ pub(super) fn render_channel_lin_table(
 
                         // 8. Event Send
                         row.col(|ui| {
+                            let disabled_tip = if is_simulation {
+                                "LIN Generator is not available in simulation yet"
+                            } else {
+                                "Enable LIN protocol & start hardware to transmit"
+                            };
                             let send_btn = ui
                                 .add_enabled(lin_transmit, egui::Button::new("⚡ Send").small())
-                                .on_disabled_hover_text(
-                                    "Enable LIN protocol & start hardware to transmit",
-                                );
-                            if send_btn.clicked() {
+                                .on_disabled_hover_text(disabled_tip);
+                            if send_btn.clicked() && lin_transmit {
                                 *selected = Some((channel, idx));
                                 let _ = cmd_tx.send(WorkerCommand::SendLinFrame {
                                     channel,

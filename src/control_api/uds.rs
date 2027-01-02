@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
-use axum::Json;
 use axum::response::Html;
+use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::{ensure_sim_running, ApiError, ControlApiState, MAX_QUERY_LIMIT};
@@ -12,12 +13,63 @@ use crate::cdd::uds_test::{
     UdsTestTransport,
 };
 use crate::cdd::CddTransportConfig;
-use crate::ecu_responder::{start_responder, ResponderConfig};
+use crate::ecu_responder::{start_responder_on_simulation, ResponderConfig};
 use crate::export::uds_report::{render_uds_html_report, ReportMetadata};
-use crate::filter::TraceFrame;
 use crate::export::{export_trace_frames, ExportFormat};
-use crate::state::{parse_hex_bytes, UdsAddressing, WorkerCommand};
+use crate::filter::TraceFrame;
+use crate::isotp::{IsoTpReceive, IsoTpTransport};
+use crate::sim::bus::SimFrame;
+use crate::sim::service::ParticipantHandle;
+use crate::state::{parse_hex_bytes, CanMessage, SharedStats, UdsAddressing};
+use crate::tx_generator::fault::OutboundCanFrame;
 use crate::uds_security::{PythonProvider, SeedKeyProvider};
+
+struct SimUdsClientTransport {
+    participant: ParticipantHandle,
+    stats: Arc<SharedStats>,
+}
+
+impl IsoTpTransport for SimUdsClientTransport {
+    fn send_frame(
+        &self,
+        channel: u8,
+        id: u32,
+        is_fd: bool,
+        brs: bool,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let plan = self.stats.plan_outbound_tx(
+            OutboundCanFrame::new(channel, id, id > 0x7FF, is_fd, data).with_brs(is_fd && brs),
+            [true, true],
+        );
+        for frame in plan.frames {
+            self.participant
+                .send(SimFrame::new(
+                    frame.channel,
+                    frame.can_id,
+                    frame.is_extended,
+                    frame.is_fd,
+                    frame.is_fd && frame.brs,
+                    frame.data,
+                ))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn receive_frame(&self, timeout: Duration) -> IsoTpReceive {
+        match self.participant.receive_timeout(Some(timeout)) {
+            Ok(Some(received)) => IsoTpReceive::Frame(CanMessage {
+                id: received.frame.id,
+                dlc: received.frame.data.len(),
+                data: received.frame.data,
+                channel: received.frame.channel,
+            }),
+            Ok(None) => IsoTpReceive::Timeout,
+            Err(error) => IsoTpReceive::Closed(error.to_string()),
+        }
+    }
+}
 
 fn default_expected_positive() -> bool {
     true
@@ -147,6 +199,9 @@ pub(super) async fn run_sequence(
         return Err(ApiError::bad_request("at least one test step is required"));
     }
 
+    let service = state.backend.simulation_service().ok_or_else(|| {
+        ApiError::conflict("simulation is stopped; start it before sending frames")
+    })?;
     let stats = state.backend.stats();
     let cmd_tx = state.backend.script_command_sender();
     let scripts = Arc::clone(&state.scripts);
@@ -154,7 +209,23 @@ pub(super) async fn run_sequence(
     let responder = request
         .ecu
         .as_ref()
-        .map(|config| start_responder(Arc::clone(&stats), cmd_tx.clone(), config.clone()));
+        .map(|config| {
+            start_responder_on_simulation(
+                &service,
+                Arc::clone(&stats),
+                [true, true],
+                config.clone(),
+            )
+        })
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let diag_participant = service
+        .register_participant(1024)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let sim_transport = SimUdsClientTransport {
+        participant: diag_participant.clone(),
+        stats: Arc::clone(&stats),
+    };
 
     let results = tokio::task::spawn_blocking(move || {
         let handle = TestRunHandle::new();
@@ -162,11 +233,20 @@ pub(super) async fn run_sequence(
         let mut provider_factory = move || {
             Some(Box::new(PythonProvider::new(Arc::clone(&scripts))) as Box<dyn SeedKeyProvider>)
         };
-        run_uds_sequence(steps, &stats, &cmd_tx, &mut config, &mut provider_factory, &handle)
+        run_uds_sequence(
+            steps,
+            &stats,
+            &cmd_tx,
+            &mut config,
+            &mut provider_factory,
+            &handle,
+            Some(&sim_transport),
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("UDS run task failed: {error}")))?;
 
+    let _ = diag_participant.close();
     if let Some(responder) = responder {
         responder.stop();
     }
@@ -201,6 +281,9 @@ pub(super) async fn uds_report(
         return Err(ApiError::bad_request("at least one test step is required"));
     }
 
+    let service = state.backend.simulation_service().ok_or_else(|| {
+        ApiError::conflict("simulation is stopped; start it before sending frames")
+    })?;
     let stats = state.backend.stats();
     let cmd_tx = state.backend.script_command_sender();
     let scripts = Arc::clone(&state.scripts);
@@ -210,7 +293,23 @@ pub(super) async fn uds_report(
         .run
         .ecu
         .as_ref()
-        .map(|config| start_responder(Arc::clone(&stats), cmd_tx.clone(), config.clone()));
+        .map(|config| {
+            start_responder_on_simulation(
+                &service,
+                Arc::clone(&stats),
+                [true, true],
+                config.clone(),
+            )
+        })
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let diag_participant = service
+        .register_participant(1024)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let sim_transport = SimUdsClientTransport {
+        participant: diag_participant.clone(),
+        stats: Arc::clone(&stats),
+    };
 
     let results = tokio::task::spawn_blocking(move || {
         let handle = TestRunHandle::new();
@@ -218,11 +317,20 @@ pub(super) async fn uds_report(
         let mut provider_factory = move || {
             Some(Box::new(PythonProvider::new(Arc::clone(&scripts))) as Box<dyn SeedKeyProvider>)
         };
-        run_uds_sequence(steps, &stats, &cmd_tx, &mut config, &mut provider_factory, &handle)
+        run_uds_sequence(
+            steps,
+            &stats,
+            &cmd_tx,
+            &mut config,
+            &mut provider_factory,
+            &handle,
+            Some(&sim_transport),
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("UDS report task failed: {error}")))?;
 
+    let _ = diag_participant.close();
     if let Some(responder) = responder {
         responder.stop();
     }

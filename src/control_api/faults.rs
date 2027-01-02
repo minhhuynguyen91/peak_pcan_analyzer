@@ -121,13 +121,13 @@ pub(super) async fn clear_faults(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_api::{SimulationBackend, VirtualCanBackend};
+    use crate::control_api::{ApiBusContext, SimulationBackend};
     use crate::script_engine::ScriptController;
     use crate::state::SharedStats;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    fn test_state(backend: Arc<VirtualCanBackend>) -> ControlApiState {
+    fn test_state(backend: Arc<ApiBusContext>) -> ControlApiState {
         ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
             backend,
@@ -138,7 +138,7 @@ mod tests {
     #[tokio::test]
     async fn cyclic_tx_with_corrupt_crc_rule_corrupts_captured_frames_on_virtual_bus() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
 
         // Configure a cyclic TX frame on Channel A with a known payload.
@@ -179,6 +179,7 @@ mod tests {
         assert_eq!(created.active_count, 1);
 
         // Capture at least 5 cyclic frames dispatched *after* the rule was armed.
+        tokio::time::sleep(Duration::from_millis(15)).await;
         backend.clear_messages().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let query = loop {
@@ -232,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn list_and_create_fault_endpoints_round_trip_and_validate_input() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
         let state = test_state(backend);
 
@@ -252,7 +253,10 @@ mod tests {
         .unwrap();
         assert_eq!(created.rule.channel, 2);
         assert!(created.rule.is_extended);
-        assert!(!created.rule.enabled, "enabled=false creates a disarmed rule");
+        assert!(
+            !created.rule.enabled,
+            "enabled=false creates a disarmed rule"
+        );
         assert_eq!(created.active_count, 0);
 
         let Json(list) = list_faults(State(state.clone())).await.unwrap();
@@ -298,5 +302,3 @@ mod tests {
         .is_err());
     }
 }
-
-

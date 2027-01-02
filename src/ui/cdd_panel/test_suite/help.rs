@@ -44,8 +44,12 @@ pub(super) fn render(diag: &mut ChannelDiagnosticsState, ui: &egui::Ui) {
     let tab_id = ui.id().with("uds_help_active_tab");
     let search_id = ui.id().with("uds_help_search_query");
 
-    let mut active_tab = ui.ctx().data_mut(|d| d.get_temp::<HelpTab>(tab_id).unwrap_or(HelpTab::All));
-    let mut search = ui.ctx().data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+    let mut active_tab = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<HelpTab>(tab_id).unwrap_or(HelpTab::All));
+    let mut search = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
 
     egui::Window::new("UDS Test Suite — Help & Execution Guide")
         .open(&mut open)
@@ -332,7 +336,6 @@ fn kv_grid(ui: &mut egui::Ui, _id: &str, items: &[(&str, &str)]) {
     }
 }
 
-
 fn callout_box(ui: &mut egui::Ui, badge: &str, text: &str, accent: egui::Color32) {
     let fill = ui.visuals().faint_bg_color;
     egui::Frame::new()
@@ -343,7 +346,11 @@ fn callout_box(ui: &mut egui::Ui, badge: &str, text: &str, accent: egui::Color32
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format!("{badge}:")).strong().color(accent));
+                ui.label(
+                    egui::RichText::new(format!("{badge}:"))
+                        .strong()
+                        .color(accent),
+                );
                 ui.label(egui::RichText::new(text).size(11.5));
             });
         });

@@ -50,7 +50,8 @@ pub(super) fn apply_row_actions(
             }
             RowAction::Move(index, delta) => {
                 let target = (*index as isize + *delta)
-                    .clamp(0, cells.len().saturating_sub(1) as isize) as usize;
+                    .clamp(0, cells.len().saturating_sub(1) as isize)
+                    as usize;
                 if target != *index {
                     cells.swap(*index, target);
                 }
@@ -218,8 +219,7 @@ pub(super) fn render(
     let (updated_queue, selected) = apply_row_actions(queue, &actions);
     diag.test_queue = updated_queue;
     if let Some(selected) = selected {
-        diag.test_suite_selected_row =
-            Some(selected.min(diag.test_queue.len().saturating_sub(1)));
+        diag.test_suite_selected_row = Some(selected.min(diag.test_queue.len().saturating_sub(1)));
     }
 }
 
@@ -236,10 +236,7 @@ fn render_expect_cell(
         .selected_text(step.expect_label())
         .show_ui(ui, |ui| {
             if ui
-                .selectable_label(
-                    exp_pos,
-                    format!("PR 0x{:02X}", step.sid.wrapping_add(0x40)),
-                )
+                .selectable_label(exp_pos, format!("PR 0x{:02X}", step.sid.wrapping_add(0x40)))
                 .clicked()
             {
                 exp_pos = true;

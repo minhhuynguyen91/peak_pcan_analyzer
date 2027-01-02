@@ -227,6 +227,37 @@ The `can_utils` native module provides byte packing, CRC, AES-128/256 CBC/ECB, A
 
 See [`docs/CONTROL_API.md`](docs/CONTROL_API.md) for endpoints and examples.
 
+### Two-script virtual ECU walkthrough
+
+Simulation mode provides a software-only, frame-level CAN/CAN FD bus; no PCAN
+driver or physical bus is required.
+
+1. Start **Simulation** from the main toolbar and enable Channel A.
+2. Open [`docs/scripts/07_virtual_ecu.py`](docs/scripts/07_virtual_ecu.py) in
+   a script tab and run it.
+3. Open [`docs/scripts/08_test_client.py`](docs/scripts/08_test_client.py) in
+   another script tab and run it.
+4. The client sends `22 F1 90` as an ISO-TP request from `0x7E0`; the ECU
+   script receives it and returns the positive VIN response from `0x7E8`.
+
+The example scripts use only public embedded-Python functions:
+`@bus.on_message`, `request_isotp1`, `send_isotp1`, `sleep_ms`, and normal
+Python print/exception behavior.
+
+#### Simulation boundaries
+
+Simulation is real-time and frame-level. It deliberately does not model:
+
+* CAN acknowledgement (ACK) or acknowledge-error behavior
+* Bus arbitration, bit-level timing, or CAN bit timing
+* CAN error frames or bus-off state transitions
+* Physical/electrical fault effects
+
+LIN bus communication and scheduling remain hardware-only. LIN generator and
+LIN scheduler controls are disabled in Simulation. Dual-channel physical CAN
+bit collisions/bus-off disturbances also remain hardware-only; protocol and
+payload fault rules still apply through the shared frame pipeline.
+
 ### Sessions and trace export
 
 * Save and restore JSON workspace configurations.

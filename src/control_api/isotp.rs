@@ -7,8 +7,14 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use super::{ensure_sim_running, parse_can_id_value, validate_isotp_params, ApiError, ControlApiState};
+use super::{
+    ensure_sim_running, parse_can_id_value, validate_isotp_params, ApiError, ControlApiState,
+};
 use crate::script_engine::{receive_isotp_payload, request_isotp_payload, send_isotp_payload};
+use crate::script_engine::{
+    receive_isotp_payload_endpoint, request_isotp_payload_on_endpoint,
+    send_isotp_payload_on_endpoint,
+};
 use crate::state::{SharedStats, WorkerCommand};
 
 #[derive(Deserialize)]
@@ -38,21 +44,21 @@ pub(super) async fn send_isotp(
     ensure_sim_running(&state)?;
 
     let bytes_sent = request.data.len();
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
     let data = request.data;
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     tokio::task::spawn_blocking(move || {
         let cancel = AtomicBool::new(false);
-        send_isotp_payload(
-            &tx,
-            &stats,
+        send_isotp_payload_on_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,
             tx_id,
             rx_id,
             &data,
-            None,
         )
     })
     .await
@@ -92,25 +98,21 @@ pub(super) async fn receive_isotp(
     ensure_sim_running(&state)?;
 
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(1_000));
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     let result = tokio::task::spawn_blocking(move || {
-        let (msg_tx, msg_rx) = std_mpsc::sync_channel(512);
-        let (sub_id, _) = stats.subscribe_script_messages(msg_tx)?;
         let cancel = AtomicBool::new(false);
-        let rx_res = receive_isotp_payload(
-            &tx,
-            &stats,
-            &msg_rx,
+        receive_isotp_payload_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,
             tx_id,
             rx_id,
             timeout,
-        );
-        let _ = stats.unsubscribe_script_messages(sub_id);
-        rx_res
+        )
     })
     .await
     .map_err(|e| ApiError::internal(format!("ISO-TP receive task failed: {e}")))?;
@@ -156,14 +158,15 @@ pub(super) async fn request_isotp(
     ensure_sim_running(&state)?;
 
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(1_000));
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
     let data = request.data;
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     let resp = tokio::task::spawn_blocking(move || {
         let cancel = AtomicBool::new(false);
-        request_isotp_payload(
-            &tx,
-            &stats,
+        request_isotp_payload_on_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,
@@ -205,8 +208,9 @@ pub(super) fn wait_for_isotp_message_with_data(
 
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match receive_isotp_payload(tx, &stats, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining)
-        {
+        match receive_isotp_payload(
+            tx, &stats, &wait_rx, &cancel, channel, is_fd, tx_id, rx_id, remaining,
+        ) {
             Ok(payload) if expected_data.is_none_or(|expected| payload.as_slice() == expected) => {
                 timestamp_ms = ((stats.elapsed_sec() * 1000.0).round() as u64).max(1);
                 break;

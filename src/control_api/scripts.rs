@@ -3,7 +3,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, ControlApiState};
-use crate::script_engine::ScriptError;
+use crate::script_engine::{ScriptError, SimulationScriptRunner};
 
 #[derive(Deserialize)]
 pub(super) struct RunScriptRequest {
@@ -72,11 +72,20 @@ pub(super) async fn run_script(
         .get_mut(script_index)
         .ok_or_else(|| ApiError::internal("script controller returned an invalid index"))?;
     script.name = request.name;
-    script.start(
-        state.backend.script_command_sender(),
-        state.backend.stats(),
-        state.scripts.clone(),
-    );
+    if let Some(service) = state.backend.simulation_service() {
+        let runner =
+            SimulationScriptRunner::new(service, state.backend.stats(), state.scripts.clone());
+        if let Err(error) = runner.start(script) {
+            script.stop();
+            return Err(ApiError::conflict(error.to_string()));
+        }
+    } else {
+        script.start(
+            state.backend.script_command_sender(),
+            state.backend.stats(),
+            state.scripts.clone(),
+        );
+    }
     let script_state = script.status();
     let response = RunScriptResponse {
         script_id: script_id_for(script_index),

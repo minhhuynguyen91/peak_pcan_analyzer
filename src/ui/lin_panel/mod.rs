@@ -18,7 +18,7 @@ impl PcanProFdApp {
     /// Call this from your main `eframe::App::update` loop so scheduling continues
     /// reliably even when the LIN Generator window is closed or collapsed.
     pub fn tick_lin_scheduler(&mut self, ctx: &egui::Context) {
-        if !self.lin_scheduler.running {
+        if self.is_simulation_mode() || !self.lin_scheduler.running {
             return;
         }
 
@@ -57,6 +57,7 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
     }
 
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let dark_mode = app.dark_mode;
     let stats = Arc::clone(&app.stats);
     let cmd_tx = app.cmd_tx.clone();
@@ -155,7 +156,14 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
 
                                 ui.horizontal(|ui| {
                                     if !app.lin_scheduler.running {
-                                        if ui.button("Start").clicked() {
+                                        if ui
+                                            .add_enabled(!is_simulation, egui::Button::new("Start"))
+                                            .on_disabled_hover_text(
+                                                "LIN Master Scheduler is not available in simulation yet",
+                                            )
+                                            .clicked()
+                                            && !is_simulation
+                                        {
                                             let _ = app
                                                 .lin_scheduler
                                                 .select_table(&app.lin_scheduler_table, &app.ldf_db);
@@ -201,9 +209,11 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                                 table::render_channel_lin_table(
                                     1,
                                     &channel1_title,
-                                    is_running
+                                    !is_simulation
+                                        && is_running
                                         && can1_enabled
                                         && can1_protocol == ChannelProtocol::Lin,
+                                    is_simulation,
                                     lin_guard.entries_mut(1),
                                     &mut selected,
                                     &cmd_tx,
@@ -214,9 +224,11 @@ pub fn render_lin_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) 
                                 table::render_channel_lin_table(
                                     2,
                                     &channel2_title,
-                                    is_running
+                                    !is_simulation
+                                        && is_running
                                         && can2_enabled
                                         && can2_protocol == ChannelProtocol::Lin,
+                                    is_simulation,
                                     lin_guard.entries_mut(2),
                                     &mut selected,
                                     &cmd_tx,

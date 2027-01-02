@@ -4,6 +4,7 @@
 // ============================================================================
 // 1. LIVE HARDWARE & BUS PROTOCOLS
 // ============================================================================
+mod isotp;
 #[allow(
     non_snake_case,
     non_camel_case_types,
@@ -13,7 +14,6 @@
 )]
 mod pcan_basic;
 mod plin;
-mod isotp;
 mod worker;
 
 // ============================================================================
@@ -29,6 +29,7 @@ mod lin;
 mod panel;
 mod replay;
 mod session;
+mod sim;
 mod state;
 mod uds_dtc;
 
@@ -39,9 +40,9 @@ mod control_api;
 pub mod ecu_responder;
 mod lin_generator;
 mod script_engine;
-mod uds_security;
-mod tx_generator;
 mod stats;
+mod tx_generator;
+mod uds_security;
 // ============================================================================
 // 4. DESKTOP UI
 // ============================================================================
@@ -53,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use tokio::sync::mpsc;
 
-use control_api::{ControlApiState, SharedScriptController, VirtualCanBackend};
+use control_api::{ApiBusContext, ControlApiState, SharedScriptController};
 use script_engine::ScriptController;
 use state::SharedStats;
 use ui::PcanProFdApp;
@@ -71,7 +72,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let listener = control_api::bind_loopback(port)?;
         let (token, generated) = resolve_control_token(args.control_token)?;
         log_control_server(port, &token, generated);
-        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        let stats = Arc::new(SharedStats::default());
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         control_api::serve_blocking(
             listener,
             ControlApiState {
@@ -89,12 +91,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stats = Arc::new(SharedStats::default());
 
     worker::spawn_can_worker(cmd_rx, Arc::clone(&stats));
+    let mut control_bus_for_app: Option<Arc<ApiBusContext>> = None;
 
     if let Some(port) = args.control_port {
         let listener = control_api::bind_loopback(port)?;
         let (token, generated) = resolve_control_token(args.control_token)?;
         log_control_server(port, &token, generated);
-        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        let control_bus = ApiBusContext::gui(Arc::clone(&stats));
+        control_bus_for_app = Some(Arc::clone(&control_bus));
+        let backend = Arc::clone(&control_bus) as Arc<dyn control_api::SimulationBackend>;
         control_api::spawn_server(
             listener,
             ControlApiState {
@@ -128,7 +133,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             fonts.font_data.insert(
                 "noto_emoji_full".to_owned(),
-                egui::FontData::from_static(include_bytes!("../assets/Noto_Emoji/static/NotoEmoji-Regular.ttf")).into(),
+                egui::FontData::from_static(include_bytes!(
+                    "../assets/Noto_Emoji/static/NotoEmoji-Regular.ttf"
+                ))
+                .into(),
             );
             fonts
                 .families
@@ -138,7 +146,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
             cc.egui_ctx.set_fonts(fonts);
 
-            Ok(Box::new(PcanProFdApp::new(cmd_tx, stats, scripts)))
+            Ok(Box::new(PcanProFdApp::new_with_control_bus(
+                cmd_tx,
+                stats,
+                scripts,
+                control_bus_for_app,
+            )))
         }),
     )?;
     Ok(())

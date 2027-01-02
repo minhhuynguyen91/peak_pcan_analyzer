@@ -27,6 +27,12 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let cmd_tx = app.cmd_tx.clone();
     let script = app.script.clone();
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
+    let diagnostics_handle = app
+        .sim_session
+        .as_ref()
+        .filter(|_| is_simulation)
+        .map(|session| session.diagnostics_handle());
     let dark_mode = app.dark_mode;
     let is_open = Arc::new(AtomicBool::new(true));
     let viewport_is_open = Arc::clone(&is_open);
@@ -73,6 +79,8 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     &stats,
                     &cmd_tx,
                     &script,
+                    is_simulation,
+                    diagnostics_handle.as_ref(),
                 );
             };
 
@@ -94,18 +102,44 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     app.show_test_suite_window = is_open.load(Ordering::Relaxed);
 }
 
-
 fn render_error_banner(app: &PcanProFdApp, ui: &mut egui::Ui) {
     if let Ok(err_guard) = app.stats.last_error.lock() {
         if let Some(err_msg) = err_guard.as_ref() {
+            let summary = if err_msg.contains("PCAN-Basic shared library") {
+                Some(
+                    "PCAN-Basic could not be loaded. To run without hardware, choose Simulation in the Mode card before pressing Start. Live capture requires the MacCAN PCAN-Basic library.",
+                )
+            } else if err_msg.contains("Channel B is not available on macOS") {
+                Some("Live capture on macOS supports Channel A only. Disable Channel B.")
+            } else {
+                None
+            };
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgb(90, 25, 25))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(format!("⚠ Hardware Error: {err_msg}"))
+                        RichText::new("⚠ Hardware Error")
                             .color(Color32::WHITE)
                             .strong(),
                     );
+                    if let Some(summary) = summary {
+                        ui.label(RichText::new(summary).color(Color32::WHITE));
+                    } else {
+                        ui.label(
+                            RichText::new("Expand Details for diagnostic information.")
+                                .color(Color32::WHITE),
+                        );
+                    }
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt("hardware_error_details")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err_msg).monospace().color(Color32::WHITE),
+                                )
+                                .wrap(),
+                            );
+                        });
                 });
             ui.add_space(6.0);
         }
