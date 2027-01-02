@@ -105,14 +105,41 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
 fn render_error_banner(app: &PcanProFdApp, ui: &mut egui::Ui) {
     if let Ok(err_guard) = app.stats.last_error.lock() {
         if let Some(err_msg) = err_guard.as_ref() {
+            let summary = if err_msg.contains("PCAN-Basic shared library") {
+                Some(
+                    "PCAN-Basic could not be loaded. To run without hardware, choose Simulation in the Mode card before pressing Start. Live capture requires the MacCAN PCAN-Basic library.",
+                )
+            } else if err_msg.contains("Channel B is not available on macOS") {
+                Some("Live capture on macOS supports Channel A only. Disable Channel B.")
+            } else {
+                None
+            };
             egui::Frame::group(ui.style())
                 .fill(Color32::from_rgb(90, 25, 25))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(format!("⚠ Hardware Error: {err_msg}"))
+                        RichText::new("⚠ Hardware Error")
                             .color(Color32::WHITE)
                             .strong(),
                     );
+                    if let Some(summary) = summary {
+                        ui.label(RichText::new(summary).color(Color32::WHITE));
+                    } else {
+                        ui.label(
+                            RichText::new("Expand Details for diagnostic information.")
+                                .color(Color32::WHITE),
+                        );
+                    }
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt("hardware_error_details")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err_msg).monospace().color(Color32::WHITE),
+                                )
+                                .wrap(),
+                            );
+                        });
                 });
             ui.add_space(6.0);
         }
