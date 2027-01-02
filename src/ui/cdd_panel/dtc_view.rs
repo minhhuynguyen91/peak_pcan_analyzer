@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText};
@@ -6,6 +7,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{DiagnosticsState, DtcRecord, SharedStats, WorkerCommand};
 use crate::uds_dtc::dtc_raw_bytes;
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 const STATUS_MASK_ALL: u8 = 0xFF;
@@ -22,6 +24,7 @@ pub(super) fn render_dtc_view(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     stats: &SharedStats,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
     render_dtc_toolbar(
         diag,
@@ -32,6 +35,7 @@ pub(super) fn render_dtc_view(
         ctx,
         ui,
         stats,
+        diagnostics_handle,
     );
     ui.add_space(8.0);
 
@@ -49,11 +53,19 @@ pub(super) fn render_dtc_view(
             .find(|r| r.raw_code == selected_raw)
             .cloned()
         {
-            render_dtc_detail(diag, is_running && can_send, is_simulation, cmd_tx, rec, ui);
+            render_dtc_detail(
+                diag,
+                is_running && can_send,
+                is_simulation,
+                cmd_tx,
+                diagnostics_handle,
+                rec,
+                ui,
+            );
         }
     }
 
-    handle_auto_refresh(diag, is_running, can_send, cmd_tx, ctx);
+    handle_auto_refresh(diag, is_running, can_send, cmd_tx, diagnostics_handle, ctx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,8 +78,9 @@ fn render_dtc_toolbar(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     stats: &SharedStats,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
-    let read_enabled = !is_simulation && is_running && can_send;
+    let read_enabled = is_running && can_send;
     let disabled_tip = if is_simulation {
         "Diagnostics is not available in simulation yet"
     } else {
@@ -93,7 +106,13 @@ fn render_dtc_toolbar(
                 && read_enabled
             {
                 let mask = diag.dtc_state.filter_mask;
-                send_uds_request(diag, cmd_tx, vec![0x19, 0x02, mask], 0x19);
+                send_uds_request(
+                    diag,
+                    cmd_tx,
+                    diagnostics_handle,
+                    vec![0x19, 0x02, mask],
+                    0x19,
+                );
             }
 
             ui.label("Status mask:");
@@ -123,7 +142,13 @@ fn render_dtc_toolbar(
                 .clicked()
                 && read_enabled
             {
-                send_uds_request(diag, cmd_tx, vec![0x19, 0x0A, 0xFF], 0x19);
+                send_uds_request(
+                    diag,
+                    cmd_tx,
+                    diagnostics_handle,
+                    vec![0x19, 0x0A, 0xFF],
+                    0x19,
+                );
             }
 
             if ui
@@ -144,21 +169,19 @@ fn render_dtc_toolbar(
         // Row 2: Auto-Refresh & Cyclic Read on a new line (also wraps if narrow)
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(
-                !is_simulation,
+                true,
                 egui::Checkbox::new(&mut diag.dtc_state.auto_refresh, "Auto-Refresh (1 s)"),
-            )
-            .on_disabled_hover_text("Diagnostics is not available in simulation yet");
+            );
             ui.add_space(8.0);
             ui.add_enabled(
-                !is_simulation,
+                true,
                 egui::Checkbox::new(
                     &mut diag.dtc_state.dtc_cyclic.enabled,
                     "Cyclic Read (19 02)",
                 ),
-            )
-            .on_disabled_hover_text("Diagnostics is not available in simulation yet");
+            );
             ui.add_enabled(
-                !is_simulation && diag.dtc_state.dtc_cyclic.enabled,
+                diag.dtc_state.dtc_cyclic.enabled,
                 egui::DragValue::new(&mut diag.dtc_state.dtc_cyclic.interval_ms)
                     .range(100..=60_000)
                     .speed(100)
@@ -169,7 +192,7 @@ fn render_dtc_toolbar(
             );
         });
 
-        render_clear_confirm_dialog(diag, cmd_tx, ctx);
+        render_clear_confirm_dialog(diag, cmd_tx, diagnostics_handle, ctx);
         render_export_button(diag, stats, ui);
     });
 }
@@ -177,6 +200,7 @@ fn render_dtc_toolbar(
 fn render_clear_confirm_dialog(
     diag: &mut DiagnosticsState,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ctx: &egui::Context,
 ) {
     if !diag.dtc_state.show_clear_confirm {
@@ -202,7 +226,13 @@ fn render_clear_confirm_dialog(
                     .add_enabled(safety, egui::Button::new("Clear All DTCs"))
                     .clicked()
                 {
-                    send_uds_request(diag, cmd_tx, vec![0x14, 0xFF, 0xFF, 0xFF], 0x14);
+                    send_uds_request(
+                        diag,
+                        cmd_tx,
+                        diagnostics_handle,
+                        vec![0x14, 0xFF, 0xFF, 0xFF],
+                        0x14,
+                    );
                     diag.dtc_state.show_clear_confirm = false;
                     diag.dtc_state.clear_confirm_safety = false;
                 }
@@ -234,21 +264,35 @@ fn render_export_button(diag: &DiagnosticsState, stats: &SharedStats, ui: &mut e
 fn send_uds_request(
     diag: &mut DiagnosticsState,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     pdu: Vec<u8>,
     req_sid: u8,
 ) {
     diag.transport.use_can_fd = diag.is_fd;
     diag.mark_request_sent(req_sid, None);
     let (req_id, is_extended) = diag.outgoing_request_target();
-    let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
-        channel: diag.channel,
-        req_id,
-        is_extended,
-        is_fd: diag.is_fd,
-        brs: diag.transport.brs,
-        pdu,
-        transport: diag.transport.clone(),
-    });
+    if let Some(handle) = diagnostics_handle {
+        let cancel = AtomicBool::new(false);
+        let _ = handle.request_uds_payload(
+            &cancel,
+            diag.channel,
+            diag.is_fd,
+            req_id,
+            diag.resp_id,
+            &pdu,
+            Duration::from_secs(1),
+        );
+    } else {
+        let _ = cmd_tx.send(WorkerCommand::SendUdsRequest {
+            channel: diag.channel,
+            req_id,
+            is_extended,
+            is_fd: diag.is_fd,
+            brs: diag.transport.brs,
+            pdu,
+            transport: diag.transport.clone(),
+        });
+    }
 }
 
 fn handle_auto_refresh(
@@ -256,6 +300,7 @@ fn handle_auto_refresh(
     is_running: bool,
     can_send: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ctx: &egui::Context,
 ) {
     let (should_send, mask) = {
@@ -272,7 +317,13 @@ fn handle_auto_refresh(
         (true, dtc_state.filter_mask)
     };
     let _ = should_send;
-    send_uds_request(diag, cmd_tx, vec![0x19, 0x02, mask], 0x19);
+    send_uds_request(
+        diag,
+        cmd_tx,
+        diagnostics_handle,
+        vec![0x19, 0x02, mask],
+        0x19,
+    );
     diag.dtc_state.last_auto_read = Some(std::time::Instant::now());
     ctx.request_repaint_after(Duration::from_millis(100));
 }
@@ -426,6 +477,7 @@ fn render_dtc_detail(
     can_send: bool,
     is_simulation: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     rec: DtcRecord,
     ui: &mut egui::Ui,
 ) {
@@ -494,7 +546,7 @@ fn render_dtc_detail(
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            let enabled = !is_simulation && can_send;
+            let enabled = can_send;
             let disabled_tip = if is_simulation {
                 "Diagnostics is not available in simulation yet"
             } else {
@@ -510,7 +562,7 @@ fn render_dtc_detail(
                 && enabled
             {
                 let pdu = [0x19, 0x04, bytes[0], bytes[1], bytes[2], 0xFF].to_vec();
-                send_uds_request(diag, cmd_tx, pdu, 0x19);
+                send_uds_request(diag, cmd_tx, diagnostics_handle, pdu, 0x19);
             }
             if ui
                 .add_enabled(
@@ -522,7 +574,7 @@ fn render_dtc_detail(
                 && enabled
             {
                 let pdu = [0x19, 0x06, bytes[0], bytes[1], bytes[2], 0xFF].to_vec();
-                send_uds_request(diag, cmd_tx, pdu, 0x19);
+                send_uds_request(diag, cmd_tx, diagnostics_handle, pdu, 0x19);
             }
         });
 

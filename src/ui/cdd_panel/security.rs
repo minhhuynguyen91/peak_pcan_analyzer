@@ -21,6 +21,7 @@ use crate::uds_security::{
     perform_security_access, PythonProvider, SecurityAccessOutcome, SecurityError, SeedKeyProvider,
     VectorDllProvider,
 };
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_security_access_panel(
@@ -30,6 +31,7 @@ pub(super) fn render_security_access_panel(
     channel_id: u8,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ui: &mut egui::Ui,
 ) {
     egui::CollapsingHeader::new("Security Access (0x27) — UDS Service 0x27")
@@ -191,6 +193,7 @@ pub(super) fn render_security_access_panel(
                 let stats = stats.clone();
                 let script_ctrl = script_ctrl.clone();
                 let cmd_tx = cmd_tx.clone();
+                let diagnostics_handle = diagnostics_handle.cloned();
 
                 thread::spawn(move || {
                     run_security_access(
@@ -206,6 +209,7 @@ pub(super) fn render_security_access_panel(
                         stats,
                         script_ctrl,
                         cmd_tx,
+                        diagnostics_handle,
                     );
                 });
             }
@@ -240,6 +244,7 @@ fn run_security_access(
     stats: Arc<SharedStats>,
     script_ctrl: Arc<Mutex<crate::script_engine::ScriptController>>,
     cmd_tx: UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<SimulationDiagnosticsHandle>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -267,23 +272,38 @@ fn run_security_access(
     };
 
     let (msg_tx, msg_rx) = std_mpsc::sync_channel(512);
-    let Ok((sub_id, _dropped)) = stats.subscribe_script_messages(msg_tx) else {
-        set_security_status(&stats, channel, "Failed: CAN message subscription".into());
-        return;
+    let sub_id = if diagnostics_handle.is_none() {
+        match stats.subscribe_script_messages(msg_tx) {
+            Ok((sub_id, _dropped)) => Some(sub_id),
+            Err(error) => {
+                set_security_status(
+                    &stats,
+                    channel,
+                    format!("Failed: CAN message subscription: {error}"),
+                );
+                return;
+            }
+        }
+    } else {
+        None
     };
 
     let mut send = |pdu: &[u8]| -> Result<(), SecurityError> {
-        let result = send_uds_payload(
-            &cmd_tx,
-            &stats,
-            &cancel,
-            channel,
-            is_fd,
-            tx_id,
-            rx_id,
-            Some(&msg_rx),
-            pdu,
-        );
+        let result = if let Some(handle) = diagnostics_handle.as_ref() {
+            handle.send_uds_payload(cancel.as_ref(), channel, is_fd, tx_id, rx_id, pdu)
+        } else {
+            send_uds_payload(
+                &cmd_tx,
+                &stats,
+                &cancel,
+                channel,
+                is_fd,
+                tx_id,
+                rx_id,
+                Some(&msg_rx),
+                pdu,
+            )
+        };
         if result.is_ok() {
             if let Ok(mut diagnostics) = stats.diagnostics.lock() {
                 diagnostics.push_log(UdsLogEntry {
@@ -300,9 +320,13 @@ fn run_security_access(
     };
 
     let mut recv = |timeout: Duration| -> Result<Vec<u8>, SecurityError> {
-        let result = receive_uds_payload(
-            &cmd_tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &msg_rx, timeout,
-        );
+        let result = if let Some(handle) = diagnostics_handle.as_ref() {
+            handle.receive_uds_payload(cancel.as_ref(), channel, is_fd, tx_id, rx_id, timeout)
+        } else {
+            receive_uds_payload(
+                &cmd_tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &msg_rx, timeout,
+            )
+        };
         if let Ok(ref pdu) = result {
             if let Ok(mut diagnostics) = stats.diagnostics.lock() {
                 diagnostics.push_log(UdsLogEntry {
@@ -328,7 +352,9 @@ fn run_security_access(
         Duration::from_secs(10),
     );
 
-    let _ = stats.unsubscribe_script_messages(sub_id);
+    if let Some(sub_id) = sub_id {
+        let _ = stats.unsubscribe_script_messages(sub_id);
+    }
 
     if let Ok(mut diagnostics) = stats.diagnostics.lock() {
         if let Some(state) = diagnostics.channel_state_mut(channel) {

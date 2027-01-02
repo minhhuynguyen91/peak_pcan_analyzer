@@ -4,9 +4,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::filter::TraceFrame;
+use crate::isotp::{IsoTpReceive, IsoTpTransport};
 use crate::sim::bus::{AcceptedFrame, ParticipantId, SimFrame};
 use crate::sim::service::{MonitorHandle, ParticipantHandle, SimServiceError, SimulationService};
-use crate::state::{ChannelProtocol, SharedStats};
+use crate::state::{CanMessage, ChannelProtocol, SharedStats};
 use crate::tx_generator::fault::OutboundCanFrame;
 
 use super::toolbar::{parse_can_arb_bitrate, parse_can_data_bitrate};
@@ -22,6 +23,100 @@ pub struct SimulationGeneratorHandle {
     stats: Arc<SharedStats>,
     generator: ParticipantHandle,
     open_channels: [bool; 2],
+}
+
+/// Cloneable handle for UDS traffic from the GUI diagnostics panel.
+#[derive(Clone)]
+pub struct SimulationDiagnosticsHandle {
+    diagnostics: ParticipantHandle,
+    stats: Arc<SharedStats>,
+    open_channels: [bool; 2],
+}
+
+impl SimulationDiagnosticsHandle {
+    pub fn participant_id(&self) -> ParticipantId {
+        self.diagnostics.id()
+    }
+
+    pub fn send_uds_payload(
+        &self,
+        cancel: &AtomicBool,
+        channel: u8,
+        is_fd: bool,
+        tx_id: u32,
+        rx_id: u32,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Diagnostic request stopped by user".to_string());
+        }
+        crate::isotp::send_isotp_payload_via(self, cancel, channel, is_fd, tx_id, rx_id, payload)
+    }
+
+    pub fn receive_uds_payload(
+        &self,
+        cancel: &AtomicBool,
+        channel: u8,
+        is_fd: bool,
+        tx_id: u32,
+        rx_id: u32,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        crate::isotp::receive_isotp_payload_via(self, cancel, channel, is_fd, tx_id, rx_id, timeout)
+    }
+
+    pub fn request_uds_payload(
+        &self,
+        cancel: &AtomicBool,
+        channel: u8,
+        is_fd: bool,
+        tx_id: u32,
+        rx_id: u32,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        crate::isotp::request_isotp_payload_via(
+            self, cancel, channel, is_fd, tx_id, rx_id, payload, timeout,
+        )
+    }
+}
+
+impl IsoTpTransport for SimulationDiagnosticsHandle {
+    fn send_frame(
+        &self,
+        channel: u8,
+        id: u32,
+        is_fd: bool,
+        brs: bool,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        if !channel_is_open(self.open_channels, channel) {
+            return Err(format!(
+                "Diagnostic TX failed: Channel {channel} is disabled or not configured for CAN."
+            ));
+        }
+        let is_extended = id > 0x7FF;
+        let brs = is_fd && brs;
+        submit_with_faults(
+            &self.stats,
+            &self.diagnostics,
+            self.open_channels,
+            OutboundCanFrame::new(channel, id, is_extended, is_fd, data).with_brs(brs),
+        )
+    }
+
+    fn receive_frame(&self, timeout: Duration) -> IsoTpReceive {
+        match self.diagnostics.receive_timeout(Some(timeout)) {
+            Ok(Some(frame)) => IsoTpReceive::Frame(CanMessage {
+                id: frame.frame.id,
+                dlc: frame.frame.data.len(),
+                data: frame.frame.data,
+                channel: frame.frame.channel,
+            }),
+            Ok(None) => IsoTpReceive::Timeout,
+            Err(error) => IsoTpReceive::Closed(error.to_string()),
+        }
+    }
 }
 
 impl SimulationGeneratorHandle {
@@ -121,6 +216,7 @@ pub struct GuiSimulationSession {
     service: SimulationService,
     tx: ParticipantHandle,
     generator: ParticipantHandle,
+    diagnostics: ParticipantHandle,
     monitor: MonitorHandle,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
@@ -163,9 +259,22 @@ impl GuiSimulationSession {
             }
         };
 
+        let diagnostics = match service.register_participant(GUI_ENDPOINT_CAPACITY) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = generator.close();
+                let _ = tx.close();
+                let _ = service.stop();
+                return Err(format!(
+                    "Failed to register simulation diagnostics participant: {err}"
+                ));
+            }
+        };
+
         let monitor = match service.register_monitor(GUI_ENDPOINT_CAPACITY) {
             Ok(handle) => handle,
             Err(err) => {
+                let _ = diagnostics.close();
                 let _ = generator.close();
                 let _ = tx.close();
                 let _ = service.stop();
@@ -205,6 +314,7 @@ impl GuiSimulationSession {
         let pump_stop_flag = Arc::clone(&pump_stop);
         let tx_participant_id = tx.id();
         let generator_participant_id = generator.id();
+        let diagnostics_participant_id = diagnostics.id();
 
         let pump_thread = match thread::Builder::new()
             .name("sim-gui-monitor-pump".to_string())
@@ -215,12 +325,14 @@ impl GuiSimulationSession {
                     pump_stop_flag,
                     tx_participant_id,
                     generator_participant_id,
+                    diagnostics_participant_id,
                 );
             }) {
             Ok(handle) => handle,
             Err(err) => {
                 stats.is_running.store(false, Ordering::Relaxed);
                 let _ = monitor.close();
+                let _ = diagnostics.close();
                 let _ = generator.close();
                 let _ = tx.close();
                 let _ = service.stop();
@@ -231,6 +343,7 @@ impl GuiSimulationSession {
         let tx_stop = Arc::new(AtomicBool::new(false));
         let periodic_stats = Arc::clone(&stats);
         let periodic_generator = generator.clone();
+        let periodic_diagnostics = diagnostics.clone();
         let periodic_stop_flag = Arc::clone(&tx_stop);
         let open_channels = [can1_can_enabled, can2_can_enabled];
 
@@ -240,6 +353,7 @@ impl GuiSimulationSession {
                 run_periodic_tx_loop(
                     periodic_stats,
                     periodic_generator,
+                    periodic_diagnostics,
                     periodic_stop_flag,
                     open_channels,
                 );
@@ -251,6 +365,7 @@ impl GuiSimulationSession {
                 let _ = service.stop();
                 let _ = pump_thread.join();
                 let _ = monitor.close();
+                let _ = diagnostics.close();
                 let _ = generator.close();
                 let _ = tx.close();
                 return Err(format!(
@@ -263,6 +378,7 @@ impl GuiSimulationSession {
             service,
             tx,
             generator,
+            diagnostics,
             monitor,
             pump_stop,
             pump_thread: Some(pump_thread),
@@ -290,6 +406,14 @@ impl GuiSimulationSession {
         SimulationGeneratorHandle {
             stats: Arc::clone(&self.stats),
             generator: self.generator.clone(),
+            open_channels: [self.can1_can_enabled, self.can2_can_enabled],
+        }
+    }
+
+    pub fn diagnostics_handle(&self) -> SimulationDiagnosticsHandle {
+        SimulationDiagnosticsHandle {
+            diagnostics: self.diagnostics.clone(),
+            stats: Arc::clone(&self.stats),
             open_channels: [self.can1_can_enabled, self.can2_can_enabled],
         }
     }
@@ -335,6 +459,7 @@ impl GuiSimulationSession {
         }
         let _ = self.tx.close();
         let _ = self.generator.close();
+        let _ = self.diagnostics.close();
         let _ = self.monitor.close();
         clear_tx_last_sent(&self.stats);
         if let Ok(mut start) = self.stats.measurement_start.lock() {
@@ -352,9 +477,18 @@ impl Drop for GuiSimulationSession {
 fn run_periodic_tx_loop(
     stats: Arc<SharedStats>,
     generator: ParticipantHandle,
+    diagnostics: ParticipantHandle,
     tx_stop: Arc<AtomicBool>,
     open_channels: [bool; 2],
 ) {
+    let diagnostics_handle = SimulationDiagnosticsHandle {
+        diagnostics,
+        stats: Arc::clone(&stats),
+        open_channels,
+    };
+    let mut tester_next = [None::<std::time::Instant>; 2];
+    let mut dtc_next = [None::<std::time::Instant>; 2];
+    let never_cancel = AtomicBool::new(false);
     while !tx_stop.load(Ordering::Relaxed) {
         let due_frames = stats
             .tx_list
@@ -375,6 +509,67 @@ fn run_periodic_tx_loop(
             }
         }
 
+        let now = std::time::Instant::now();
+        if let Ok(diag) = stats.diagnostics.lock() {
+            for (index, channel) in [1u8, 2u8].into_iter().enumerate() {
+                if !channel_is_open(open_channels, channel) {
+                    tester_next[index] = None;
+                    dtc_next[index] = None;
+                    continue;
+                }
+                let Some(state) = diag.channel_state(channel) else {
+                    continue;
+                };
+
+                if state.tester_present.enabled {
+                    let interval =
+                        Duration::from_millis(u64::from(state.tester_present.interval_ms.max(1)));
+                    if tester_next[index].map_or(true, |next| now >= next) {
+                        let subfunction = match state.tester_present.subfunction {
+                            crate::state::TesterPresentSubfunction::Standard => 0x00,
+                            crate::state::TesterPresentSubfunction::SuppressPositiveResponse => {
+                                0x80
+                            }
+                        };
+                        let tx_id = match state.tester_present.addressing {
+                            crate::state::UdsAddressing::Physical => state.req_id,
+                            crate::state::UdsAddressing::Functional => state.transport.func_can_id,
+                        };
+                        let _ = diagnostics_handle.send_uds_payload(
+                            &never_cancel,
+                            channel,
+                            state.is_fd,
+                            tx_id,
+                            state.resp_id,
+                            &[0x3E, subfunction],
+                        );
+                        tester_next[index] = Some(now + interval);
+                    }
+                } else {
+                    tester_next[index] = None;
+                }
+
+                if state.dtc_state.dtc_cyclic.enabled {
+                    let interval = Duration::from_millis(u64::from(
+                        state.dtc_state.dtc_cyclic.interval_ms.max(1),
+                    ));
+                    if dtc_next[index].map_or(true, |next| now >= next) {
+                        let _ = diagnostics_handle.send_uds_payload(
+                            &never_cancel,
+                            channel,
+                            state.is_fd,
+                            state.req_id,
+                            state.resp_id,
+                            &[0x19, 0x02, state.dtc_state.filter_mask],
+                        );
+                        dtc_next[index] = Some(now + interval);
+                    }
+                } else {
+                    dtc_next[index] = None;
+                }
+            }
+        }
+
         thread::sleep(PERIODIC_TX_TICK);
     }
 }
@@ -385,6 +580,7 @@ fn run_monitor_pump(
     pump_stop: Arc<AtomicBool>,
     tx_participant_id: ParticipantId,
     generator_participant_id: ParticipantId,
+    diagnostics_participant_id: ParticipantId,
 ) {
     while !pump_stop.load(Ordering::Relaxed) {
         match monitor.receive_timeout(Some(MONITOR_POLL_TIMEOUT)) {
@@ -393,6 +589,7 @@ fn run_monitor_pump(
                     &stats,
                     tx_participant_id,
                     generator_participant_id,
+                    diagnostics_participant_id,
                     accepted,
                 );
             }
@@ -412,10 +609,13 @@ fn record_accepted_frame(
     stats: &SharedStats,
     tx_participant_id: ParticipantId,
     generator_participant_id: ParticipantId,
+    diagnostics_participant_id: ParticipantId,
     accepted: AcceptedFrame,
 ) {
     let elapsed_sec = stats.elapsed_sec();
-    let is_rx = accepted.sender != tx_participant_id && accepted.sender != generator_participant_id;
+    let is_rx = accepted.sender != tx_participant_id
+        && accepted.sender != generator_participant_id
+        && accepted.sender != diagnostics_participant_id;
     let channel = accepted.frame.channel;
     let id = accepted.frame.id;
     let is_extended = accepted.frame.is_extended;
@@ -477,6 +677,57 @@ mod tests {
     use crate::tx_generator::fault::{FaultKind, FaultRule, FaultStore, InjectionDuration};
     use crate::ui::fault_panel::{trigger_rule_now, FaultTargetOption, TargetSource};
     use crate::ui::{MeasurementMode, PcanProFdApp};
+
+    #[test]
+    fn diagnostic_participant_round_trips_uds_against_external_participant() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        app.start_simulation().unwrap();
+
+        let ecu = app
+            .sim_session
+            .as_ref()
+            .unwrap()
+            .register_participant(64)
+            .unwrap();
+        let ecu_for_thread = ecu.clone();
+        let ecu_thread = std::thread::spawn(move || {
+            let request = ecu_for_thread
+                .receive_timeout(Some(Duration::from_secs(1)))
+                .unwrap()
+                .expect("ECU should receive diagnostic request");
+            assert_eq!(request.frame.id, 0x7E0);
+            assert_eq!(&request.frame.data[..4], &[3, 0x22, 0xF1, 0x90]);
+            ecu_for_thread
+                .send(SimFrame::new(
+                    1,
+                    0x7E8,
+                    false,
+                    false,
+                    false,
+                    vec![4, 0x62, 0xF1, 0x90, 0x01],
+                ))
+                .unwrap();
+        });
+
+        let diagnostics = app.sim_session.as_ref().unwrap().diagnostics_handle();
+        let cancel = AtomicBool::new(false);
+        let response = diagnostics
+            .request_uds_payload(
+                &cancel,
+                1,
+                false,
+                0x7E0,
+                0x7E8,
+                &[0x22, 0xF1, 0x90],
+                Duration::from_secs(1),
+            )
+            .unwrap();
+
+        ecu_thread.join().unwrap();
+        assert_eq!(response, vec![0x62, 0xF1, 0x90, 0x01]);
+        assert!(cmd_rx.try_recv().is_err());
+        app.stop_simulation();
+    }
 
     fn make_sim_app() -> (
         PcanProFdApp,

@@ -28,6 +28,11 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let script = app.script.clone();
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
     let is_simulation = app.is_simulation_mode();
+    let diagnostics_handle = app
+        .sim_session
+        .as_ref()
+        .filter(|_| is_simulation)
+        .map(|session| session.diagnostics_handle());
     let dark_mode = app.dark_mode;
     let is_open = Arc::new(AtomicBool::new(true));
     let viewport_is_open = Arc::clone(&is_open);
@@ -75,6 +80,7 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     &cmd_tx,
                     &script,
                     is_simulation,
+                    diagnostics_handle.as_ref(),
                 );
             };
 

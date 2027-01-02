@@ -13,6 +13,7 @@ use crate::state::{
     ChannelDiagnosticsState, SecurityProviderType, SharedStats, UdsAddressing, WorkerCommand,
 };
 use crate::uds_security::{PythonProvider, SeedKeyProvider, VectorDllProvider};
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 
 fn provider_for(
     provider_type: SecurityProviderType,
@@ -33,6 +34,7 @@ pub(super) fn start_run(
     cmd_tx: &UnboundedSender<WorkerCommand>,
     script_ctrl: &Arc<Mutex<ScriptController>>,
     from_row: Option<usize>,
+    diagnostics_handle: Option<SimulationDiagnosticsHandle>,
 ) {
     let selected = diag.test_suite_selected_row;
     let mut steps: Vec<UdsTestStep> = diag.test_queue.clone();
@@ -56,6 +58,7 @@ pub(super) fn start_run(
     diag.test_run_error.clear();
 
     let handle = diag.test_run.clone();
+    let diagnostics_handle_for_thread = diagnostics_handle.clone();
     let cmd_tx = cmd_tx.clone();
     let script_ctrl = Arc::clone(script_ctrl);
     let channel = diag.transport.channel;
@@ -110,6 +113,9 @@ pub(super) fn start_run(
             &mut config,
             &mut provider_factory,
             &handle,
+            diagnostics_handle_for_thread
+                .as_ref()
+                .map(|h| h as &dyn crate::isotp::IsoTpTransport),
         );
     });
 }

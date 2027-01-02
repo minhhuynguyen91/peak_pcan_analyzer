@@ -6,15 +6,17 @@ use crate::state::{
     classify_uds_response, normalize_hex_bytes_input, parse_hex_bytes, DiagnosticsState,
     UdsFeedbackStatus, UdsLogEntry, UdsResponseKind, WorkerCommand,
 };
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 pub(super) fn render_console_panel(
     diag: &mut DiagnosticsState,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ui: &mut egui::Ui,
 ) {
-    render_request_composer(diag, is_running, cmd_tx, ui);
+    render_request_composer(diag, is_running, cmd_tx, diagnostics_handle, ui);
     ui.separator();
     render_console_log(&diag.log, ui);
 }
@@ -23,6 +25,7 @@ fn render_request_composer(
     diag: &mut DiagnosticsState,
     is_running: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
     ui: &mut egui::Ui,
 ) {
     ui.label(
@@ -110,7 +113,7 @@ fn render_request_composer(
             .on_hover_text("Click ⚡ Start on main toolbar first")
             .clicked()
         {
-            send_current_uds_request(diag, None, cmd_tx);
+            send_current_uds_request(diag, None, cmd_tx, diagnostics_handle);
         }
 
         if ui.button("🗑 Clear Console").clicked() {

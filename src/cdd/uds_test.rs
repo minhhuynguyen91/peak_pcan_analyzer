@@ -165,12 +165,8 @@ impl UdsTestStep {
         let sid = *pdu.first()?;
         let sub_id = pdu.get(1).copied();
         let did_or_routine = match sid {
-            0x22 | 0x2E if pdu.len() >= 3 => {
-                Some(u16::from_be_bytes([pdu[1], pdu[2]]))
-            }
-            0x31 if pdu.len() >= 4 => {
-                Some(u16::from_be_bytes([pdu[2], pdu[3]]))
-            }
+            0x22 | 0x2E if pdu.len() >= 3 => Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            0x31 if pdu.len() >= 4 => Some(u16::from_be_bytes([pdu[2], pdu[3]])),
             _ => None,
         };
         Some(Self::new(
@@ -309,7 +305,9 @@ impl UdsTestResult {
 }
 
 pub fn current_timestamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string()
 }
 
 pub fn unix_timestamp() -> f64 {
@@ -395,11 +393,17 @@ impl UdsTestTransport {
     }
 
     pub fn p2_timeout(&self) -> Duration {
-        Duration::from_millis((self.transport.st_min_ms as u64).saturating_mul(25).max(100))
+        Duration::from_millis(
+            (self.transport.st_min_ms as u64)
+                .saturating_mul(25)
+                .max(100),
+        )
     }
 
     pub fn p2_star_timeout(&self) -> Duration {
-        self.p2_timeout().saturating_mul(10).max(Duration::from_secs(1))
+        self.p2_timeout()
+            .saturating_mul(10)
+            .max(Duration::from_secs(1))
     }
 }
 
@@ -446,7 +450,9 @@ pub fn possible_nrcs_for_sid(sid: u8) -> &'static [u8] {
         0x19 => &[0x11, 0x12, 0x13, 0x31, 0x7E, 0x7F],
         0x22 => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
         0x23 => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
-        0x27 => &[0x11, 0x12, 0x13, 0x22, 0x24, 0x31, 0x35, 0x36, 0x37, 0x7E, 0x7F],
+        0x27 => &[
+            0x11, 0x12, 0x13, 0x22, 0x24, 0x31, 0x35, 0x36, 0x37, 0x7E, 0x7F,
+        ],
         0x28 => &[0x11, 0x12, 0x13, 0x22, 0x31, 0x7E, 0x7F],
         0x2E => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x72, 0x7F],
         0x2F => &[0x11, 0x13, 0x22, 0x31, 0x33, 0x7F],
@@ -478,7 +484,11 @@ pub fn build_nrc_test_pdu(base_pdu: &[u8], sid: u8, nrc: u8) -> Vec<u8> {
         }
         // SubFunctionNotSupported: use an unsupported sub-function byte
         0x12 if has_subfunction(sid) => {
-            let bad_sub = if pdu.get(1) == Some(&0x7E) { 0x7D } else { 0x7E };
+            let bad_sub = if pdu.get(1) == Some(&0x7E) {
+                0x7D
+            } else {
+                0x7E
+            };
             if pdu.len() >= 2 {
                 pdu[1] = bad_sub;
             } else {
@@ -547,7 +557,11 @@ pub fn build_nrc_test_pdu(base_pdu: &[u8], sid: u8, nrc: u8) -> Vec<u8> {
         // InvalidKey: send a zeroed key on the even sub-function
         0x35 if sid == 0x27 => {
             let sub = pdu.get(1).copied().unwrap_or(0x01);
-            let key_sub = if sub % 2 == 1 { sub.wrapping_add(1) } else { sub };
+            let key_sub = if sub % 2 == 1 {
+                sub.wrapping_add(1)
+            } else {
+                sub
+            };
             pdu = vec![0x27, key_sub, 0x00, 0x00, 0x00, 0x00];
         }
         _ => {}
@@ -660,10 +674,9 @@ pub fn default_precondition_pdus_for_step(
         }
     }
     if matches!(step.sid, 0x36 | 0x37) {
-        let pdu_34 = pre
-            .request_download_pdu
-            .as_deref()
-            .unwrap_or(&[0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
+        let pdu_34 = pre.request_download_pdu.as_deref().unwrap_or(&[
+            0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        ]);
         seq.push(hex_pdu(pdu_34));
     }
     if step.sid == 0x37 {
@@ -690,7 +703,9 @@ pub fn expand_steps_with_preconditions(
 
     let mut expanded = Vec::new();
     let mut next_id = 1u64;
-    let default_34: Vec<u8> = vec![0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10];
+    let default_34: Vec<u8> = vec![
+        0x34, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ];
     let default_36: Vec<u8> = vec![0x36, 0x01, 0x00, 0x00, 0x00, 0x00];
 
     // Track active ECU state across consecutive PR-only / QueueOnly steps to avoid
@@ -921,7 +936,11 @@ pub fn expand_steps_with_preconditions(
 
                 let nrc_pdu = build_nrc_test_pdu(&base_pdu, step.sid, nrc);
                 let mut nrc_step = UdsTestStep::from_pdu(
-                    format!("{} [NRC 0x{nrc:02X} {}]", step.service_name, nrc_description(nrc)),
+                    format!(
+                        "{} [NRC 0x{nrc:02X} {}]",
+                        step.service_name,
+                        nrc_description(nrc)
+                    ),
                     &nrc_pdu,
                     false,
                 )
@@ -999,7 +1018,10 @@ impl TestRunHandle {
     }
 
     pub fn snapshot_results(&self) -> Vec<UdsTestResult> {
-        self.results.lock().map(|results| results.clone()).unwrap_or_default()
+        self.results
+            .lock()
+            .map(|results| results.clone())
+            .unwrap_or_default()
     }
 
     pub fn current_step(&self) -> Option<UdsTestStep> {
@@ -1041,8 +1063,7 @@ fn run_security_exchange(
     p2_star: Duration,
 ) -> Result<SecurityExchange, StepFailure> {
     let budget = p2_star.max(Duration::from_secs(1));
-    send(&[0x27, level])
-        .map_err(|error| StepFailure::Error(error))?;
+    send(&[0x27, level]).map_err(|error| StepFailure::Error(error))?;
 
     let seed = loop {
         let pdu = receive(budget).map_err(classify_receive_error)?;
@@ -1052,7 +1073,11 @@ fn run_security_exchange(
         if pdu.len() >= 3 && pdu[0] == 0x7F && pdu[1] == 0x27 {
             return Err(StepFailure::Nrc(
                 pdu[2],
-                format!("Security Access seed NRC 0x{:02X}: {}", pdu[2], nrc_description(pdu[2])),
+                format!(
+                    "Security Access seed NRC 0x{:02X}: {}",
+                    pdu[2],
+                    nrc_description(pdu[2])
+                ),
             ));
         }
         if pdu.len() >= 2 && pdu[0] == 0x67 && pdu[1] == level {
@@ -1093,7 +1118,11 @@ fn run_security_exchange(
         if pdu.len() >= 3 && pdu[0] == 0x7F && pdu[1] == 0x27 {
             return Err(StepFailure::Nrc(
                 pdu[2],
-                format!("Security Access key NRC 0x{:02X}: {}", pdu[2], nrc_description(pdu[2])),
+                format!(
+                    "Security Access key NRC 0x{:02X}: {}",
+                    pdu[2],
+                    nrc_description(pdu[2])
+                ),
             ));
         }
         if pdu.len() >= 2 && pdu[0] == 0x67 && pdu[1] == (level + 1) & 0xFF {
@@ -1212,6 +1241,7 @@ pub fn run_uds_sequence<F, G>(
     mut config: F,
     mut provider_factory: G,
     handle: &TestRunHandle,
+    simulation_transport: Option<&dyn crate::isotp::IsoTpTransport>,
 ) -> Vec<UdsTestResult>
 where
     F: FnMut() -> UdsTestTransport,
@@ -1241,7 +1271,10 @@ where
         let p2 = transport.p2_timeout();
         let p2_star = transport.p2_star_timeout();
 
-        let _ = handle.current.lock().map(|mut current| *current = Some(step.clone()));
+        let _ = handle
+            .current
+            .lock()
+            .map(|mut current| *current = Some(step.clone()));
 
         let started = Instant::now();
         let timestamp = current_timestamp();
@@ -1254,31 +1287,55 @@ where
             let subscription = stats.subscribe_script_messages(msg_tx);
             let result = (|| -> Result<(Vec<u8>, Vec<u8>), StepFailure> {
                 let mut send = |pdu: &[u8]| {
-                    send_uds_payload_with_transport(
-                        cmd_tx,
-                        stats,
-                        &handle.cancel,
-                        transport.channel,
-                        tx_id,
-                        rx_id,
-                        pdu,
-                        &transport.transport,
-                        Some(&msg_rx),
-                    )
+                    if let Some(simulation) = simulation_transport {
+                        crate::isotp::send_isotp_payload_via(
+                            simulation,
+                            &handle.cancel,
+                            transport.channel,
+                            is_fd,
+                            tx_id,
+                            rx_id,
+                            pdu,
+                        )
+                    } else {
+                        send_uds_payload_with_transport(
+                            cmd_tx,
+                            stats,
+                            &handle.cancel,
+                            transport.channel,
+                            tx_id,
+                            rx_id,
+                            pdu,
+                            &transport.transport,
+                            Some(&msg_rx),
+                        )
+                    }
                 };
                 let mut receive = |_budget: Duration| {
-                    receive_uds_payload_pending(
-                        cmd_tx,
-                        stats,
-                        &handle.cancel,
-                        transport.channel,
-                        is_fd,
-                        tx_id,
-                        rx_id,
-                        &msg_rx,
-                        p2,
-                        p2_star,
-                    )
+                    if let Some(simulation) = simulation_transport {
+                        crate::isotp::receive_isotp_payload_via(
+                            simulation,
+                            &handle.cancel,
+                            transport.channel,
+                            is_fd,
+                            tx_id,
+                            rx_id,
+                            p2_star.max(p2),
+                        )
+                    } else {
+                        receive_uds_payload_pending(
+                            cmd_tx,
+                            stats,
+                            &handle.cancel,
+                            transport.channel,
+                            is_fd,
+                            tx_id,
+                            rx_id,
+                            &msg_rx,
+                            p2,
+                            p2_star,
+                        )
+                    }
                 };
 
                 if step.expected_positive && step.is_seed_request() {
@@ -1333,16 +1390,10 @@ where
                         None,
                         TestStepStatus::FailNrc(nrc, text),
                     ),
-                    StepFailure::Timeout => (
-                        request_pdu.clone(),
-                        None,
-                        TestStepStatus::Timeout,
-                    ),
-                    StepFailure::Error(message) => (
-                        request_pdu.clone(),
-                        None,
-                        TestStepStatus::Error(message),
-                    ),
+                    StepFailure::Timeout => (request_pdu.clone(), None, TestStepStatus::Timeout),
+                    StepFailure::Error(message) => {
+                        (request_pdu.clone(), None, TestStepStatus::Error(message))
+                    }
                 };
                 let _ = tx;
                 (request_pdu.clone(), rx, status)
@@ -1386,10 +1437,10 @@ fn classify_step_result(step: &UdsTestStep, rx_pdu: &[u8]) -> TestStepStatus {
     if rx_pdu.first() == Some(&0x7F) && rx_pdu.len() >= 3 {
         let nrc = rx_pdu[2];
         if step.expected_positive {
-            return TestStepStatus::FailNrc(nrc, format!(
-                "NRC 0x{nrc:02X}: {}",
-                nrc_description(nrc)
-            ));
+            return TestStepStatus::FailNrc(
+                nrc,
+                format!("NRC 0x{nrc:02X}: {}", nrc_description(nrc)),
+            );
         }
         match step.expected_nrc {
             Some(expected) if expected == nrc => TestStepStatus::Pass,
@@ -1433,7 +1484,10 @@ mod tests {
     struct XorProvider;
 
     impl SeedKeyProvider for XorProvider {
-        fn generate_key(&self, request: &KeyGenRequest) -> Result<Vec<u8>, crate::uds_security::SecurityError> {
+        fn generate_key(
+            &self,
+            request: &KeyGenRequest,
+        ) -> Result<Vec<u8>, crate::uds_security::SecurityError> {
             let mask = request.security_level as u8;
             Ok(request.seed.iter().map(|byte| byte ^ mask).collect())
         }
@@ -1467,7 +1521,10 @@ mod tests {
             "22 F1 90 AA BB".to_string(),
             true,
         );
-        assert_eq!(with_payload.request_pdu(), vec![0x22, 0xF1, 0x90, 0xAA, 0xBB]);
+        assert_eq!(
+            with_payload.request_pdu(),
+            vec![0x22, 0xF1, 0x90, 0xAA, 0xBB]
+        );
 
         let mut empty = with_payload.clone();
         empty.payload_hex.clear();
@@ -1483,7 +1540,14 @@ mod tests {
         );
         assert_eq!(routine.request_pdu(), vec![0x31, 0x01, 0xFF, 0x00]);
 
-        let tester = UdsTestStep::new("Tester Present", 0x3E, Some(0x80), None, String::new(), true);
+        let tester = UdsTestStep::new(
+            "Tester Present",
+            0x3E,
+            Some(0x80),
+            None,
+            String::new(),
+            true,
+        );
         assert_eq!(tester.request_pdu(), vec![0x3E, 0x80]);
         assert!(tester.is_seed_request() == false);
     }
@@ -1503,8 +1567,12 @@ mod tests {
             Some(&[0x6E, 0xF1, 0x90, 0xAA]),
             &TestStepStatus::Pass,
         );
-        assert!(signals.iter().any(|(key, value)| key == "DID" && value == "0xF190"));
-        assert!(signals.iter().any(|(key, value)| key == "Data" && value == "AA"));
+        assert!(signals
+            .iter()
+            .any(|(key, value)| key == "DID" && value == "0xF190"));
+        assert!(signals
+            .iter()
+            .any(|(key, value)| key == "Data" && value == "AA"));
 
         let denied_step = UdsTestStep::new(
             "Write DID",
@@ -1515,14 +1583,20 @@ mod tests {
             true,
         );
         let denied = classify_step_result(&denied_step, &[0x7F, 0x2E, 0x33]);
-        assert_eq!(denied, TestStepStatus::FailNrc(0x33, "NRC 0x33: SecurityAccessDenied".to_string()));
+        assert_eq!(
+            denied,
+            TestStepStatus::FailNrc(0x33, "NRC 0x33: SecurityAccessDenied".to_string())
+        );
 
         let expected_nrc = UdsTestStep {
             expected_positive: false,
             expected_nrc: Some(0x33),
             ..denied_step.clone()
         };
-        assert_eq!(classify_step_result(&expected_nrc, &[0x7F, 0x2E, 0x33]), TestStepStatus::Pass);
+        assert_eq!(
+            classify_step_result(&expected_nrc, &[0x7F, 0x2E, 0x33]),
+            TestStepStatus::Pass
+        );
 
         let wrong_nrc = UdsTestStep {
             expected_nrc: Some(0x35),
@@ -1557,10 +1631,7 @@ mod tests {
 
     #[test]
     fn security_exchange_sends_seed_and_key() {
-        let responses = mock_responses(vec![
-            vec![0x67, 0x01, 0x11, 0x22, 0x33],
-            vec![0x67, 0x02],
-        ]);
+        let responses = mock_responses(vec![vec![0x67, 0x01, 0x11, 0x22, 0x33], vec![0x67, 0x02]]);
         let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let responses_for_recv = Arc::clone(&responses);
         let sent_for_send = Arc::clone(&sent);
@@ -1631,10 +1702,7 @@ mod tests {
 
     #[test]
     fn security_exchange_maps_nrc() {
-        let responses = mock_responses(vec![
-            vec![0x67, 0x01, 0xAA],
-            vec![0x7F, 0x27, 0x35],
-        ]);
+        let responses = mock_responses(vec![vec![0x67, 0x01, 0xAA], vec![0x7F, 0x27, 0x35]]);
         let responses_for_recv = Arc::clone(&responses);
         let mut send = |_pdu: &[u8]| Ok(());
         let mut receive = move |_budget: Duration| {
@@ -1661,13 +1729,34 @@ mod tests {
 
     #[test]
     fn build_nrc_test_pdu_generates_targeted_negative_requests() {
-        assert_eq!(build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x13), vec![0x22]);
-        assert_eq!(build_nrc_test_pdu(&[0x10], 0x10, 0x13), vec![0x10, 0x00, 0x00, 0x00]);
-        assert_eq!(build_nrc_test_pdu(&[0x10, 0x03], 0x10, 0x12), vec![0x10, 0x7E]);
-        assert_eq!(build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x31), vec![0x22, 0xFF, 0xFE]);
-        assert_eq!(build_nrc_test_pdu(&[0x31, 0x01, 0x12, 0x34], 0x31, 0x31), vec![0x31, 0x01, 0xFF, 0xFE]);
-        assert_eq!(build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x24), vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x35), vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x13),
+            vec![0x22]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x10], 0x10, 0x13),
+            vec![0x10, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x10, 0x03], 0x10, 0x12),
+            vec![0x10, 0x7E]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x22, 0xF1, 0x90], 0x22, 0x31),
+            vec![0x22, 0xFF, 0xFE]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x31, 0x01, 0x12, 0x34], 0x31, 0x31),
+            vec![0x31, 0x01, 0xFF, 0xFE]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x24),
+            vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            build_nrc_test_pdu(&[0x27, 0x01], 0x27, 0x35),
+            vec![0x27, 0x02, 0x00, 0x00, 0x00, 0x00]
+        );
     }
 
     #[test]
@@ -1675,7 +1764,8 @@ mod tests {
         let mut step = UdsTestStep::new("Read VIN", 0x22, None, Some(0xF190), "22 F1 90", true);
         step.id = 42;
 
-        let pr_and_nrc = expand_steps_for_mode(&[step.clone()], TestSuiteRunMode::PrAndPossibleNrcs);
+        let pr_and_nrc =
+            expand_steps_for_mode(&[step.clone()], TestSuiteRunMode::PrAndPossibleNrcs);
         let expected_nrcs = possible_nrcs_for_sid(0x22);
         assert_eq!(pr_and_nrc.len(), 1 + expected_nrcs.len());
         assert!(pr_and_nrc[0].expected_positive);
@@ -1719,7 +1809,9 @@ mod tests {
             extended_session_sub: 0x03,
             programming_session_sub: 0x02,
             security_level: 0x05,
-            request_download_pdu: Some(vec![0x34, 0x00, 0x44, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00]),
+            request_download_pdu: Some(vec![
+                0x34, 0x00, 0x44, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            ]),
             transfer_data_pdu: Some(vec![0x36, 0x01, 0xAA, 0xBB]),
         };
 
@@ -1747,14 +1839,22 @@ mod tests {
         assert!(seq.iter().all(|s| s.parent_step_id == Some(10)));
 
         // Consecutive 0x34 -> 0x36 -> 0x37 shares session + security + download state
-        let mut s34 = UdsTestStep::new("ReqDownload", 0x34, None, None, "34 00 44 10 00 00 00 00 00 01 00", true);
+        let mut s34 = UdsTestStep::new(
+            "ReqDownload",
+            0x34,
+            None,
+            None,
+            "34 00 44 10 00 00 00 00 00 01 00",
+            true,
+        );
         s34.id = 1;
         let mut s36 = UdsTestStep::new("TransferData", 0x36, Some(0x01), None, "36 01 AA BB", true);
         s36.id = 2;
         let mut s37 = UdsTestStep::new("TransferExit", 0x37, None, None, "37", true);
         s37.id = 3;
 
-        let chain = expand_steps_with_preconditions(&[s34, s36, s37], TestSuiteRunMode::PrOnly, &pre);
+        let chain =
+            expand_steps_with_preconditions(&[s34, s36, s37], TestSuiteRunMode::PrOnly, &pre);
         let chain_sids: Vec<u8> = chain.iter().map(|s| s.sid).collect();
         assert_eq!(chain_sids, vec![0x10, 0x27, 0x34, 0x36, 0x37]);
         assert_eq!(chain[0].request_pdu(), vec![0x10, 0x02]);
@@ -1763,7 +1863,8 @@ mod tests {
         // Standalone 0x37 automatically prepends 0x10 02 -> 0x27 05 -> 0x34 -> 0x36 -> 0x37
         let mut exit_only = UdsTestStep::new("TransferExit", 0x37, None, None, "37", true);
         exit_only.id = 99;
-        let exit_seq = expand_steps_with_preconditions(&[exit_only], TestSuiteRunMode::PrOnly, &pre);
+        let exit_seq =
+            expand_steps_with_preconditions(&[exit_only], TestSuiteRunMode::PrOnly, &pre);
         let exit_sids: Vec<u8> = exit_seq.iter().map(|s| s.sid).collect();
         assert_eq!(exit_sids, vec![0x10, 0x27, 0x34, 0x36, 0x37]);
     }
@@ -1771,7 +1872,14 @@ mod tests {
     #[test]
     fn custom_sequence_overrides_auto_preconditions_per_step() {
         let pre = SequencePreconditions::default();
-        let mut step = UdsTestStep::new("Custom Routine", 0x31, Some(0x01), Some(0xAB01), "31 01 AB 01", true);
+        let mut step = UdsTestStep::new(
+            "Custom Routine",
+            0x31,
+            Some(0x01),
+            Some(0xAB01),
+            "31 01 AB 01",
+            true,
+        );
         step.id = 77;
         step.custom_sequence = vec![
             "10 03".to_string(),
@@ -1779,7 +1887,8 @@ mod tests {
             "2E F1 90 AA BB".to_string(),
         ];
 
-        let expanded = expand_steps_with_preconditions(&[step.clone()], TestSuiteRunMode::PrOnly, &pre);
+        let expanded =
+            expand_steps_with_preconditions(&[step.clone()], TestSuiteRunMode::PrOnly, &pre);
         let pdus: Vec<Vec<u8>> = expanded.iter().map(|s| s.request_pdu()).collect();
         assert_eq!(
             pdus,

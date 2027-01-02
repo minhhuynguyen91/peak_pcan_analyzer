@@ -21,6 +21,7 @@ use crate::script_engine::ScriptController;
 use crate::state::{
     ChannelDiagnosticsState, SecurityProviderType, SharedStats, UdsAddressing, WorkerCommand,
 };
+use crate::ui::simulation::SimulationDiagnosticsHandle;
 use crate::ui::theme::AppColors;
 
 pub fn render_test_suite_panel(
@@ -30,6 +31,7 @@ pub fn render_test_suite_panel(
     cmd_tx: &UnboundedSender<WorkerCommand>,
     script_ctrl: &Arc<Mutex<ScriptController>>,
     is_simulation: bool,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
     let running = diag.test_run.is_running();
     let results = diag.test_run.snapshot_results();
@@ -42,7 +44,16 @@ pub fn render_test_suite_panel(
 
     render_header(diag, ui, results.len());
     ui.add_space(4.0);
-    render_toolbar(diag, ui, stats, cmd_tx, script_ctrl, running, is_simulation);
+    render_toolbar(
+        diag,
+        ui,
+        stats,
+        cmd_tx,
+        script_ctrl,
+        running,
+        is_simulation,
+        diagnostics_handle,
+    );
     help::render(diag, ui);
     ui.separator();
 
@@ -126,9 +137,10 @@ fn render_toolbar(
     script_ctrl: &Arc<Mutex<ScriptController>>,
     running: bool,
     is_simulation: bool,
+    diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        let can_run_suite = !is_simulation && !running;
+        let can_run_suite = !running;
         let disabled_tip = if is_simulation {
             "UDS Test Suite is not available in simulation yet"
         } else {
@@ -146,6 +158,7 @@ fn render_toolbar(
                 cmd_tx,
                 script_ctrl,
                 diag.test_suite_selected_row,
+                diagnostics_handle.cloned(),
             );
         }
         if ui
@@ -154,7 +167,14 @@ fn render_toolbar(
             .clicked()
             && can_run_suite
         {
-            runner::start_run(diag, Arc::clone(stats), cmd_tx, script_ctrl, None);
+            runner::start_run(
+                diag,
+                Arc::clone(stats),
+                cmd_tx,
+                script_ctrl,
+                None,
+                diagnostics_handle.cloned(),
+            );
         }
         if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
             diag.test_run.request_stop();

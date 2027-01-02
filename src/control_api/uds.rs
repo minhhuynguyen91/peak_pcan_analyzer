@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::Json;
 use axum::response::Html;
+use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::{ensure_sim_running, ApiError, ControlApiState, MAX_QUERY_LIMIT};
@@ -14,8 +14,8 @@ use crate::cdd::uds_test::{
 use crate::cdd::CddTransportConfig;
 use crate::ecu_responder::{start_responder, ResponderConfig};
 use crate::export::uds_report::{render_uds_html_report, ReportMetadata};
-use crate::filter::TraceFrame;
 use crate::export::{export_trace_frames, ExportFormat};
+use crate::filter::TraceFrame;
 use crate::state::{parse_hex_bytes, UdsAddressing, WorkerCommand};
 use crate::uds_security::{PythonProvider, SeedKeyProvider};
 
@@ -162,7 +162,15 @@ pub(super) async fn run_sequence(
         let mut provider_factory = move || {
             Some(Box::new(PythonProvider::new(Arc::clone(&scripts))) as Box<dyn SeedKeyProvider>)
         };
-        run_uds_sequence(steps, &stats, &cmd_tx, &mut config, &mut provider_factory, &handle)
+        run_uds_sequence(
+            steps,
+            &stats,
+            &cmd_tx,
+            &mut config,
+            &mut provider_factory,
+            &handle,
+            None,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("UDS run task failed: {error}")))?;
@@ -218,7 +226,15 @@ pub(super) async fn uds_report(
         let mut provider_factory = move || {
             Some(Box::new(PythonProvider::new(Arc::clone(&scripts))) as Box<dyn SeedKeyProvider>)
         };
-        run_uds_sequence(steps, &stats, &cmd_tx, &mut config, &mut provider_factory, &handle)
+        run_uds_sequence(
+            steps,
+            &stats,
+            &cmd_tx,
+            &mut config,
+            &mut provider_factory,
+            &handle,
+            None,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("UDS report task failed: {error}")))?;
