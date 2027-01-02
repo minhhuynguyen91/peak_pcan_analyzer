@@ -36,6 +36,7 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
 
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let dark_mode = app.dark_mode;
     let stats = app.stats.clone();
     let cmd_tx = app.cmd_tx.clone();
@@ -71,7 +72,8 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             } else {
                 can2_protocol
             };
-            let can_send = is_running && channel_protocol == ChannelProtocol::Can;
+            let can_send = !is_simulation && is_running && channel_protocol == ChannelProtocol::Can;
+            let diag_is_running = !is_simulation && is_running;
             toolbar::render_top_bar(&mut diag, &stats, can1_protocol, can2_protocol, popup_ctx);
             service_tree::render_service_tree_panel(&mut diag, can_send, &cmd_tx, popup_ctx);
             egui::CentralPanel::default().show(popup_ctx, |ui| {
@@ -81,7 +83,7 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     &script_ctrl,
                     &mut diag,
                     channel_id,
-                    is_running,
+                    diag_is_running,
                     &cmd_tx,
                     ui,
                 );
@@ -108,10 +110,17 @@ pub fn render_diag_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 ui.separator();
                 match diag.diag_view_tab {
                     DiagTab::Console => {
-                        console::render_console_panel(&mut diag, is_running, &cmd_tx, ui)
+                        console::render_console_panel(&mut diag, diag_is_running, &cmd_tx, ui)
                     }
                     DiagTab::FaultMemory => dtc_view::render_dtc_view(
-                        &mut diag, is_running, can_send, &cmd_tx, popup_ctx, ui, &stats,
+                        &mut diag,
+                        diag_is_running,
+                        can_send,
+                        is_simulation,
+                        &cmd_tx,
+                        popup_ctx,
+                        ui,
+                        &stats,
                     ),
                 }
             });

@@ -134,7 +134,9 @@ fn build_report_metadata(diag: &ChannelDiagnosticsState) -> ReportMetadata {
     transport.use_can_fd = diag.is_fd;
 
     ReportMetadata::new(
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
         diag.transport.channel,
         cdd_filename,
@@ -174,16 +176,18 @@ pub(super) fn export_html(diag: &mut ChannelDiagnosticsState) {
 
     let status = Arc::clone(&diag.export_status);
     *status.lock().unwrap() = format!("Exporting report to {}...", path.display());
-    std::thread::spawn(move || match export_uds_html_report(&path, &metadata, &results) {
-        Ok(()) => {
-            let _ = status
-                .lock()
-                .map(|mut value| *value = format!("Report exported: {}", path.display()));
-        }
-        Err(error) => {
-            let _ = status
-                .lock()
-                .map(|mut value| *value = format!("Export failed: {error}"));
-        }
-    });
+    std::thread::spawn(
+        move || match export_uds_html_report(&path, &metadata, &results) {
+            Ok(()) => {
+                let _ = status
+                    .lock()
+                    .map(|mut value| *value = format!("Report exported: {}", path.display()));
+            }
+            Err(error) => {
+                let _ = status
+                    .lock()
+                    .map(|mut value| *value = format!("Export failed: {error}"));
+            }
+        },
+    );
 }

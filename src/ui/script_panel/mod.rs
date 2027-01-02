@@ -20,6 +20,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
 
     let hw_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let any_running = script.any_running();
     let active_running = script
         .active_script()
@@ -49,6 +50,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
             toolbar::render_toolbar(
                 &mut script,
                 hw_running,
+                is_simulation,
                 active_running,
                 &mut trigger_start,
                 &mut trigger_stop,
@@ -56,7 +58,13 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 popup_ctx,
             );
             toolbar::render_help_window(&mut script, popup_ctx);
-            sidebar::render_script_list(&mut script, dark_mode, hw_running, popup_ctx);
+            sidebar::render_script_list(
+                &mut script,
+                dark_mode,
+                hw_running,
+                is_simulation,
+                popup_ctx,
+            );
 
             // Diagnostics card for the active tab, rendered as a bottom panel
             // so the editor above it shrinks instead of overlapping.
@@ -71,7 +79,7 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     if !open {
         script.show_help_window = false;
     }
-    if trigger_start {
+    if trigger_start && !is_simulation {
         if let Some(active) = script.active_script() {
             active.start(app.cmd_tx.clone(), app.stats.clone(), app.script.clone());
         }

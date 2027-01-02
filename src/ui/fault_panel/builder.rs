@@ -411,9 +411,14 @@ fn render_kind_form(
                 }
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
-                draft.byte_index = index
-            });
+            hex_byte_picker(
+                ui,
+                frame_data,
+                byte_signals,
+                selected,
+                dark_mode,
+                &mut |index| draft.byte_index = index,
+            );
         }
         1 => {
             ui.horizontal_wrapped(|ui| {
@@ -422,9 +427,14 @@ fn render_kind_form(
                 render_bit_mask_combo(ui, draft);
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
-                draft.byte_index = index
-            });
+            hex_byte_picker(
+                ui,
+                frame_data,
+                byte_signals,
+                selected,
+                dark_mode,
+                &mut |index| draft.byte_index = index,
+            );
             ui.label(
                 RichText::new("Locks the selected nibble/byte to its value at arming time.")
                     .small()
@@ -444,9 +454,14 @@ fn render_kind_form(
                 ui.add(egui::DragValue::new(&mut draft.counter_step).range(1..=max_step));
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
-                draft.byte_index = index
-            });
+            hex_byte_picker(
+                ui,
+                frame_data,
+                byte_signals,
+                selected,
+                dark_mode,
+                &mut |index| draft.byte_index = index,
+            );
             ui.label(
                 RichText::new("Adds +Step to the selected counter field instead of +1.")
                     .small()
@@ -480,9 +495,14 @@ fn render_kind_form(
                 );
             });
             let selected = draft.byte_index;
-            hex_byte_picker(ui, frame_data, byte_signals, selected, dark_mode, &mut |index| {
-                draft.byte_index = index
-            });
+            hex_byte_picker(
+                ui,
+                frame_data,
+                byte_signals,
+                selected,
+                dark_mode,
+                &mut |index| draft.byte_index = index,
+            );
         }
         5 => {
             ui.label(
@@ -532,12 +552,7 @@ fn render_bit_mask_combo(ui: &mut egui::Ui, draft: &mut FaultDraft) {
 
 fn render_duration_form(ui: &mut egui::Ui, draft: &mut FaultDraft, dark_mode: bool) {
     let muted = AppColors::text_muted(dark_mode);
-    ui.label(
-        RichText::new("DURATION MODE")
-            .strong()
-            .small()
-            .color(muted),
-    );
+    ui.label(RichText::new("DURATION MODE").strong().small().color(muted));
     if draft.is_collision_kind() {
         ui.horizontal_wrapped(|ui| {
             ui.label("Burst shots (safety capped):");
@@ -579,6 +594,3 @@ fn render_duration_form(ui: &mut egui::Ui, draft: &mut FaultDraft, dark_mode: bo
         }
     }
 }
-
-
-

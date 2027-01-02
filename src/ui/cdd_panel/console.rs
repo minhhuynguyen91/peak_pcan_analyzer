@@ -70,7 +70,11 @@ fn render_request_composer(
     } else {
         format!("{} B — ISO-TP Multi-Frame (FF+CF)", parsed_pdu.len())
     };
-    ui.label(RichText::new(isotp_hint).small().color(AppColors::TEXT_MUTED));
+    ui.label(
+        RichText::new(isotp_hint)
+            .small()
+            .color(AppColors::TEXT_MUTED),
+    );
 
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
@@ -88,15 +92,13 @@ fn render_request_composer(
             }
         }
 
-        let send_btn = egui::Button::new(
-            RichText::new("⚡ Send UDS Request")
-                .strong()
-                .color(if is_running {
-                    Color32::WHITE
-                } else {
-                    Color32::GRAY
-                }),
-        )
+        let send_btn = egui::Button::new(RichText::new("⚡ Send UDS Request").strong().color(
+            if is_running {
+                Color32::WHITE
+            } else {
+                Color32::GRAY
+            },
+        ))
         .fill(if is_running {
             AppColors::START_GREEN
         } else {

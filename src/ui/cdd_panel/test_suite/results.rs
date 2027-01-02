@@ -91,9 +91,7 @@ pub(super) fn render(ui: &mut egui::Ui, results: &[UdsTestResult]) {
                                 .unwrap_or_else(|| "—".to_string());
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(rx_text)
-                                        .monospace()
-                                        .size(10.0),
+                                    egui::RichText::new(rx_text).monospace().size(10.0),
                                 )
                                 .truncate(),
                             );
@@ -107,9 +105,7 @@ pub(super) fn render(ui: &mut egui::Ui, results: &[UdsTestResult]) {
                         });
                         row.col(|ui| {
                             let (text, color) = match &result.status {
-                                TestStepStatus::Pass => {
-                                    ("PASS".to_string(), AppColors::PASS_GREEN)
-                                }
+                                TestStepStatus::Pass => ("PASS".to_string(), AppColors::PASS_GREEN),
                                 TestStepStatus::FailNrc(nrc, _) => {
                                     (format!("NRC 0x{nrc:02X}"), AppColors::STOP_CORAL)
                                 }

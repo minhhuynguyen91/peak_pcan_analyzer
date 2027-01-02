@@ -28,6 +28,7 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     }
 
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let dark_mode = app.dark_mode;
     let stats = Arc::clone(&app.stats);
     let trace_ui = Arc::clone(&app.trace_ui);
@@ -126,9 +127,11 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 table::render_channel_tx_table(
                                     1,
                                     &channel1_title,
-                                    is_running
+                                    !is_simulation
+                                        && is_running
                                         && can1_enabled
                                         && can1_protocol == ChannelProtocol::Can,
+                                    is_simulation,
                                     tx_guard.entries_mut(1),
                                     &ui_guard.dbc_can1,
                                     &mut selected,
@@ -140,9 +143,11 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 table::render_channel_tx_table(
                                     2,
                                     &channel2_title,
-                                    is_running
+                                    !is_simulation
+                                        && is_running
                                         && can2_enabled
                                         && can2_protocol == ChannelProtocol::Can,
+                                    is_simulation,
                                     tx_guard.entries_mut(2),
                                     &ui_guard.dbc_can2,
                                     &mut selected,
@@ -161,8 +166,12 @@ pub fn render_tx_generator_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 if let Some((sel_ch, sel_idx)) = tx_guard.selected_msg {
                     let entries = tx_guard.entries_mut(sel_ch);
                     if let Some(entry) = entries.get_mut(sel_idx) {
-                        let dbc_match =
-                            dbc_lookup::lookup_dbc_in_trace_ui(&ui_guard, sel_ch, entry.id, entry.is_extended);
+                        let dbc_match = dbc_lookup::lookup_dbc_in_trace_ui(
+                            &ui_guard,
+                            sel_ch,
+                            entry.id,
+                            entry.is_extended,
+                        );
                         inspector::render_bottom_inspector(sel_ch, sel_idx, entry, dbc_match, ui);
                     }
                 } else {

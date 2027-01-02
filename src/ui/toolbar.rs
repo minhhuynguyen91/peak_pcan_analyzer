@@ -3,7 +3,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use super::theme::{self, AppColors};
-use super::PcanProFdApp;
+use super::{MeasurementMode, PcanProFdApp};
 use crate::replay::{feed_bus_stats, load_trace_file, ReplayFrame};
 use crate::session::SessionConfig;
 use crate::state::{ChannelProtocol, WorkerCommand};
@@ -274,8 +274,22 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
 
         // Measurement execution & quick TX
         theme::card(ui, "MEASUREMENT", dark_mode, |ui| {
-            let can_start =
-                !app.offline_mode && !is_running && (app.can1_enabled || app.can2_enabled);
+            ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
+                ui.selectable_value(&mut app.mode, MeasurementMode::Hardware, "Hardware")
+                    .on_hover_text("Connect to physical PCAN/PLIN hardware");
+                ui.selectable_value(&mut app.mode, MeasurementMode::Simulation, "Simulation")
+                    .on_hover_text("Run software-only deterministic CAN bus simulation");
+            });
+
+            ui.separator();
+
+            let has_enabled_channel = if app.is_simulation_mode() {
+                (app.can1_enabled && app.can1_protocol == ChannelProtocol::Can)
+                    || (app.can2_enabled && app.can2_protocol == ChannelProtocol::Can)
+            } else {
+                app.can1_enabled || app.can2_enabled
+            };
+            let can_start = !app.offline_mode && !is_running && has_enabled_channel;
 
             let start_btn =
                 egui::Button::new(RichText::new("▶ Start").strong().color(if can_start {
@@ -291,21 +305,27 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 .corner_radius(CornerRadius::same(5));
 
             if ui.add_enabled(can_start, start_btn).clicked() {
-                app.stats.set_error(None);
-                app.stats.reset_env_vars_on_restart();
-                let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
-                    can1_enabled: app.can1_enabled,
-                    can2_enabled: app.can2_enabled,
-                    can1_protocol: app.can1_protocol,
-                    can2_protocol: app.can2_protocol,
-                    lin1_bitrate: app.lin1_bitrate,
-                    lin2_bitrate: app.lin2_bitrate,
-                    can1_arb_bitrate: parse_can_arb_bitrate(&app.can1_bitrate),
-                    can1_data_bitrate: parse_can_data_bitrate(&app.can1_bitrate),
-                    can2_arb_bitrate: parse_can_arb_bitrate(&app.can2_bitrate),
-                    can2_data_bitrate: parse_can_data_bitrate(&app.can2_bitrate),
-                });
-                app.start_time = Some(Instant::now());
+                if app.is_simulation_mode() {
+                    if let Err(err) = app.start_simulation() {
+                        app.stats.set_error(Some(err));
+                    }
+                } else {
+                    app.stats.set_error(None);
+                    app.stats.reset_env_vars_on_restart();
+                    let _ = app.cmd_tx.send(WorkerCommand::StartMeasurement {
+                        can1_enabled: app.can1_enabled,
+                        can2_enabled: app.can2_enabled,
+                        can1_protocol: app.can1_protocol,
+                        can2_protocol: app.can2_protocol,
+                        lin1_bitrate: app.lin1_bitrate,
+                        lin2_bitrate: app.lin2_bitrate,
+                        can1_arb_bitrate: parse_can_arb_bitrate(&app.can1_bitrate),
+                        can1_data_bitrate: parse_can_data_bitrate(&app.can1_bitrate),
+                        can2_arb_bitrate: parse_can_arb_bitrate(&app.can2_bitrate),
+                        can2_data_bitrate: parse_can_data_bitrate(&app.can2_bitrate),
+                    });
+                    app.start_time = Some(Instant::now());
+                }
             }
 
             let stop_btn =
@@ -322,8 +342,23 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 .corner_radius(CornerRadius::same(5));
 
             if ui.add_enabled(is_running, stop_btn).clicked() {
-                let _ = app.cmd_tx.send(WorkerCommand::StopMeasurement);
-                app.start_time = None;
+                if app.is_simulation_mode() {
+                    app.stop_simulation();
+                } else {
+                    let _ = app.cmd_tx.send(WorkerCommand::StopMeasurement);
+                    app.start_time = None;
+                }
+            }
+
+            if ui
+                .add_enabled(
+                    !app.offline_mode,
+                    egui::Button::new("↺ Reset Counters").corner_radius(CornerRadius::same(5)),
+                )
+                .on_hover_text("Clear trace, TX/RX counters, and bus statistics")
+                .clicked()
+            {
+                app.reset_measurement_counters();
             }
 
             ui.separator();
@@ -342,7 +377,9 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 .on_hover_text("Transmit test frame 0x101 on Channel A")
                 .clicked()
             {
-                let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 1 });
+                if let Err(err) = app.send_quick_tx(1) {
+                    app.stats.set_error(Some(err));
+                }
             }
 
             let tx2_ready = !app.offline_mode
@@ -358,7 +395,9 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 .on_hover_text("Transmit test frame 0x102 on Channel B")
                 .clicked()
             {
-                let _ = app.cmd_tx.send(WorkerCommand::SendTestFrame { channel: 2 });
+                if let Err(err) = app.send_quick_tx(2) {
+                    app.stats.set_error(Some(err));
+                }
             }
 
             if app.offline_mode {
@@ -478,6 +517,18 @@ fn render_status_badge(app: &PcanProFdApp, ui: &mut egui::Ui, is_running: bool) 
             Color32::from_rgb(90, 170, 245),
             Color32::from_rgba_unmultiplied(90, 170, 245, 28),
         )
+    } else if app.is_simulation_mode() && is_running {
+        (
+            "SIM LIVE",
+            AppColors::START_GREEN,
+            Color32::from_rgba_unmultiplied(46, 160, 67, 32),
+        )
+    } else if app.is_simulation_mode() {
+        (
+            "SIM STANDBY",
+            Color32::from_rgb(230, 175, 70),
+            Color32::from_rgba_unmultiplied(230, 175, 70, 28),
+        )
     } else if is_running {
         (
             "LIVE",
@@ -568,11 +619,11 @@ fn protocol_label(protocol: ChannelProtocol) -> &'static str {
     }
 }
 
-fn parse_can_arb_bitrate(text: &str) -> u32 {
+pub(crate) fn parse_can_arb_bitrate(text: &str) -> u32 {
     parse_bitrate_segment(text.split('|').next().unwrap_or(text))
 }
 
-fn parse_can_data_bitrate(text: &str) -> u32 {
+pub(crate) fn parse_can_data_bitrate(text: &str) -> u32 {
     parse_bitrate_segment(text.split('|').nth(1).unwrap_or(text))
 }
 

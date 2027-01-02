@@ -22,6 +22,7 @@ pub(super) fn render_rules_table(
     store: &mut FaultStore,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
+    is_simulation: bool,
     dark_mode: bool,
 ) {
     let FaultPanelUiState { selected_rule, .. } = ui_state;
@@ -91,18 +92,22 @@ pub(super) fn render_rules_table(
 
                 // 0. Arm toggle (green/amber switch)
                 row.col(|ui| {
-                    let mut armed = rule.enabled;
+                    let armed = rule.enabled;
                     let label = if armed {
                         RichText::new("ARMED").small().strong().color(AMBER)
                     } else {
                         RichText::new("off").small().color(muted)
                     };
                     if ui
-                        .toggle_value(&mut armed, label)
+                        .add_enabled(!is_simulation, egui::Button::new(label).selected(armed))
                         .on_hover_text("Arm / disarm this fault rule")
-                        .changed()
+                        .on_disabled_hover_text(
+                            "Fault injection is not available in simulation yet",
+                        )
+                        .clicked()
+                        && !is_simulation
                     {
-                        if armed {
+                        if !armed {
                             rule.arm();
                         } else {
                             rule.disarm();
@@ -117,7 +122,11 @@ pub(super) fn render_rules_table(
                             .monospace()
                             .color(AppColors::text_primary(dark_mode)),
                     )
-                    .on_hover_text(format!("{} · {}", rule.name, rule.kind.describe()));
+                    .on_hover_text(format!(
+                        "{} · {}",
+                        rule.name,
+                        rule.kind.describe()
+                    ));
                 });
 
                 // 2. Fault description
@@ -153,9 +162,13 @@ pub(super) fn render_rules_table(
                 row.col(|ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .small_button("▶")
+                            .add_enabled(!is_simulation, egui::Button::new("▶").small())
                             .on_hover_text("Trigger Now: transmit one faulted copy immediately")
+                            .on_disabled_hover_text(
+                                "Fault injection is not available in simulation yet",
+                            )
                             .clicked()
+                            && !is_simulation
                         {
                             actions.push((rule_id, RuleAction::TriggerNow));
                         }
@@ -166,11 +179,7 @@ pub(super) fn render_rules_table(
                         {
                             actions.push((rule_id, RuleAction::Duplicate));
                         }
-                        if ui
-                            .small_button("🗑")
-                            .on_hover_text("Delete rule")
-                            .clicked()
-                        {
+                        if ui.small_button("🗑").on_hover_text("Delete rule").clicked() {
                             actions.push((rule_id, RuleAction::Delete));
                         }
                     });
@@ -189,7 +198,7 @@ pub(super) fn render_rules_table(
     for (rule_id, action) in actions {
         match action {
             RuleAction::TriggerNow => {
-                super::trigger_rule_now(rule_id, targets, cmd_tx, stats, store)
+                super::trigger_rule_now(rule_id, targets, cmd_tx, stats, store, is_simulation)
             }
             RuleAction::Duplicate => {
                 if let Some(cloned) = store.find(rule_id).cloned() {
@@ -318,5 +327,3 @@ pub(super) fn render_preview_strip(
     }
     ui.add_space(6.0);
 }
-
-

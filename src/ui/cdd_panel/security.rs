@@ -4,11 +4,7 @@
 //! thread so the egui UI thread is never blocked.
 
 use std::path::PathBuf;
-use std::sync::{
-    atomic::AtomicBool,
-    mpsc as std_mpsc,
-    Arc, Mutex,
-};
+use std::sync::{atomic::AtomicBool, mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::isotp::{receive_uds_payload, send_uds_payload};
 use crate::script_engine::ScriptController;
 use crate::state::{
-    decode_uds_summary, SharedStats, SecurityProviderType, UdsLogEntry, WorkerCommand,
+    decode_uds_summary, SecurityProviderType, SharedStats, UdsLogEntry, WorkerCommand,
 };
 use crate::uds_security::{
     perform_security_access, PythonProvider, SecurityAccessOutcome, SecurityError, SeedKeyProvider,
@@ -305,15 +301,7 @@ fn run_security_access(
 
     let mut recv = |timeout: Duration| -> Result<Vec<u8>, SecurityError> {
         let result = receive_uds_payload(
-            &cmd_tx,
-            &stats,
-            &cancel,
-            channel,
-            is_fd,
-            tx_id,
-            rx_id,
-            &msg_rx,
-            timeout,
+            &cmd_tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &msg_rx, timeout,
         );
         if let Ok(ref pdu) = result {
             if let Ok(mut diagnostics) = stats.diagnostics.lock() {
@@ -349,13 +337,17 @@ fn run_security_access(
                     format!("Already unlocked — all-zero seed ({} B)", seed.len())
                 }
                 Ok(SecurityAccessOutcome::Unlocked { seed, key }) => {
-                    let seed_hex: String =
-                        seed.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
-                    let key_hex: String =
-                        key.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
-                    format!(
-                        "Unlocked — seed [{seed_hex}], key [{key_hex}]"
-                    )
+                    let seed_hex: String = seed
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let key_hex: String = key
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("Unlocked — seed [{seed_hex}], key [{key_hex}]")
                 }
                 Err(error) => format!("Failed: {error}"),
             };

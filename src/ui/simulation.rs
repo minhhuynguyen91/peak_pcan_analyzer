@@ -1,0 +1,476 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::filter::TraceFrame;
+use crate::sim::bus::{AcceptedFrame, ParticipantId, SimFrame};
+use crate::sim::service::{MonitorHandle, ParticipantHandle, SimServiceError, SimulationService};
+use crate::state::{ChannelProtocol, SharedStats};
+
+use super::toolbar::{parse_can_arb_bitrate, parse_can_data_bitrate};
+
+const GUI_ENDPOINT_CAPACITY: usize = 4096;
+const MONITOR_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Configuration snapshot used to start a [`GuiSimulationSession`].
+#[derive(Clone, Debug)]
+pub struct GuiSimulationConfig<'a> {
+    pub can1_enabled: bool,
+    pub can2_enabled: bool,
+    pub can1_protocol: ChannelProtocol,
+    pub can2_protocol: ChannelProtocol,
+    pub can1_bitrate: &'a str,
+    pub can2_bitrate: &'a str,
+}
+
+/// Owns the active GUI-driven [`SimulationService`] session, dedicated GUI TX
+/// participant, bus monitor handle, and background monitor pump thread.
+pub struct GuiSimulationSession {
+    service: SimulationService,
+    tx: ParticipantHandle,
+    monitor: MonitorHandle,
+    pump_stop: Arc<AtomicBool>,
+    pump_thread: Option<JoinHandle<()>>,
+    stats: Arc<SharedStats>,
+    can1_can_enabled: bool,
+    can2_can_enabled: bool,
+    stopped: bool,
+}
+
+impl GuiSimulationSession {
+    /// Starts a new simulation session, registers the GUI TX participant and
+    /// monitor, resets counters/bus_stats, and spawns the monitor pump thread.
+    pub fn start(config: GuiSimulationConfig<'_>, stats: Arc<SharedStats>) -> Result<Self, String> {
+        let can1_can_enabled = config.can1_enabled && config.can1_protocol == ChannelProtocol::Can;
+        let can2_can_enabled = config.can2_enabled && config.can2_protocol == ChannelProtocol::Can;
+
+        let service = SimulationService::new();
+        service
+            .start(config.can1_enabled, config.can2_enabled)
+            .map_err(|err| format!("Failed to start simulation service: {err}"))?;
+
+        let tx = match service.register_participant(GUI_ENDPOINT_CAPACITY) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = service.stop();
+                return Err(format!("Failed to register GUI TX participant: {err}"));
+            }
+        };
+
+        let monitor = match service.register_monitor(GUI_ENDPOINT_CAPACITY) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = tx.close();
+                let _ = service.stop();
+                return Err(format!("Failed to register simulation monitor: {err}"));
+            }
+        };
+
+        // Mirror hardware start setup without emitting WorkerCommand::StartMeasurement.
+        stats.reset_counters();
+        if let Ok(mut bus_stats) = stats.bus_stats.lock() {
+            bus_stats.reset_all();
+            if can1_can_enabled {
+                if let Some(ch) = bus_stats.channel_mut(0) {
+                    ch.set_bitrates(
+                        parse_can_arb_bitrate(config.can1_bitrate),
+                        parse_can_data_bitrate(config.can1_bitrate),
+                    );
+                }
+            }
+            if can2_can_enabled {
+                if let Some(ch) = bus_stats.channel_mut(1) {
+                    ch.set_bitrates(
+                        parse_can_arb_bitrate(config.can2_bitrate),
+                        parse_can_data_bitrate(config.can2_bitrate),
+                    );
+                }
+            }
+        }
+        stats.reset_env_vars_on_restart();
+        stats.set_error(None);
+        stats.is_running.store(true, Ordering::Relaxed);
+
+        let pump_stop = Arc::new(AtomicBool::new(false));
+        let pump_monitor = monitor.clone();
+        let pump_stats = Arc::clone(&stats);
+        let pump_stop_flag = Arc::clone(&pump_stop);
+        let tx_participant_id = tx.id();
+
+        let pump_thread = match thread::Builder::new()
+            .name("sim-gui-monitor-pump".to_string())
+            .spawn(move || {
+                run_monitor_pump(pump_monitor, pump_stats, pump_stop_flag, tx_participant_id);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stats.is_running.store(false, Ordering::Relaxed);
+                let _ = monitor.close();
+                let _ = tx.close();
+                let _ = service.stop();
+                return Err(format!("Failed to spawn simulation monitor pump: {err}"));
+            }
+        };
+
+        Ok(Self {
+            service,
+            tx,
+            monitor,
+            pump_stop,
+            pump_thread: Some(pump_thread),
+            stats,
+            can1_can_enabled,
+            can2_can_enabled,
+            stopped: false,
+        })
+    }
+
+    /// Transmits a Quick TX test frame on the requested CAN channel using the
+    /// same frame format as hardware `SendTestFrame`.
+    pub fn send_quick_tx(&self, channel: u8) -> Result<(), String> {
+        let can_active = match channel {
+            1 => self.can1_can_enabled,
+            2 => self.can2_can_enabled,
+            other => {
+                return Err(format!(
+                    "Quick TX failed: invalid CAN channel {other} (expected 1 or 2)."
+                ));
+            }
+        };
+        if !can_active {
+            return Err(format!(
+                "Quick TX failed: Channel {channel} is disabled or not configured for CAN."
+            ));
+        }
+
+        let id = if channel == 1 { 0x101 } else { 0x102 };
+        let payload = vec![channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+        let frame = SimFrame::new(channel, id, false, true, true, payload);
+        self.tx
+            .send(frame)
+            .map_err(|err| format!("Simulation Quick TX failed on Channel {channel}: {err}"))
+    }
+
+    /// Stops the simulation service, joins the monitor pump thread, and closes
+    /// all GUI handles. Idempotent.
+    pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.stats.is_running.store(false, Ordering::Relaxed);
+        self.pump_stop.store(true, Ordering::Relaxed);
+        let _ = self.service.stop();
+        if let Some(handle) = self.pump_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = self.tx.close();
+        let _ = self.monitor.close();
+        if let Ok(mut start) = self.stats.measurement_start.lock() {
+            *start = None;
+        }
+    }
+}
+
+impl Drop for GuiSimulationSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_monitor_pump(
+    monitor: MonitorHandle,
+    stats: Arc<SharedStats>,
+    pump_stop: Arc<AtomicBool>,
+    tx_participant_id: ParticipantId,
+) {
+    while !pump_stop.load(Ordering::Relaxed) {
+        match monitor.receive_timeout(Some(MONITOR_POLL_TIMEOUT)) {
+            Ok(Some(accepted)) => {
+                record_accepted_frame(&stats, tx_participant_id, accepted);
+            }
+            Ok(None) => continue,
+            Err(
+                SimServiceError::EndpointClosed
+                | SimServiceError::NoActiveSession
+                | SimServiceError::StaleSession { .. }
+                | SimServiceError::WorkerUnavailable,
+            ) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn record_accepted_frame(
+    stats: &SharedStats,
+    tx_participant_id: ParticipantId,
+    accepted: AcceptedFrame,
+) {
+    let elapsed_sec = stats.elapsed_sec();
+    let is_rx = accepted.sender != tx_participant_id;
+    let channel = accepted.frame.channel;
+    let id = accepted.frame.id;
+    let is_extended = accepted.frame.is_extended;
+    let is_fd = accepted.frame.is_fd;
+    let brs = accepted.frame.brs;
+    let payload_len = accepted.frame.data.len();
+
+    match (channel, is_rx) {
+        (1, true) => {
+            stats.can1_rx.fetch_add(1, Ordering::Relaxed);
+        }
+        (1, false) => {
+            stats.can1_tx.fetch_add(1, Ordering::Relaxed);
+        }
+        (2, true) => {
+            stats.can2_rx.fetch_add(1, Ordering::Relaxed);
+        }
+        (2, false) => {
+            stats.can2_tx.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+
+    stats.push_trace(TraceFrame::new_can_frame(
+        elapsed_sec,
+        channel,
+        id,
+        is_extended,
+        is_fd,
+        is_rx,
+        accepted.frame.data,
+    ));
+
+    let timestamp_us = (elapsed_sec * 1_000_000.0) as u64;
+    if let Ok(mut bus_stats) = stats.bus_stats.lock() {
+        if let Some(ch) = bus_stats.channel_mut((channel as usize).saturating_sub(1)) {
+            ch.record_frame(
+                id,
+                is_extended,
+                is_fd,
+                brs,
+                payload_len,
+                timestamp_us,
+                false,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::script_engine::ScriptController;
+    use crate::tx_generator::fault::{FaultKind, FaultRule, FaultStore, InjectionDuration};
+    use crate::ui::fault_panel::{trigger_rule_now, FaultTargetOption, TargetSource};
+    use crate::ui::{MeasurementMode, PcanProFdApp};
+
+    fn make_sim_app() -> (
+        PcanProFdApp,
+        mpsc::UnboundedReceiver<crate::state::WorkerCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(SharedStats::default());
+        let scripts = Arc::new(Mutex::new(ScriptController::default()));
+        let mut app = PcanProFdApp::new(cmd_tx, stats, scripts);
+        app.mode = MeasurementMode::Simulation;
+        (app, cmd_rx)
+    }
+
+    fn wait_for_trace_count(stats: &SharedStats, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if stats.trace_frames.lock().unwrap().len() >= expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for {expected} trace frames (got {})",
+            stats.trace_frames.lock().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn simulation_start_quick_tx_updates_trace_counters_and_bus_stats_without_worker_commands() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        app.start_simulation().unwrap();
+        assert!(app.stats.is_running.load(Ordering::Relaxed));
+
+        app.send_quick_tx(1).unwrap();
+        app.send_quick_tx(2).unwrap();
+
+        wait_for_trace_count(&app.stats, 2);
+
+        let frames: Vec<TraceFrame> = app
+            .stats
+            .trace_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].channel, 1);
+        assert_eq!(frames[0].id, 0x101);
+        assert!(!frames[0].is_rx);
+        assert!(frames[0].is_fd);
+        assert_eq!(
+            frames[0].data,
+            vec![1, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00]
+        );
+
+        assert_eq!(frames[1].channel, 2);
+        assert_eq!(frames[1].id, 0x102);
+        assert!(!frames[1].is_rx);
+        assert!(frames[1].is_fd);
+        assert_eq!(
+            frames[1].data,
+            vec![2, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00]
+        );
+
+        assert_eq!(app.stats.can1_tx.load(Ordering::Relaxed), 1);
+        assert_eq!(app.stats.can2_tx.load(Ordering::Relaxed), 1);
+        assert_eq!(app.stats.can1_rx.load(Ordering::Relaxed), 0);
+        assert_eq!(app.stats.can2_rx.load(Ordering::Relaxed), 0);
+
+        let bs = app.stats.bus_stats.lock().unwrap();
+        assert_eq!(bs.channel(0).unwrap().total_frames, 1);
+        assert_eq!(bs.channel(1).unwrap().total_frames, 1);
+        drop(bs);
+
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "simulation start and quick TX must never emit WorkerCommands"
+        );
+
+        app.stop_simulation();
+        assert!(!app.stats.is_running.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn quick_tx_rejects_disabled_or_lin_channels() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        app.can2_enabled = false;
+        app.can1_protocol = ChannelProtocol::Lin;
+        app.start_simulation().unwrap();
+
+        let err1 = app.send_quick_tx(1).unwrap_err();
+        assert!(err1.contains("disabled or not configured for CAN"));
+        let err2 = app.send_quick_tx(2).unwrap_err();
+        assert!(err2.contains("disabled or not configured for CAN"));
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.stop_simulation();
+    }
+
+    #[test]
+    fn reset_counters_clears_trace_counters_and_bus_stats_mid_session() {
+        let (mut app, _cmd_rx) = make_sim_app();
+        app.start_simulation().unwrap();
+        app.send_quick_tx(1).unwrap();
+        wait_for_trace_count(&app.stats, 1);
+
+        app.reset_measurement_counters();
+
+        assert!(app.stats.is_running.load(Ordering::Relaxed));
+        assert!(app.stats.trace_frames.lock().unwrap().is_empty());
+        assert_eq!(app.stats.can1_tx.load(Ordering::Relaxed), 0);
+        assert_eq!(app.stats.can2_tx.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            app.stats
+                .bus_stats
+                .lock()
+                .unwrap()
+                .channel(0)
+                .unwrap()
+                .total_frames,
+            0
+        );
+
+        // Session remains active and continues recording new frames after reset.
+        app.send_quick_tx(2).unwrap();
+        wait_for_trace_count(&app.stats, 1);
+        assert_eq!(app.stats.can2_tx.load(Ordering::Relaxed), 1);
+
+        app.stop_simulation();
+    }
+
+    #[test]
+    fn stop_and_restart_produces_clean_session_with_no_stale_traffic() {
+        let (mut app, _cmd_rx) = make_sim_app();
+        app.start_simulation().unwrap();
+        app.send_quick_tx(1).unwrap();
+        wait_for_trace_count(&app.stats, 1);
+
+        app.stop_simulation();
+        assert!(!app.stats.is_running.load(Ordering::Relaxed));
+        assert!(app.sim_session.is_none());
+
+        app.start_simulation().unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            app.stats.trace_frames.lock().unwrap().is_empty(),
+            "restarted session must not contain stale frames from previous run"
+        );
+        assert_eq!(app.stats.can1_tx.load(Ordering::Relaxed), 0);
+
+        app.send_quick_tx(2).unwrap();
+        wait_for_trace_count(&app.stats, 1);
+        let frames = app.stats.trace_frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.iter().next().unwrap().channel, 2);
+        drop(frames);
+
+        app.stop_simulation();
+    }
+
+    #[test]
+    fn simulation_gating_guards_prevent_worker_commands() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+
+        // Fault Trigger Now guard
+        let target = FaultTargetOption {
+            source: TargetSource::TxGenerator { tx_index: 0 },
+            channel: 1,
+            can_id: 0x123,
+            is_extended: false,
+            is_fd: false,
+            dlc: 8,
+            message_name: "Test".to_string(),
+            label: "Ch A · 0x123".to_string(),
+            sample_payload: vec![0; 8],
+            detected_crc_byte: None,
+            detected_counter: None,
+            byte_signals: Vec::new(),
+            cycle_time_ms: Some(100),
+        };
+        let mut store = FaultStore::default();
+        store.rules.push(FaultRule::new(
+            1,
+            "Test".to_string(),
+            1,
+            0x123,
+            false,
+            FaultKind::DropFrame,
+            InjectionDuration::Continuous,
+        ));
+        trigger_rule_now(1, &[target], &app.cmd_tx, &app.stats, &mut store, true);
+
+        // LIN scheduler tick guard
+        app.lin_scheduler.running = true;
+        app.tick_lin_scheduler(&eframe::egui::Context::default());
+        assert!(app.stats.trace_frames.lock().unwrap().is_empty());
+
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "gated actions in simulation must not emit WorkerCommands"
+        );
+    }
+}

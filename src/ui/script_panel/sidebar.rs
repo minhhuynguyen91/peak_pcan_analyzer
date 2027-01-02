@@ -9,6 +9,7 @@ pub(super) fn render_script_list(
     script: &mut ScriptController,
     dark_mode: bool,
     hw_running: bool,
+    is_simulation: bool,
     ctx: &egui::Context,
 ) {
     egui::SidePanel::left("script_list_panel")
@@ -43,8 +44,18 @@ pub(super) fn render_script_list(
                         ui.horizontal(|ui| {
                             render_status_badge(ui, &status, is_running, dark_mode);
                             let mut en = enabled;
-                            let cb = ui.add_enabled(!hw_running, egui::Checkbox::new(&mut en, ""));
-                            if cb.changed() {
+                            let disabled_tip = if is_simulation {
+                                "Scripts are not available in simulation yet"
+                            } else {
+                                "Stop measurement before changing script enable state"
+                            };
+                            let cb = ui
+                                .add_enabled(
+                                    !hw_running && !is_simulation,
+                                    egui::Checkbox::new(&mut en, ""),
+                                )
+                                .on_disabled_hover_text(disabled_tip);
+                            if cb.changed() && !is_simulation {
                                 script.scripts[idx].enabled.store(en, Ordering::Relaxed);
                             }
                             let resp = ui.selectable_label(is_selected, &name);

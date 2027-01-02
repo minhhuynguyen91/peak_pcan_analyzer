@@ -27,11 +27,15 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.horizontal(|ui| {
-                // 1. Left-aligned: Measurement Status pill
-                let (status_label, status_color) = if is_running {
-                    ("Running", AppColors::pass_green(dark_mode))
-                } else if app.offline_mode {
+                // 1. Left-aligned: Measurement Status pill + Mode badge
+                let (status_label, status_color) = if app.offline_mode {
                     ("Offline Log", AppColors::rx_badge(dark_mode))
+                } else if app.is_simulation_mode() && is_running {
+                    ("Sim Running", AppColors::pass_green(dark_mode))
+                } else if app.is_simulation_mode() {
+                    ("Sim Stopped", Color32::from_rgb(230, 175, 70))
+                } else if is_running {
+                    ("Running", AppColors::pass_green(dark_mode))
                 } else {
                     ("Stopped", AppColors::stop_coral(dark_mode))
                 };
@@ -43,7 +47,10 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
                 );
                 egui::Frame::new()
                     .fill(pill_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, status_color.linear_multiply(0.5)))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        status_color.linear_multiply(0.5),
+                    ))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(8, 2))
                     .show(ui, |ui| {
@@ -98,53 +105,53 @@ pub fn render_statusbar(app: &PcanProFdApp, ctx: &egui::Context, is_running: boo
                     app.stats.can2_tx.load(Ordering::Relaxed),
                 );
 
-            // 3. Right-aligned: Elapsed Timer & Disk Streaming Status
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(t0) = app.start_time {
-                    ui.label(
-                        RichText::new(format!("⏱ {}", format_dhms(t0.elapsed())))
-                            .monospace()
-                            .strong()
-                            .color(AppColors::text_primary(dark_mode)),
-                    );
-                    ui.separator();
-                }
-
-                if app.stats.is_streaming_to_disk.load(Ordering::Relaxed) {
-                    let bytes = app.stats.stream_bytes_written.load(Ordering::Relaxed);
-                    let dropped = app.stats.stream_dropped_frames.load(Ordering::Relaxed);
-                    let file_name = app
-                        .stats
-                        .stream_file_path
-                        .lock()
-                        .ok()
-                        .and_then(|p| {
-                            p.as_ref()
-                                .and_then(|path| path.file_name())
-                                .map(|n| n.to_string_lossy().into_owned())
-                        })
-                        .unwrap_or_else(|| "capture.blf".to_string());
-
-                    let size_mb = bytes as f64 / (1024.0 * 1024.0);
-
-                    if dropped > 0 {
+                // 3. Right-aligned: Elapsed Timer & Disk Streaming Status
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(t0) = app.start_time {
                         ui.label(
-                            RichText::new(format!("⚠ Dropped: {dropped}"))
-                                .color(Color32::YELLOW)
+                            RichText::new(format!("⏱ {}", format_dhms(t0.elapsed())))
                                 .monospace()
-                                .strong(),
+                                .strong()
+                                .color(AppColors::text_primary(dark_mode)),
                         );
+                        ui.separator();
                     }
 
-                    ui.label(
-                        RichText::new(format!("⏺ {file_name} ({size_mb:.2} MB)"))
-                            .color(Color32::LIGHT_RED)
-                            .monospace(),
-                    );
-                }
+                    if app.stats.is_streaming_to_disk.load(Ordering::Relaxed) {
+                        let bytes = app.stats.stream_bytes_written.load(Ordering::Relaxed);
+                        let dropped = app.stats.stream_dropped_frames.load(Ordering::Relaxed);
+                        let file_name = app
+                            .stats
+                            .stream_file_path
+                            .lock()
+                            .ok()
+                            .and_then(|p| {
+                                p.as_ref()
+                                    .and_then(|path| path.file_name())
+                                    .map(|n| n.to_string_lossy().into_owned())
+                            })
+                            .unwrap_or_else(|| "capture.blf".to_string());
+
+                        let size_mb = bytes as f64 / (1024.0 * 1024.0);
+
+                        if dropped > 0 {
+                            ui.label(
+                                RichText::new(format!("⚠ Dropped: {dropped}"))
+                                    .color(Color32::YELLOW)
+                                    .monospace()
+                                    .strong(),
+                            );
+                        }
+
+                        ui.label(
+                            RichText::new(format!("⏺ {file_name} ({size_mb:.2} MB)"))
+                                .color(Color32::LIGHT_RED)
+                                .monospace(),
+                        );
+                    }
+                });
             });
         });
-    });
 }
 
 fn render_channel_stats(

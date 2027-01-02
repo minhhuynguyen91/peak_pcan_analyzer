@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use eframe::egui::{self, RichText};
 
 use super::table::collect_channel_frames;
-use crate::dbc::DbcDatabase;
 use crate::arxml::ArxmlDatabase;
+use crate::dbc::DbcDatabase;
 use crate::export::{export_trace_frames, ExportFormat};
 use crate::filter::{AnalysisFilter, TraceDisplayMode, TraceFrame};
 use crate::state::ChannelProtocol;
@@ -333,7 +333,11 @@ fn load_can_db_with_dialog(
     let mut dbc_errors = Vec::new();
     let mut arxml_errors = Vec::new();
     for path in paths {
-        match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+        {
             Some(ext) if ext == "dbc" => {
                 if let Err(error) = dbc.add_from_path(&path) {
                     dbc_errors.push(format!("{}: {error}", path.display()));
@@ -352,12 +356,18 @@ fn load_can_db_with_dialog(
     *dbc_error = if dbc_errors.is_empty() {
         None
     } else {
-        Some(format!("CAN {channel} DBC load errors:\n{}", dbc_errors.join("\n")))
+        Some(format!(
+            "CAN {channel} DBC load errors:\n{}",
+            dbc_errors.join("\n")
+        ))
     };
     *arxml_error = if arxml_errors.is_empty() {
         None
     } else {
-        Some(format!("CAN {channel} ARXML load errors:\n{}", arxml_errors.join("\n")))
+        Some(format!(
+            "CAN {channel} ARXML load errors:\n{}",
+            arxml_errors.join("\n")
+        ))
     };
 
     let merged_cycle_times = dbc.cycle_times_ms.clone();

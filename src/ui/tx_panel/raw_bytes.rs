@@ -1,7 +1,12 @@
-use eframe::egui::{self, RichText};
 use crate::tx_generator::TxMessageEntry;
+use eframe::egui::{self, RichText};
 
-pub(super) fn render_raw_byte_cells(channel: u8, row_idx: usize, entry: &mut TxMessageEntry, ui: &mut egui::Ui) {
+pub(super) fn render_raw_byte_cells(
+    channel: u8,
+    row_idx: usize,
+    entry: &mut TxMessageEntry,
+    ui: &mut egui::Ui,
+) {
     let byte_count = entry.max_data_len();
     if byte_count == 0 {
         ui.label("DLC is 0 — no payload bytes.");
@@ -50,8 +55,11 @@ pub(super) fn render_raw_byte_cells(channel: u8, row_idx: usize, entry: &mut TxM
                             );
 
                             if resp.changed() {
-                                let filtered: String =
-                                    buf.chars().filter(|c| c.is_ascii_hexdigit()).take(2).collect();
+                                let filtered: String = buf
+                                    .chars()
+                                    .filter(|c| c.is_ascii_hexdigit())
+                                    .take(2)
+                                    .collect();
                                 buf = filtered.to_uppercase();
                                 if let Ok(val) = u8::from_str_radix(&buf, 16) {
                                     if entry.data.len() <= byte_idx {

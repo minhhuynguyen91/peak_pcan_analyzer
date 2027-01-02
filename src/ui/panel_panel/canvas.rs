@@ -16,6 +16,7 @@ pub(super) fn render_panel_canvas(
     dbc_a: &DbcDatabase,
     dbc_b: &DbcDatabase,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    is_simulation: bool,
     dark_mode: bool,
     design_mode: bool,
     transient: &mut PanelEditorTransientState,
@@ -925,6 +926,10 @@ pub(super) fn render_panel_canvas(
 
         if !pending_writes.is_empty() {
             for (binding, val) in pending_writes.drain(..) {
+                if is_simulation && matches!(binding, DataBinding::DbcSignal { .. }) {
+                    transient.set_editor_message("Panel CAN TX is not available in simulation yet");
+                    continue;
+                }
                 let changed =
                     runtime.write_binding_value(&binding, val, &mut *env_vars, &dbc_pairs, cmd_tx);
                 if changed {

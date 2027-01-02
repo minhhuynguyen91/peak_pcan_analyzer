@@ -1,7 +1,7 @@
-use eframe::egui::{self, RichText};
-use crate::lin_generator::LinMessageEntry;
 use crate::ldf::LdfFrame;
+use crate::lin_generator::LinMessageEntry;
 use crate::ui::theme::AppColors;
+use eframe::egui::{self, RichText};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinBottomTab {
@@ -37,9 +37,12 @@ pub(super) fn render_bottom_inspector(
             ui.selectable_value(&mut active_tab, LinBottomTab::RawData, "Raw Data");
             ui.separator();
             ui.label(
-                RichText::new(format!("LIN {channel} • 0x{:02X} ({})", entry.frame_id, frame.name))
-                    .strong()
-                    .color(AppColors::DBC_NAME),
+                RichText::new(format!(
+                    "LIN {channel} • 0x{:02X} ({})",
+                    entry.frame_id, frame.name
+                ))
+                .strong()
+                .color(AppColors::DBC_NAME),
             );
         } else {
             ui.selectable_value(&mut active_tab, LinBottomTab::RawData, "Raw Data");
@@ -67,7 +70,7 @@ pub(super) fn render_bottom_inspector(
     ui.separator();
 
     match active_tab {
-                LinBottomTab::Signals => {
+        LinBottomTab::Signals => {
             if let Some(frame) = ldf_frame {
                 super::ldf_signals::render_ldf_signals_table(channel, row_idx, entry, frame, ui);
             }

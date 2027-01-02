@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::state::{DtcRecord, DiagnosticsState, SharedStats, WorkerCommand};
+use crate::state::{DiagnosticsState, DtcRecord, SharedStats, WorkerCommand};
 use crate::uds_dtc::dtc_raw_bytes;
 use crate::ui::theme::AppColors;
 
@@ -12,16 +12,27 @@ const STATUS_MASK_ALL: u8 = 0xFF;
 const STATUS_MASK_CONFIRMED_ACTIVE: u8 = 0x09;
 const STATUS_MASK_PENDING: u8 = 0x04;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_dtc_view(
     diag: &mut DiagnosticsState,
     is_running: bool,
     can_send: bool,
+    is_simulation: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     stats: &SharedStats,
 ) {
-    render_dtc_toolbar(diag, is_running, can_send, cmd_tx, ctx, ui, stats);
+    render_dtc_toolbar(
+        diag,
+        is_running,
+        can_send,
+        is_simulation,
+        cmd_tx,
+        ctx,
+        ui,
+        stats,
+    );
     ui.add_space(8.0);
 
     let new_selection = render_dtc_table(diag, ui);
@@ -31,25 +42,37 @@ pub(super) fn render_dtc_view(
 
     ui.add_space(8.0);
     if let Some(selected_raw) = diag.dtc_state.selected_dtc {
-        if let Some(rec) = diag.dtc_state.dtcs.iter().find(|r| r.raw_code == selected_raw).cloned()
+        if let Some(rec) = diag
+            .dtc_state
+            .dtcs
+            .iter()
+            .find(|r| r.raw_code == selected_raw)
+            .cloned()
         {
-            render_dtc_detail(diag, cmd_tx, rec, ui);
+            render_dtc_detail(diag, is_running && can_send, is_simulation, cmd_tx, rec, ui);
         }
     }
 
     handle_auto_refresh(diag, is_running, can_send, cmd_tx, ctx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dtc_toolbar(
     diag: &mut DiagnosticsState,
     is_running: bool,
     can_send: bool,
+    is_simulation: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     stats: &SharedStats,
 ) {
-    let read_enabled = is_running && can_send;
+    let read_enabled = !is_simulation && is_running && can_send;
+    let disabled_tip = if is_simulation {
+        "Diagnostics is not available in simulation yet"
+    } else {
+        "Start CAN measurement on the main toolbar first"
+    };
 
     ui.group(|ui| {
         // Ensure the group shrinks/expands cleanly with the parent container
@@ -65,7 +88,9 @@ fn render_dtc_toolbar(
                     read_enabled,
                     egui::Button::new(RichText::new("Read DTCs (19 02)").strong()),
                 )
+                .on_disabled_hover_text(disabled_tip)
                 .clicked()
+                && read_enabled
             {
                 let mask = diag.dtc_state.filter_mask;
                 send_uds_request(diag, cmd_tx, vec![0x19, 0x02, mask], 0x19);
@@ -75,7 +100,11 @@ fn render_dtc_toolbar(
             egui::ComboBox::from_id_salt("dtc_status_mask_combo")
                 .selected_text(format!("0x{:02X}", diag.dtc_state.filter_mask))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut diag.dtc_state.filter_mask, STATUS_MASK_ALL, "All (0xFF)");
+                    ui.selectable_value(
+                        &mut diag.dtc_state.filter_mask,
+                        STATUS_MASK_ALL,
+                        "All (0xFF)",
+                    );
                     ui.selectable_value(
                         &mut diag.dtc_state.filter_mask,
                         STATUS_MASK_CONFIRMED_ACTIVE,
@@ -90,14 +119,21 @@ fn render_dtc_toolbar(
 
             if ui
                 .add_enabled(read_enabled, egui::Button::new("Read Supported (19 0A)"))
+                .on_disabled_hover_text(disabled_tip)
                 .clicked()
+                && read_enabled
             {
                 send_uds_request(diag, cmd_tx, vec![0x19, 0x0A, 0xFF], 0x19);
             }
 
             if ui
-                .add_enabled(read_enabled, egui::Button::new("Clear All DTCs (14 FF FF FF)"))
+                .add_enabled(
+                    read_enabled,
+                    egui::Button::new("Clear All DTCs (14 FF FF FF)"),
+                )
+                .on_disabled_hover_text(disabled_tip)
                 .clicked()
+                && read_enabled
             {
                 diag.dtc_state.show_clear_confirm = true;
             }
@@ -107,24 +143,36 @@ fn render_dtc_toolbar(
 
         // Row 2: Auto-Refresh & Cyclic Read on a new line (also wraps if narrow)
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut diag.dtc_state.auto_refresh, "Auto-Refresh (1 s)");
-            ui.add_space(8.0);
-            ui.checkbox(&mut diag.dtc_state.dtc_cyclic.enabled, "Cyclic Read (19 02)");
             ui.add_enabled(
-                diag.dtc_state.dtc_cyclic.enabled,
+                !is_simulation,
+                egui::Checkbox::new(&mut diag.dtc_state.auto_refresh, "Auto-Refresh (1 s)"),
+            )
+            .on_disabled_hover_text("Diagnostics is not available in simulation yet");
+            ui.add_space(8.0);
+            ui.add_enabled(
+                !is_simulation,
+                egui::Checkbox::new(
+                    &mut diag.dtc_state.dtc_cyclic.enabled,
+                    "Cyclic Read (19 02)",
+                ),
+            )
+            .on_disabled_hover_text("Diagnostics is not available in simulation yet");
+            ui.add_enabled(
+                !is_simulation && diag.dtc_state.dtc_cyclic.enabled,
                 egui::DragValue::new(&mut diag.dtc_state.dtc_cyclic.interval_ms)
                     .range(100..=60_000)
                     .speed(100)
                     .suffix(" ms"),
             )
-            .on_hover_text("Periodically send Read DTCs over the active channel's ISO-TP transport.");
+            .on_hover_text(
+                "Periodically send Read DTCs over the active channel's ISO-TP transport.",
+            );
         });
 
         render_clear_confirm_dialog(diag, cmd_tx, ctx);
         render_export_button(diag, stats, ui);
     });
 }
-
 
 fn render_clear_confirm_dialog(
     diag: &mut DiagnosticsState,
@@ -327,14 +375,22 @@ fn row_tint(rec: &DtcRecord) -> Option<Color32> {
 fn render_state_badges(rec: &DtcRecord, ui: &mut egui::Ui) {
     let mut any = false;
     let badges: &[(&str, bool, Color32)] = &[
-        ("CONFIRMED", rec.status.confirmed_dtc(), AppColors::PASS_GREEN),
+        (
+            "CONFIRMED",
+            rec.status.confirmed_dtc(),
+            AppColors::PASS_GREEN,
+        ),
         (
             "ACTIVE",
             rec.status.test_failed_this_operation_cycle(),
             Color32::from_rgb(255, 140, 60),
         ),
         ("PENDING", rec.status.pending_dtc(), AppColors::TX_BADGE),
-        ("MIL", rec.status.warning_indicator_requested(), Color32::from_rgb(255, 60, 60)),
+        (
+            "MIL",
+            rec.status.warning_indicator_requested(),
+            Color32::from_rgb(255, 60, 60),
+        ),
     ];
     for (label, active, color) in badges {
         if *active {
@@ -367,6 +423,8 @@ fn ftb_hint(rec: &DtcRecord) -> Option<String> {
 
 fn render_dtc_detail(
     diag: &mut DiagnosticsState,
+    can_send: bool,
+    is_simulation: bool,
     cmd_tx: &UnboundedSender<WorkerCommand>,
     rec: DtcRecord,
     ui: &mut egui::Ui,
@@ -386,9 +444,7 @@ fn render_dtc_detail(
                         .iter()
                         .find(|service| {
                             let bytes = crate::state::parse_hex_bytes(&service.request_hex);
-                            bytes.len() >= 3
-                                && bytes[0] == 0x22
-                                && bytes[1..3] == did.to_be_bytes()
+                            bytes.len() >= 3 && bytes[0] == 0x22 && bytes[1..3] == did.to_be_bytes()
                         })
                         .map(|service| service.name.as_str())
                         .unwrap_or("");
@@ -411,33 +467,60 @@ fn render_dtc_detail(
         ui.add_space(4.0);
 
         ui.label("Raw DTC bytes:");
-        ui.label(RichText::new(format!(
-            "{:02X} {:02X} {:02X}  (raw 0x{:06X})",
-            bytes[0], bytes[1], bytes[2], rec.raw_code
-        ))
-        .monospace());
+        ui.label(
+            RichText::new(format!(
+                "{:02X} {:02X} {:02X}  (raw 0x{:06X})",
+                bytes[0], bytes[1], bytes[2], rec.raw_code
+            ))
+            .monospace(),
+        );
         ui.add_space(4.0);
 
         ui.label("Status byte breakdown (ISO 14229-1):");
-        egui::Grid::new("dtc_status_grid").striped(true).show(ui, |ui| {
-            for (name, bit, supported) in rec.status.supported_labels(availability_mask) {
-                let mut checked = bit;
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(&mut checked, name),
-                );
-                ui.label(if supported { "supported" } else { "not reported by ECU" });
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("dtc_status_grid")
+            .striped(true)
+            .show(ui, |ui| {
+                for (name, bit, supported) in rec.status.supported_labels(availability_mask) {
+                    let mut checked = bit;
+                    ui.add_enabled(false, egui::Checkbox::new(&mut checked, name));
+                    ui.label(if supported {
+                        "supported"
+                    } else {
+                        "not reported by ECU"
+                    });
+                    ui.end_row();
+                }
+            });
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            if ui.button("Read Snapshot Record (19 04 <DTC> FF)").clicked() {
+            let enabled = !is_simulation && can_send;
+            let disabled_tip = if is_simulation {
+                "Diagnostics is not available in simulation yet"
+            } else {
+                "Start CAN measurement on the main toolbar first"
+            };
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new("Read Snapshot Record (19 04 <DTC> FF)"),
+                )
+                .on_disabled_hover_text(disabled_tip)
+                .clicked()
+                && enabled
+            {
                 let pdu = [0x19, 0x04, bytes[0], bytes[1], bytes[2], 0xFF].to_vec();
                 send_uds_request(diag, cmd_tx, pdu, 0x19);
             }
-            if ui.button("Read Extended Data (19 06 <DTC> FF)").clicked() {
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new("Read Extended Data (19 06 <DTC> FF)"),
+                )
+                .on_disabled_hover_text(disabled_tip)
+                .clicked()
+                && enabled
+            {
                 let pdu = [0x19, 0x06, bytes[0], bytes[1], bytes[2], 0xFF].to_vec();
                 send_uds_request(diag, cmd_tx, pdu, 0x19);
             }
@@ -493,7 +576,10 @@ fn render_dtc_detail(
 }
 
 fn hex_bytes(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    data.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn build_csv(records: &[DtcRecord]) -> String {
@@ -503,7 +589,10 @@ fn build_csv(records: &[DtcRecord]) -> String {
         let bytes = dtc_raw_bytes(rec.raw_code);
         out.push_str(&rec.formatted_code);
         out.push(',');
-        out.push_str(&format!("{:02X} {:02X} {:02X}", bytes[0], bytes[1], bytes[2]));
+        out.push_str(&format!(
+            "{:02X} {:02X} {:02X}",
+            bytes[0], bytes[1], bytes[2]
+        ));
         out.push(',');
         out.push_str(&format!("0x{:02X}", rec.status.bits()));
         out.push_str(&format!(

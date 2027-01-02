@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoint, PlotPoints, Points, Text, VLine};
 
 use super::super::theme::{self, AppColors};
-use super::super::{GraphScaledCache, GraphScaledCacheKey, GraphSeries, GraphSignalSelection, GraphWindowState, MessageSignalGroup, PlotStyle, ScaledSeriesData, TraceUiState};
+use super::super::{
+    GraphScaledCache, GraphScaledCacheKey, GraphSeries, GraphSignalSelection, GraphWindowState,
+    MessageSignalGroup, PlotStyle, ScaledSeriesData, TraceUiState,
+};
 use crate::dbc::{DbcDatabase, DbcSignalInfo};
 use crate::filter::{TraceEventKind, TraceFrame, TraceProtocol};
 use crate::state::SharedStats;
@@ -105,9 +108,9 @@ const COLOR_T1: Color32 = Color32::from_rgb(245, 165, 35);
 const COLOR_T2: Color32 = Color32::from_rgb(30, 195, 220);
 
 const SIGNAL_COLORS: [Color32; 10] = [
-    Color32::from_rgb(35, 95, 185),   // Deep Blue (like EngSpeed)
-    Color32::from_rgb(165, 45, 45),   // Crimson Red (like CarSpeed)
-    Color32::from_rgb(40, 135, 55),   // Forest Green (like Gear)
+    Color32::from_rgb(35, 95, 185), // Deep Blue (like EngSpeed)
+    Color32::from_rgb(165, 45, 45), // Crimson Red (like CarSpeed)
+    Color32::from_rgb(40, 135, 55), // Forest Green (like Gear)
     Color32::from_rgb(190, 75, 145),
     Color32::from_rgb(210, 125, 25),
     Color32::from_rgb(126, 94, 190),
@@ -364,8 +367,8 @@ fn render_graph_contents(
             ui.separator();
             ui.label("Style:");
             for style in PlotStyle::ALL {
-                let all_match = !graph.signals.is_empty()
-                    && graph.signals.iter().all(|s| s.style == style);
+                let all_match =
+                    !graph.signals.is_empty() && graph.signals.iter().all(|s| s.style == style);
                 if ui.selectable_label(all_match, style.label()).clicked() {
                     for signal in &mut graph.signals {
                         signal.style = style;
@@ -481,11 +484,9 @@ fn render_graph_contents(
                         Some(format_signal_sample(v2, &s.value_labels)),
                         Some(format!("{:+.3}", v2 - v1)),
                     ),
-                    (Some(v1), None) => (
-                        Some(format_signal_sample(v1, &s.value_labels)),
-                        None,
-                        None,
-                    ),
+                    (Some(v1), None) => {
+                        (Some(format_signal_sample(v1, &s.value_labels)), None, None)
+                    }
                     _ => (None, None, None),
                 };
                 Some(SignalSidebarSummary {
@@ -552,8 +553,10 @@ fn render_graph_contents(
                                     ui.selectable_value(&mut signal.style, style, style.label());
                                 }
                             });
-                        ui.label(RichText::new(label.clone()).color(AppColors::dbc_name(dark_mode)))
-                            .on_hover_text(label);
+                        ui.label(
+                            RichText::new(label.clone()).color(AppColors::dbc_name(dark_mode)),
+                        )
+                        .on_hover_text(label);
                         ui.label(value);
                     });
 
@@ -611,10 +614,10 @@ fn render_graph_contents(
             );
             let query = graph.signal_search.trim().to_ascii_lowercase();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    render_signal_catalog(ui, graph, 1, dbc_can1, catalog_can1, &query, dark_mode);
-                    render_signal_catalog(ui, graph, 2, dbc_can2, catalog_can2, &query, dark_mode);
-                });
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                render_signal_catalog(ui, graph, 1, dbc_can1, catalog_can1, &query, dark_mode);
+                render_signal_catalog(ui, graph, 2, dbc_can2, catalog_can2, &query, dark_mode);
+            });
         });
 
     // High-visibility bordered keycap bar at the bottom of the window
@@ -1170,7 +1173,11 @@ fn draw_custom_y_axis(
             if py < strip_rect.min.y - 2.0 || py > strip_rect.max.y + 2.0 {
                 continue;
             }
-            let tick_end_x = if is_left { spine_x - 5.0 } else { spine_x + 5.0 };
+            let tick_end_x = if is_left {
+                spine_x - 5.0
+            } else {
+                spine_x + 5.0
+            };
             clipped.line_segment(
                 [Pos2::new(spine_x, py), Pos2::new(tick_end_x, py)],
                 Stroke::new(1.2_f32, color),
@@ -1198,7 +1205,11 @@ fn draw_custom_y_axis(
             if py < strip_rect.min.y - 2.0 || py > strip_rect.max.y + 2.0 {
                 continue;
             }
-            let tick_end_x = if is_left { spine_x - 5.0 } else { spine_x + 5.0 };
+            let tick_end_x = if is_left {
+                spine_x - 5.0
+            } else {
+                spine_x + 5.0
+            };
             clipped.line_segment(
                 [Pos2::new(spine_x, py), Pos2::new(tick_end_x, py)],
                 Stroke::new(1.2_f32, color),
@@ -1234,9 +1245,15 @@ fn draw_custom_y_axis(
 
     let galley = clipped.layout_no_wrap(title, FontId::proportional(11.0), color);
     let title_pos = if is_left {
-        Pos2::new(strip_rect.min.x + 2.0, strip_rect.center().y + galley.size().x * 0.5)
+        Pos2::new(
+            strip_rect.min.x + 2.0,
+            strip_rect.center().y + galley.size().x * 0.5,
+        )
     } else {
-        Pos2::new(strip_rect.max.x - 14.0, strip_rect.center().y + galley.size().x * 0.5)
+        Pos2::new(
+            strip_rect.max.x - 14.0,
+            strip_rect.center().y + galley.size().x * 0.5,
+        )
     };
     clipped.add(
         egui::epaint::TextShape::new(title_pos, galley, color)
@@ -1543,12 +1560,16 @@ fn render_signal_catalog(
         .open(open_channel)
         .show(ui, |ui| {
             if catalog.is_empty() {
-                ui.label(RichText::new("No DBC signals loaded").color(AppColors::text_muted(dark_mode)));
+                ui.label(
+                    RichText::new("No DBC signals loaded").color(AppColors::text_muted(dark_mode)),
+                );
                 return;
             }
 
             if grouped.is_empty() {
-                ui.label(RichText::new("No matching signals").color(AppColors::text_muted(dark_mode)));
+                ui.label(
+                    RichText::new("No matching signals").color(AppColors::text_muted(dark_mode)),
+                );
                 return;
             }
 
@@ -1611,7 +1632,6 @@ fn render_signal_catalog(
             }
         });
 }
-
 
 fn ensure_graph_series_cached(
     stats: &SharedStats,
@@ -1723,14 +1743,21 @@ fn build_series(
         .iter()
         .enumerate()
         .map(|(index, signal)| {
-            let dbc = if signal.channel == 1 { dbc_can1 } else { dbc_can2 };
+            let dbc = if signal.channel == 1 {
+                dbc_can1
+            } else {
+                dbc_can2
+            };
             GraphSeries {
                 label: graph_signal_label(signal),
                 color: signal_color(index),
                 points: Vec::new(),
                 latest_value: None,
-                value_labels: dbc
-                    .signal_value_descriptions(signal.id, signal.is_extended, &signal.signal_name),
+                value_labels: dbc.signal_value_descriptions(
+                    signal.id,
+                    signal.is_extended,
+                    &signal.signal_name,
+                ),
             }
         })
         .collect()
@@ -1782,21 +1809,24 @@ fn collect_frame_points(
     let Some(group) = groups.get(&(frame.channel, frame.id, frame.is_extended)) else {
         return;
     };
-    let dbc = if frame.channel == 1 { dbc_can1 } else { dbc_can2 };
-    let Some(decoded) =
-        dbc.decode_signal_numeric_samples_for_names(frame.id, frame.is_extended, &frame.data, &group.names)
-    else {
+    let dbc = if frame.channel == 1 {
+        dbc_can1
+    } else {
+        dbc_can2
+    };
+    let Some(decoded) = dbc.decode_signal_numeric_samples_for_names(
+        frame.id,
+        frame.is_extended,
+        &frame.data,
+        &group.names,
+    ) else {
         return;
     };
     for scalar in decoded {
         if !scalar.numeric_value.is_finite() {
             continue;
         }
-        let Some((_, indexes)) = group
-            .targets
-            .iter()
-            .find(|(name, _)| name == scalar.name)
-        else {
+        let Some((_, indexes)) = group.targets.iter().find(|(name, _)| name == scalar.name) else {
             continue;
         };
         let label = match scalar.value_description {
@@ -1806,7 +1836,8 @@ fn collect_frame_points(
         };
         for &index in indexes {
             let item = &mut series[index];
-            item.points.push([frame.timestamp_sec, scalar.numeric_value]);
+            item.points
+                .push([frame.timestamp_sec, scalar.numeric_value]);
             if newest_first {
                 if item.latest_value.is_none() {
                     item.latest_value = Some(label.clone());
@@ -1994,13 +2025,13 @@ mod tests {
 
     #[test]
     fn sample_value_at_time_interpolates_and_clamps_endpoints() {
-    let points = vec![[1.0, 10.0], [3.0, 30.0], [5.0, 20.0]];
-    assert_eq!(sample_value_at_time(&[], 2.0), None);
-    assert_eq!(sample_value_at_time(&points, 0.5), Some(10.0));
-    assert_eq!(sample_value_at_time(&points, 2.0), Some(20.0));
-    assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
-    assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
-    assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
+        let points = vec![[1.0, 10.0], [3.0, 30.0], [5.0, 20.0]];
+        assert_eq!(sample_value_at_time(&[], 2.0), None);
+        assert_eq!(sample_value_at_time(&points, 0.5), Some(10.0));
+        assert_eq!(sample_value_at_time(&points, 2.0), Some(20.0));
+        assert_eq!(sample_value_at_time(&points, 3.0), Some(30.0));
+        assert_eq!(sample_value_at_time(&points, 4.0), Some(25.0));
+        assert_eq!(sample_value_at_time(&points, 9.0), Some(20.0));
     }
 
     #[test]
@@ -2061,13 +2092,7 @@ mod tests {
 
         assert_eq!(
             build_step_points(&[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]]),
-            vec![
-                [0.0, 0.0],
-                [1.0, 0.0],
-                [1.0, 1.0],
-                [2.0, 1.0],
-                [2.0, 0.0],
-            ]
+            vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 1.0], [2.0, 0.0],]
         );
     }
 
@@ -2199,7 +2224,10 @@ VAL_ 291 Mode 0 "Off" 1 "On";
         // values use the DBC factor/offset and Mode uses VAL_ descriptions.
         assert_eq!(incremental[0].points.len(), 10);
         assert_eq!(incremental[0].points[0], [0.0, 1.0]);
-        assert_eq!(incremental[1].value_labels, vec![(1.0, "Off".into()), (3.0, "On".into())]);
+        assert_eq!(
+            incremental[1].value_labels,
+            vec![(1.0, "Off".into()), (3.0, "On".into())]
+        );
         assert_eq!(incremental[2].points, incremental[0].points);
     }
 
@@ -2217,7 +2245,8 @@ VAL_ 291 Mode 0 "Off" 1 "On";
         assert!(!decimate_if_needed(&mut item));
         assert_eq!(item.points.len(), GRAPH_DECIMATE_TRIGGER_POINTS - 1);
 
-        item.points.push([GRAPH_DECIMATE_TRIGGER_POINTS as f64, 1.0]);
+        item.points
+            .push([GRAPH_DECIMATE_TRIGGER_POINTS as f64, 1.0]);
         assert!(decimate_if_needed(&mut item));
         assert!(item.points.len() <= MAX_GRAPH_POINTS);
         assert_eq!(item.points.first().unwrap(), &[0.0, 0.0]);

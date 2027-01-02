@@ -2,7 +2,11 @@ use eframe::egui;
 
 /// Renders vertically stacked Up (top) and Down (bottom) vector triangle buttons
 /// without relying on Unicode font glyphs.
-pub(super) fn render_vertical_stepper(ui: &mut egui::Ui, can_inc: bool, can_dec: bool) -> (bool, bool) {
+pub(super) fn render_vertical_stepper(
+    ui: &mut egui::Ui,
+    can_inc: bool,
+    can_dec: bool,
+) -> (bool, bool) {
     let mut inc_clicked = false;
     let mut dec_clicked = false;
 

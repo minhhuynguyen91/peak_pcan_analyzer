@@ -104,39 +104,34 @@ pub(super) fn render_dbc_signals_table(
                             .map(|(_, desc)| desc.clone())
                             .unwrap_or_else(|| format!("{phys_val}"));
 
-                        egui::ComboBox::from_id_salt((
-                            "sig_val_desc",
-                            channel,
-                            row_idx,
-                            &sig.name,
-                        ))
-                        .selected_text(current_desc)
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
-                            for (raw_id, desc) in &sig.value_descriptions {
-                                let selected = (*raw_id - numeric_raw).abs() < f64::EPSILON;
-                                if ui.selectable_label(selected, desc).clicked() {
-                                    if entry.data.len() < target_len {
-                                        entry.data.resize(target_len, 0);
+                        egui::ComboBox::from_id_salt(("sig_val_desc", channel, row_idx, &sig.name))
+                            .selected_text(current_desc)
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for (raw_id, desc) in &sig.value_descriptions {
+                                    let selected = (*raw_id - numeric_raw).abs() < f64::EPSILON;
+                                    if ui.selectable_label(selected, desc).clicked() {
+                                        if entry.data.len() < target_len {
+                                            entry.data.resize(target_len, 0);
+                                        }
+                                        let packed = if sig.is_signed {
+                                            (*raw_id as i64) as u64
+                                        } else {
+                                            *raw_id as u64
+                                        };
+                                        pack_signal_bits(
+                                            &mut entry.data,
+                                            sig.start_bit,
+                                            sig.length,
+                                            sig.is_big_endian,
+                                            packed,
+                                        );
+                                        padded_buffer =
+                                            entry.data.iter().copied().take(target_len).collect();
+                                        entry.normalize_data_input();
                                     }
-                                    let packed = if sig.is_signed {
-                                        (*raw_id as i64) as u64
-                                    } else {
-                                        *raw_id as u64
-                                    };
-                                    pack_signal_bits(
-                                        &mut entry.data,
-                                        sig.start_bit,
-                                        sig.length,
-                                        sig.is_big_endian,
-                                        packed,
-                                    );
-                                    padded_buffer =
-                                        entry.data.iter().copied().take(target_len).collect();
-                                    entry.normalize_data_input();
                                 }
-                            }
-                        });
+                            });
                     } else {
                         let step = if sig.factor.abs() > 0.0 {
                             sig.factor.abs()

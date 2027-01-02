@@ -27,6 +27,7 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let cmd_tx = app.cmd_tx.clone();
     let script = app.script.clone();
     let is_running = app.stats.is_running.load(Ordering::Relaxed);
+    let is_simulation = app.is_simulation_mode();
     let dark_mode = app.dark_mode;
     let is_open = Arc::new(AtomicBool::new(true));
     let viewport_is_open = Arc::clone(&is_open);
@@ -73,6 +74,7 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                     &stats,
                     &cmd_tx,
                     &script,
+                    is_simulation,
                 );
             };
 
@@ -93,7 +95,6 @@ pub fn render_test_suite_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
 
     app.show_test_suite_window = is_open.load(Ordering::Relaxed);
 }
-
 
 fn render_error_banner(app: &PcanProFdApp, ui: &mut egui::Ui) {
     if let Ok(err_guard) = app.stats.last_error.lock() {

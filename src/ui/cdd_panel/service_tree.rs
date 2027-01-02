@@ -115,7 +115,11 @@ fn render_custom_dataset_section(diag: &mut DiagnosticsState, ui: &mut egui::Ui)
         } else {
             format!("{} B (ISO-TP Multi-Frame)", parsed.len())
         };
-        ui.label(RichText::new(isotp_mode).small().color(AppColors::TEXT_MUTED));
+        ui.label(
+            RichText::new(isotp_mode)
+                .small()
+                .color(AppColors::TEXT_MUTED),
+        );
 
         ui.horizontal(|ui| {
             if ui

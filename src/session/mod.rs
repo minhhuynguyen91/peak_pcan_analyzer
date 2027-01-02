@@ -17,7 +17,7 @@ use crate::state::{
 };
 use crate::tx_generator::fault::FaultRule;
 use crate::tx_generator::{ChannelTxList, TxMessageEntry};
-use crate::ui::{GraphSignalSelection, GraphWindowState, PcanProFdApp, PlotStyle};
+use crate::ui::{GraphSignalSelection, GraphWindowState, MeasurementMode, PcanProFdApp, PlotStyle};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GraphWindowConfig {
@@ -232,6 +232,8 @@ fn default_max_trace_frames() -> usize {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub version: u32,
+    #[serde(default)]
+    pub mode: MeasurementMode,
     pub can1_enabled: bool,
     pub can2_enabled: bool,
     #[serde(default)]
@@ -384,6 +386,7 @@ impl SessionConfig {
 
         Self {
             version: 1,
+            mode: app.mode,
             can1_enabled: app.can1_enabled,
             can2_enabled: app.can2_enabled,
             can1_protocol: app.can1_protocol,
@@ -580,6 +583,7 @@ impl SessionConfig {
         let script_state = self.script_state.clone();
         let uds_test_suite_can1 = self.uds_test_suite_can1.clone();
         let uds_test_suite_can2 = self.uds_test_suite_can2.clone();
+        app.mode = self.mode;
         app.can1_enabled = self.can1_enabled;
         app.can2_enabled = self.can2_enabled;
         app.can1_protocol = self.can1_protocol;
@@ -1024,6 +1028,7 @@ mod tests {
     fn sample_session_config() -> SessionConfig {
         SessionConfig {
             version: 1,
+            mode: MeasurementMode::Hardware,
             can1_enabled: true,
             can2_enabled: false,
             can1_protocol: ChannelProtocol::Can,
@@ -1867,5 +1872,38 @@ mod tests {
                 total: 5
             }
         );
+    }
+
+    #[test]
+    fn round_trips_measurement_mode_and_defaults_legacy_to_hardware() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = Arc::new(crate::state::SharedStats::default());
+        let mut app = PcanProFdApp::new(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        app.mode = MeasurementMode::Simulation;
+
+        let cfg = SessionConfig::from_app(&app);
+        assert_eq!(cfg.mode, MeasurementMode::Simulation);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: SessionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.mode, MeasurementMode::Simulation);
+
+        let (cmd_tx2, _cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let mut restored = PcanProFdApp::new(
+            cmd_tx2,
+            Arc::new(crate::state::SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        loaded.apply_to_app(&mut restored).unwrap();
+        assert_eq!(restored.mode, MeasurementMode::Simulation);
+
+        // Legacy session JSON without `mode` must default to Hardware.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("mode");
+        let legacy: SessionConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.mode, MeasurementMode::Hardware);
     }
 }
