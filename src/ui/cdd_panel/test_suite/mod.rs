@@ -136,16 +136,12 @@ fn render_toolbar(
     cmd_tx: &UnboundedSender<WorkerCommand>,
     script_ctrl: &Arc<Mutex<ScriptController>>,
     running: bool,
-    is_simulation: bool,
+    _is_simulation: bool,
     diagnostics_handle: Option<&SimulationDiagnosticsHandle>,
 ) {
     ui.horizontal_wrapped(|ui| {
         let can_run_suite = !running;
-        let disabled_tip = if is_simulation {
-            "UDS Test Suite is not available in simulation yet"
-        } else {
-            "Test suite is already running"
-        };
+        let disabled_tip = "Test suite is already running";
         if ui
             .add_enabled(can_run_suite, egui::Button::new("Run Selected"))
             .on_disabled_hover_text(disabled_tip)

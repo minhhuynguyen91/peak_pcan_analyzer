@@ -28,7 +28,6 @@ use crate::script_engine::ScriptController;
 
 pub use backend::{
     ApiBusContext, ApiBusMode, MessageQuery, SimulationBackend, SimulationSnapshot,
-    VirtualCanBackend,
 };
 
 pub(super) const MAX_QUERY_LIMIT: usize = 10_000;
@@ -217,15 +216,6 @@ pub(super) fn ensure_sim_running(state: &ControlApiState) -> Result<(), ApiError
     Ok(())
 }
 
-pub(super) fn ensure_gui_route_unavailable(state: &ControlApiState) -> Result<(), ApiError> {
-    if state.backend.api_mode() == ApiBusMode::Gui {
-        return Err(ApiError::conflict(
-            "this route is not available through the Control API in GUI mode",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn parse_can_id(value: &str) -> Result<u32, String> {
     let (radix, digits) = if let Some(digits) = value
         .strip_prefix("0x")
@@ -322,7 +312,7 @@ mod tests {
     #[test]
     fn virtual_backend_loops_back_only_while_running() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         assert!(backend.send_frame(1, 0x120, false, vec![1]).is_err());
 
         backend.start().unwrap();
@@ -336,7 +326,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let messages = backend.messages(10, Some(0x120), Some(1)).unwrap();
-        assert_eq!(messages.messages[0].direction, "loopback");
+        assert_eq!(messages.messages[0].direction, "tx");
         assert_eq!(messages.messages[0].data, vec![1, 2]);
         backend.stop().unwrap();
         assert!(backend.send_frame(1, 0x120, false, vec![3]).is_err());
@@ -344,7 +334,7 @@ mod tests {
 
     #[test]
     fn virtual_backend_rejects_invalid_frames() {
-        let backend = VirtualCanBackend::new(Arc::new(SharedStats::default()));
+        let backend = ApiBusContext::headless(Arc::new(SharedStats::default()));
         backend.start().unwrap();
         assert!(backend.send_frame(3, 0x120, false, vec![]).is_err());
         assert!(backend.send_frame(1, 0x2000_0000, false, vec![]).is_err());
@@ -355,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_message_route_returns_timestamp_when_matched_and_zero_on_timeout() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
         let state = ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
@@ -406,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn isotp_send_and_receive_routes_transfer_single_frame_payload() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
         let state = ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
@@ -462,7 +452,7 @@ mod tests {
         let env_vars = Arc::new(Mutex::new(EnvVarStore::new()));
         let state = ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
-            backend: VirtualCanBackend::new(Arc::new(SharedStats::default())),
+            backend: ApiBusContext::headless(Arc::new(SharedStats::default())),
             env_vars: Arc::clone(&env_vars),
         };
 
@@ -485,5 +475,163 @@ mod tests {
         // GET /env returns the store and contains the key.
         let Json(store) = env::get_env(State(state)).await;
         assert!(store.contains_key("DoorOpen"));
+    }
+
+    #[tokio::test]
+    async fn api_ecu_responder_serves_gui_diagnostics_and_api_uds_on_same_session() {
+        let stats = Arc::new(SharedStats::default());
+        let api_context = ApiBusContext::gui(Arc::clone(&stats));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let scripts = Arc::new(Mutex::new(ScriptController::default()));
+        let mut app = crate::ui::PcanProFdApp::new_with_control_bus(
+            cmd_tx,
+            Arc::clone(&stats),
+            scripts,
+            Some(Arc::clone(&api_context)),
+        );
+        app.mode = crate::ui::MeasurementMode::Simulation;
+        app.start_simulation().unwrap();
+
+        let service = api_context.simulation_service().unwrap();
+        let responder_cfg = crate::ecu_responder::ResponderConfig {
+            channel: 1,
+            request_id: 0x7E0,
+            response_id: 0x7E8,
+            is_extended: false,
+            is_fd: false,
+            brs: false,
+            st_min_ms: 0,
+            block_size: 8,
+            rules: vec![crate::ecu_responder::ResponderRule {
+                request_hex: "22 F1 90".to_string(),
+                response_hex: "62 F1 90 11 22 33".to_string(),
+                delay_ms: 0,
+                pending_response_hex: None,
+            }],
+            security: None,
+        };
+        let responder = crate::ecu_responder::start_responder_on_simulation(
+            &service,
+            Arc::clone(&stats),
+            [true, true],
+            responder_cfg,
+        )
+        .unwrap();
+
+        // 1. GUI diagnostics handle talks to the Control API ECU responder.
+        let gui_diag = app.sim_session.as_ref().unwrap().diagnostics_handle();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let gui_resp = gui_diag
+            .request_uds_payload(
+                &cancel,
+                1,
+                false,
+                0x7E0,
+                0x7E8,
+                &[0x22, 0xF1, 0x90],
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(gui_resp, vec![0x62, 0xF1, 0x90, 0x11, 0x22, 0x33]);
+
+        // 2. Control API UDS route talks to the same responder on the active GUI session.
+        let state = ControlApiState {
+            scripts: Arc::new(Mutex::new(ScriptController::default())),
+            backend: api_context,
+            env_vars: Arc::clone(&stats.env_vars),
+        };
+        let Json(uds_resp) = uds::run_sequence(
+            State(state),
+            Json(uds::UdsRunRequest {
+                channel: 1,
+                req_id: 0x7E0,
+                resp_id: 0x7E8,
+                func_req_id: 0x7DF,
+                is_extended: false,
+                is_fd: false,
+                addressing: crate::state::UdsAddressing::Physical,
+                st_min_ms: 0,
+                block_size: 8,
+                pad_frames: true,
+                filler_byte: 0x00,
+                brs: false,
+                security_level: 0x01,
+                ecu_variant: String::new(),
+                dll_options: None,
+                ecu: None,
+                steps: vec![uds::UdsRunStepRequest {
+                    payload_hex: "22 F1 90".to_string(),
+                    expected_positive: true,
+                    expected_nrc: None,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(uds_resp.ok);
+        assert_eq!(uds_resp.passed, 1);
+
+        responder.stop();
+        app.stop_simulation();
+    }
+
+    #[tokio::test]
+    async fn api_fault_rule_applies_to_gui_api_and_script_senders_identically() {
+        let stats = Arc::new(SharedStats::default());
+        let api_context = ApiBusContext::gui(Arc::clone(&stats));
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let scripts = Arc::new(Mutex::new(ScriptController::default()));
+        let mut app = crate::ui::PcanProFdApp::new_with_control_bus(
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::clone(&scripts),
+            Some(Arc::clone(&api_context)),
+        );
+        app.mode = crate::ui::MeasurementMode::Simulation;
+        app.start_simulation().unwrap();
+
+        let state = ControlApiState {
+            scripts: Arc::clone(&scripts),
+            backend: api_context.clone(),
+            env_vars: Arc::clone(&stats.env_vars),
+        };
+        let _ = faults::create_fault(
+            State(state.clone()),
+            Json(serde_json::from_value(serde_json::json!({
+                "channel": 1,
+                "target_can_id": "0x101",
+                "kind": { "type": "corrupt_crc", "byte_index": 7, "xor_mask": 255 },
+                "enabled": true
+            }))
+            .unwrap()),
+        )
+        .await
+        .unwrap();
+
+        // 1. GUI Quick TX -> ID 0x101 byte 7 is 0x00 ^ 0xFF = 0xFF
+        app.send_quick_tx(1).unwrap();
+        // 2. Control API /can/send -> ID 0x101 byte 7 is 0x10 ^ 0xFF = 0xEF
+        api_context
+            .send_frame(1, 0x101, false, vec![1, 2, 3, 4, 5, 6, 7, 0x10])
+            .unwrap();
+        // 3. Script endpoint -> ID 0x101 byte 7 is 0x20 ^ 0xFF = 0xDF
+        let script_ep = api_context.register_script_endpoint().unwrap();
+        script_ep
+            .send_can(1, 0x101, false, vec![1, 2, 3, 4, 5, 6, 7, 0x20])
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while api_context.messages(10, Some(0x101), Some(1)).unwrap().count < 3
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let msgs = api_context.messages(10, Some(0x101), Some(1)).unwrap();
+        assert_eq!(msgs.count, 3);
+        assert_eq!(msgs.messages[0].data[7], 0x00 ^ 0xFF);
+        assert_eq!(msgs.messages[1].data[7], 0x10 ^ 0xFF);
+        assert_eq!(msgs.messages[2].data[7], 0x20 ^ 0xFF);
+
+        app.stop_simulation();
     }
 }

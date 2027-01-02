@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use super::isotp::wait_for_isotp_message_with_data;
 use super::{
-    ensure_sim_running, parse_can_id, parse_can_id_value, validate_isotp_params, ApiError,
-    ControlApiState, MessageQuery, VirtualCanBackend, MAX_QUERY_LIMIT,
+    ensure_sim_running, parse_can_id, parse_can_id_value, validate_frame, validate_isotp_params,
+    ApiError, ControlApiState, MessageQuery, MAX_QUERY_LIMIT,
 };
-use crate::script_engine::send_isotp_payload;
 use crate::script_engine::{receive_isotp_payload_endpoint, send_isotp_payload_on_endpoint};
+use crate::script_engine::{ReceiveOutcome, ScriptEndpoint};
 use crate::state::SharedStats;
 
 #[derive(Deserialize)]
@@ -60,7 +60,7 @@ pub(super) async fn send_frame(
         return Ok(Json(SendFrameResponse { accepted: true }));
     }
 
-    VirtualCanBackend::validate_frame(request.channel, request.id, request.is_fd, &request.data)
+    validate_frame(request.channel, request.id, request.is_fd, &request.data)
         .map_err(ApiError::bad_request)?;
     state
         .backend
@@ -187,8 +187,17 @@ pub(super) async fn wait_for_message(
 
     let expected_data = request.data;
     let channel = request.channel;
-    let timestamp_ms = tokio::task::spawn_blocking(move || {
-        wait_for_can_message_with_data(&stats, channel, id, expected_data.as_deref(), timeout)
+    let endpoint = state.backend.register_script_endpoint().ok();
+    let timestamp_ms = tokio::task::spawn_blocking(move || match endpoint {
+        Some(endpoint) => wait_for_can_message_on_endpoint(
+            &endpoint,
+            &stats,
+            channel,
+            id,
+            expected_data.as_deref(),
+            timeout,
+        ),
+        None => 0,
     })
     .await
     .map_err(|e| ApiError::internal(format!("Wait task failed: {e}")))?;
@@ -199,18 +208,14 @@ pub(super) async fn wait_for_message(
     }))
 }
 
-fn wait_for_can_message_with_data(
+fn wait_for_can_message_on_endpoint(
+    endpoint: &ScriptEndpoint,
     stats: &SharedStats,
     channel: Option<u8>,
     id: u32,
     expected_data: Option<&[u8]>,
     timeout: Duration,
 ) -> u64 {
-    let (wait_tx, wait_rx) = std_mpsc::sync_channel(256);
-    let Ok((sub_id, _)) = stats.subscribe_script_messages(wait_tx) else {
-        return 0;
-    };
-
     let deadline = Instant::now() + timeout;
     let mut timestamp_ms = 0;
 
@@ -223,8 +228,8 @@ fn wait_for_can_message_with_data(
             .saturating_duration_since(now)
             .min(Duration::from_millis(20));
 
-        match wait_rx.recv_timeout(slice) {
-            Ok(msg)
+        match endpoint.receive_timeout(slice) {
+            ReceiveOutcome::Frame(msg)
                 if msg.id == id
                     && channel.is_none_or(|ch| msg.channel == ch)
                     && expected_data.is_none_or(|expected| msg.data.as_slice() == expected) =>
@@ -232,11 +237,11 @@ fn wait_for_can_message_with_data(
                 timestamp_ms = ((stats.elapsed_sec() * 1000.0).round() as u64).max(1);
                 break;
             }
-            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            ReceiveOutcome::Frame(_) | ReceiveOutcome::Timeout => {}
+            ReceiveOutcome::Closed(_) => break,
         }
     }
 
-    let _ = stats.unsubscribe_script_messages(sub_id);
+    endpoint.close();
     timestamp_ms
 }

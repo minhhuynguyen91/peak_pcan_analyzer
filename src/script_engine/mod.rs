@@ -35,7 +35,7 @@ use vm::{
 };
 
 use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop, MessageFilter};
-pub(crate) use endpoint::ScriptEndpoint;
+pub(crate) use endpoint::{ReceiveOutcome, ScriptEndpoint};
 pub(crate) use isotp::{
     receive_isotp_payload, receive_uds_payload, request_isotp_payload, send_isotp_payload,
     send_uds_payload,
@@ -1224,6 +1224,66 @@ mod tests {
         }
         let actual = script.last_status.lock().unwrap().clone();
         panic!("script status did not contain {expected:?}; current status: {actual}");
+    }
+
+    #[test]
+    fn documented_virtual_ecu_and_test_client_exchange_isotp() {
+        let ecu_code = include_str!("../../docs/scripts/07_virtual_ecu.py");
+        let client_code = include_str!("../../docs/scripts/08_test_client.py");
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let stats = Arc::new(SharedStats::default());
+        let scripts = Arc::new(Mutex::new(ScriptController::default()));
+        let runner =
+            SimulationScriptRunner::new(service.clone(), Arc::clone(&stats), Arc::clone(&scripts));
+
+        let ecu_index = scripts.lock().unwrap().add_or_reload_script(
+            std::path::PathBuf::from("07_virtual_ecu.py"),
+            ecu_code.to_string(),
+        );
+        let ecu_started = {
+            let scripts_guard = scripts.lock().unwrap();
+            runner.start(&scripts_guard.scripts[ecu_index]).unwrap();
+            true
+        };
+        assert!(ecu_started);
+        let ecu_status = Arc::clone(&scripts.lock().unwrap().scripts[ecu_index].last_status);
+        let ecu_running = Arc::clone(&scripts.lock().unwrap().scripts[ecu_index].is_running);
+        while ecu_running.load(Ordering::Relaxed)
+            && !ecu_status.lock().unwrap().contains("Listening")
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let client_index = scripts.lock().unwrap().add_or_reload_script(
+            std::path::PathBuf::from("08_test_client.py"),
+            client_code.to_string(),
+        );
+        {
+            let scripts_guard = scripts.lock().unwrap();
+            runner.start(&scripts_guard.scripts[client_index]).unwrap();
+        }
+        let client_status = Arc::clone(&scripts.lock().unwrap().scripts[client_index].last_status);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && !client_status
+                .lock()
+                .unwrap()
+                .contains("Finished successfully")
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            client_status
+                .lock()
+                .unwrap()
+                .contains("Finished successfully"),
+            "documented test client did not finish: {}",
+            client_status.lock().unwrap()
+        );
+
+        scripts.lock().unwrap().scripts[ecu_index].stop();
+        service.stop().unwrap();
     }
 
     #[test]

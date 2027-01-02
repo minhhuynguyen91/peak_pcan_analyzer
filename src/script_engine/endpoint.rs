@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use crate::sim::bus::SimFrame;
 use crate::sim::service::ParticipantHandle;
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
+use crate::tx_generator::fault::OutboundCanFrame;
 
 const ENDPOINT_INBOX_CAPACITY: usize = 1024;
 /// The legacy worker path cannot be woken directly through the stats channel;
@@ -31,7 +32,10 @@ enum EndpointTransport {
         inbox: Mutex<WorkerInbox>,
     },
     /// Participant on the real-time simulation service.
-    Simulation { participant: ParticipantHandle },
+    Simulation {
+        participant: ParticipantHandle,
+        stats: Option<Arc<SharedStats>>,
+    },
 }
 
 enum WorkerInbox {
@@ -103,7 +107,23 @@ impl ScriptEndpoint {
     #[allow(dead_code)]
     pub(crate) fn simulation(participant: ParticipantHandle) -> Self {
         Self {
-            transport: Arc::new(EndpointTransport::Simulation { participant }),
+            transport: Arc::new(EndpointTransport::Simulation {
+                participant,
+                stats: None,
+            }),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn simulation_with_faults(
+        participant: ParticipantHandle,
+        stats: Arc<SharedStats>,
+    ) -> Self {
+        Self {
+            transport: Arc::new(EndpointTransport::Simulation {
+                participant,
+                stats: Some(stats),
+            }),
             closed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -153,12 +173,32 @@ impl ScriptEndpoint {
                     data,
                 })
                 .map_err(|_| "Failed to queue CAN frame".to_string()),
-            EndpointTransport::Simulation { participant } => {
+            EndpointTransport::Simulation { participant, stats } => {
                 // The simulation bus only accepts BRS on CAN FD frames.
                 let brs = is_fd && brs;
-                participant
-                    .send(SimFrame::new(channel, id, is_extended, is_fd, brs, data))
-                    .map_err(|error| error.to_string())
+                if let Some(stats) = stats {
+                    let plan = stats.plan_outbound_tx(
+                        OutboundCanFrame::new(channel, id, is_extended, is_fd, data).with_brs(brs),
+                        [true, true],
+                    );
+                    for frame in plan.frames {
+                        participant
+                            .send(SimFrame::new(
+                                frame.channel,
+                                frame.can_id,
+                                frame.is_extended,
+                                frame.is_fd,
+                                frame.is_fd && frame.brs,
+                                frame.data,
+                            ))
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                } else {
+                    participant
+                        .send(SimFrame::new(channel, id, is_extended, is_fd, brs, data))
+                        .map_err(|error| error.to_string())
+                }
             }
         }
     }
@@ -175,7 +215,7 @@ impl ScriptEndpoint {
             EndpointTransport::WorkerCommand { inbox, .. } => {
                 receive_from_worker(inbox, &self.closed, timeout)
             }
-            EndpointTransport::Simulation { participant } => {
+            EndpointTransport::Simulation { participant, .. } => {
                 match participant.receive_timeout(Some(timeout)) {
                     Ok(Some(frame)) => ReceiveOutcome::Frame(CanMessage {
                         id: frame.frame.id,
@@ -200,7 +240,7 @@ impl ScriptEndpoint {
         }
         match self.transport.as_ref() {
             EndpointTransport::WorkerCommand { .. } => false,
-            EndpointTransport::Simulation { participant } => participant.is_closed(),
+            EndpointTransport::Simulation { participant, .. } => participant.is_closed(),
         }
     }
 
@@ -229,7 +269,7 @@ impl ScriptEndpoint {
                     inbox.close();
                 }
             }
-            EndpointTransport::Simulation { participant } => {
+            EndpointTransport::Simulation { participant, .. } => {
                 let _ = participant.close();
             }
         }

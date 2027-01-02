@@ -89,7 +89,8 @@ impl SimulationScriptRunner {
         let participant = self
             .service
             .register_participant(self.participant_capacity)?;
-        let endpoint = ScriptEndpoint::simulation(participant.clone());
+        let endpoint =
+            ScriptEndpoint::simulation_with_faults(participant.clone(), Arc::clone(&self.stats));
         let started = script.start_with_endpoint(
             endpoint.clone(),
             self.command_tx.clone(),

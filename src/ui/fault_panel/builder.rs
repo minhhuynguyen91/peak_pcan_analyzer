@@ -89,6 +89,7 @@ pub(super) fn render_builder(
     store: &mut FaultStore,
     stats: &SharedStats,
     dark_mode: bool,
+    is_simulation: bool,
 ) {
     let FaultPanelUiState {
         draft,
@@ -320,10 +321,18 @@ pub(super) fn render_builder(
             .width(220.0)
             .show_ui(ui, |ui| {
                 for (index, label) in KIND_OPTIONS.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut draft.kind_index, index, *label)
-                        .changed()
-                    {
+                    let hardware_only = is_simulation && index == 6;
+                    let response = ui.add_enabled(
+                        !hardware_only,
+                        egui::SelectableLabel::new(draft.kind_index == index, *label),
+                    );
+                    if hardware_only {
+                        response.clone().on_disabled_hover_text(
+                            "Physical/electrical fault injection is hardware-only and not available in simulation",
+                        );
+                    }
+                    if response.clicked() && !hardware_only {
+                        draft.kind_index = index;
                         let resolved = draft.resolved_target(targets);
                         on_kind_changed(draft, resolved);
                     }

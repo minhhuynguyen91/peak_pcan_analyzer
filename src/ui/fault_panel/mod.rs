@@ -1139,6 +1139,7 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 &mut store,
                                 &stats,
                                 dark_mode,
+                                is_simulation,
                             );
                             table::render_rules_table(
                                 &mut cols[1],

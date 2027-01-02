@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{ensure_gui_route_unavailable, parse_can_id_value, ApiError, ControlApiState};
+use super::{parse_can_id_value, ApiError, ControlApiState};
 use crate::tx_generator::fault::{FaultKind, FaultRule, InjectionDuration};
 
 #[derive(Serialize)]
@@ -16,7 +16,6 @@ pub(super) struct FaultListResponse {
 pub(super) async fn list_faults(
     State(state): State<ControlApiState>,
 ) -> Result<Json<FaultListResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let stats = state.backend.stats();
     let store = stats
         .faults
@@ -60,7 +59,6 @@ pub(super) async fn create_fault(
     State(state): State<ControlApiState>,
     Json(request): Json<CreateFaultRequest>,
 ) -> Result<Json<CreateFaultResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     if !(1..=2).contains(&request.channel) {
         return Err(ApiError::bad_request("channel must be 1 or 2"));
     }
@@ -110,7 +108,6 @@ pub(super) struct ClearFaultsResponse {
 pub(super) async fn clear_faults(
     State(state): State<ControlApiState>,
 ) -> Result<Json<ClearFaultsResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let stats = state.backend.stats();
     let mut store = stats
         .faults
@@ -124,13 +121,13 @@ pub(super) async fn clear_faults(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_api::{SimulationBackend, VirtualCanBackend};
+    use crate::control_api::{ApiBusContext, SimulationBackend};
     use crate::script_engine::ScriptController;
     use crate::state::SharedStats;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    fn test_state(backend: Arc<VirtualCanBackend>) -> ControlApiState {
+    fn test_state(backend: Arc<ApiBusContext>) -> ControlApiState {
         ControlApiState {
             scripts: Arc::new(Mutex::new(ScriptController::default())),
             backend,
@@ -141,7 +138,7 @@ mod tests {
     #[tokio::test]
     async fn cyclic_tx_with_corrupt_crc_rule_corrupts_captured_frames_on_virtual_bus() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
 
         // Configure a cyclic TX frame on Channel A with a known payload.
@@ -182,6 +179,7 @@ mod tests {
         assert_eq!(created.active_count, 1);
 
         // Capture at least 5 cyclic frames dispatched *after* the rule was armed.
+        tokio::time::sleep(Duration::from_millis(15)).await;
         backend.clear_messages().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let query = loop {
@@ -235,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn list_and_create_fault_endpoints_round_trip_and_validate_input() {
         let stats = Arc::new(SharedStats::default());
-        let backend = VirtualCanBackend::new(Arc::clone(&stats));
+        let backend = ApiBusContext::headless(Arc::clone(&stats));
         backend.start().unwrap();
         let state = test_state(backend);
 
