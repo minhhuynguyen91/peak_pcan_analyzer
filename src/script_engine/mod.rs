@@ -1,5 +1,6 @@
 mod bus;
 mod can_utils;
+mod endpoint;
 mod error;
 mod isotp;
 
@@ -31,10 +32,13 @@ use vm::{
 };
 
 use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop, MessageFilter};
-use isotp::ISOTP_DEFAULT_RX_TIMEOUT_MS;
+use endpoint::ScriptEndpoint;
 pub(crate) use isotp::{
     receive_isotp_payload, receive_uds_payload, request_isotp_payload, send_isotp_payload,
     send_uds_payload,
+};
+use isotp::{
+    request_isotp_payload_endpoint, send_isotp_payload_endpoint, ISOTP_DEFAULT_RX_TIMEOUT_MS,
 };
 
 use crate::panel::{EnvVar, EnvVarStore, EnvVarType};
@@ -132,6 +136,17 @@ impl ScriptEntry {
         stats: Arc<SharedStats>,
         script_ctrl: Arc<Mutex<ScriptController>>,
     ) {
+        let endpoint = ScriptEndpoint::worker_command(cmd_tx.clone(), Arc::clone(&stats));
+        self.start_with_endpoint(endpoint, cmd_tx, stats, script_ctrl);
+    }
+
+    pub(crate) fn start_with_endpoint(
+        &self,
+        endpoint: ScriptEndpoint,
+        cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+        stats: Arc<SharedStats>,
+        script_ctrl: Arc<Mutex<ScriptController>>,
+    ) {
         if self.is_running.load(Ordering::Relaxed) {
             return;
         }
@@ -195,6 +210,7 @@ impl ScriptEntry {
                         vm,
                         &script,
                         &script_name,
+                        &endpoint,
                         &cmd_tx,
                         &stats,
                         &stop_flag,
@@ -204,6 +220,7 @@ impl ScriptEntry {
                     )
                 })
             });
+            endpoint.close();
 
             if let Err(err) = outcome {
                 sink.report_script_error(err);
@@ -233,6 +250,7 @@ fn execute_script_in_vm(
     vm: &VirtualMachine,
     script: &str,
     script_name: &str,
+    endpoint: &ScriptEndpoint,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
     stats: &Arc<SharedStats>,
     stop_flag: &Arc<AtomicBool>,
@@ -251,6 +269,7 @@ fn execute_script_in_vm(
         vm,
         &scope,
         cmd_tx,
+        endpoint,
         stats,
         stop_flag,
         callback_active,
@@ -264,7 +283,7 @@ fn execute_script_in_vm(
         &callbacks,
         &env_var_callbacks,
         &cyclic_tasks,
-        stats,
+        endpoint,
         stop_flag,
     ) {
         Ok(message_class) => message_class,
@@ -293,6 +312,7 @@ fn execute_script_in_vm(
         &cyclic_tasks,
         &message_class,
         main_loop.as_ref(),
+        endpoint,
         cmd_tx,
         stats,
         stop_flag,
@@ -437,13 +457,14 @@ fn register_can_globals(
     vm: &VirtualMachine,
     scope: &Scope,
     cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    endpoint: &ScriptEndpoint,
     stats: &Arc<SharedStats>,
     stop_flag: &Arc<AtomicBool>,
     callback_active: &Arc<AtomicBool>,
     script_ctrl: Arc<Mutex<ScriptController>>,
 ) {
     let make_sender = |channel: u8, is_fd: bool| {
-        let tx = cmd_tx.clone();
+        let endpoint = endpoint.clone();
         let cancel = Arc::clone(stop_flag);
         let callback_active = Arc::clone(callback_active);
         move |id: u32, data_list: PyListRef, vm: &VirtualMachine| -> vm::PyResult<()> {
@@ -456,15 +477,9 @@ fn register_can_globals(
                     break;
                 }
             }
-            let _ = tx.send(WorkerCommand::SendCustomFrame {
-                channel,
-                id,
-                is_extended: id > 0x7FF,
-                is_fd,
-                brs: is_fd,
-                data: payload,
-            });
-            Ok(())
+            endpoint
+                .send_can(channel, id, is_fd, payload)
+                .map_err(|error| vm.new_runtime_error(error))
         }
     };
 
@@ -562,8 +577,7 @@ fn register_can_globals(
     }
 
     let make_isotp_sender = |channel: u8, is_fd: bool| {
-        let tx = cmd_tx.clone();
-        let stats = Arc::clone(stats);
+        let endpoint = endpoint.clone();
         let cancel = Arc::clone(stop_flag);
         let callback_active = Arc::clone(callback_active);
         move |tx_id: u32,
@@ -573,10 +587,8 @@ fn register_can_globals(
               -> vm::PyResult<()> {
             ensure_tx_allowed(&callback_active, &cancel, vm)?;
             let payload = extract_byte_list(&data_list, vm)?;
-            send_isotp_payload(
-                &tx, &stats, &cancel, channel, is_fd, tx_id, rx_id, &payload, None,
-            )
-            .map_err(|err| vm.new_runtime_error(err))
+            send_isotp_payload_endpoint(&endpoint, &cancel, channel, is_fd, tx_id, rx_id, &payload)
+                .map_err(|err| vm.new_runtime_error(err))
         }
     };
 
@@ -597,8 +609,7 @@ fn register_can_globals(
     }
 
     let make_isotp_requester = |channel: u8, is_fd: bool| {
-        let tx = cmd_tx.clone();
-        let stats = Arc::clone(stats);
+        let endpoint = endpoint.clone();
         let cancel = Arc::clone(stop_flag);
         let callback_active = Arc::clone(callback_active);
         move |tx_id: u32,
@@ -610,9 +621,8 @@ fn register_can_globals(
             ensure_tx_allowed(&callback_active, &cancel, vm)?;
             let timeout = parse_optional_timeout_ms(timeout_ms, ISOTP_DEFAULT_RX_TIMEOUT_MS, vm)?;
             let payload = extract_byte_list(&data_list, vm)?;
-            request_isotp_payload(
-                &tx,
-                &stats,
+            request_isotp_payload_endpoint(
+                &endpoint,
                 &cancel,
                 channel,
                 is_fd,
@@ -1201,6 +1211,450 @@ mod tests {
         }
         let actual = script.last_status.lock().unwrap().clone();
         panic!("script status did not contain {expected:?}; current status: {actual}");
+    }
+
+    #[test]
+    fn can_send_globals_use_the_supplied_endpoint() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let sender = service.register_participant(4).unwrap();
+        let receiver = service.register_participant(8).unwrap();
+        let endpoint = ScriptEndpoint::simulation(sender.clone());
+
+        let script = ScriptEntry::new(
+            "endpoint_send.py",
+            None,
+            r#"
+send_can1(0x123, [1, 2, 3])
+send_fd2(0x18FF0001, [0xAA] * 64)
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&script, "Finished successfully");
+
+        let classic = receiver
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(classic.frame.channel, 1);
+        assert_eq!(classic.frame.id, 0x123);
+        assert!(!classic.frame.is_fd);
+        assert_eq!(classic.frame.data, vec![1, 2, 3]);
+
+        let fd = receiver
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fd.frame.channel, 2);
+        assert_eq!(fd.frame.id, 0x18FF_0001);
+        assert!(fd.frame.is_extended);
+        assert!(fd.frame.is_fd);
+        assert!(fd.frame.brs);
+        assert_eq!(fd.frame.data.len(), 64);
+        assert_eq!(
+            sender.try_receive(),
+            Err(crate::sim::service::SimServiceError::EndpointClosed),
+            "the script endpoint is closed when its VM finishes"
+        );
+    }
+
+    #[test]
+    fn endpoint_send_errors_reach_python() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let sender = service.register_participant(4).unwrap();
+        let endpoint = ScriptEndpoint::simulation(sender);
+
+        let script = ScriptEntry::new(
+            "endpoint_error.py",
+            None,
+            "send_can1(0x200, [0, 1, 2, 3, 4, 5, 6, 7, 8])",
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&script, "classic CAN payload cannot exceed 8 bytes");
+
+        assert!(matches!(
+            script.status(),
+            ScriptStatus::Failed(error) if error.message.contains("classic CAN payload cannot exceed 8 bytes")
+        ));
+    }
+
+    #[test]
+    fn simulation_endpoint_delivers_listener_callbacks() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let frame_sender = service.register_participant(4).unwrap();
+        let script_participant = service.register_participant(8).unwrap();
+        let endpoint = ScriptEndpoint::simulation(script_participant.clone());
+
+        let script = ScriptEntry::new(
+            "sim_listener.py",
+            None,
+            r#"
+import bus
+
+@bus.on_message(0x321, channel=2)
+def handle(message):
+    if (message.id, message.dlc, message.channel) != (0x321, 2, 2):
+        raise RuntimeError("callback fields mismatch")
+    raise RuntimeError("listener received simulation frame")
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&script, "Listening for CAN messages");
+
+        frame_sender
+            .send(crate::sim::bus::SimFrame::classic(2, 0x321, [0xAA, 0xBB]))
+            .unwrap();
+        wait_for_status(&script, "listener received simulation frame");
+        script.stop();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while script.is_running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.is_running.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn simulation_endpoint_wait_matches_and_cancels_on_session_stop() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let frame_sender = service.register_participant(4).unwrap();
+        let script_participant = service.register_participant(8).unwrap();
+        let endpoint = ScriptEndpoint::simulation(script_participant.clone());
+
+        let script = ScriptEntry::new(
+            "sim_wait.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x654, 1000, channel=2)
+def matched(status):
+    if status != 1:
+        raise RuntimeError(f"wait returned {status}")
+    raise RuntimeError("simulation wait matched")
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        script_participant.wait_until_receiving_for_tests();
+        frame_sender
+            .send(crate::sim::bus::SimFrame::classic(2, 0x654, [1, 2, 3]))
+            .unwrap();
+        wait_for_status(&script, "simulation wait matched");
+
+        let stopped_wait = ScriptEntry::new(
+            "sim_wait_cancel.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x777, 30000)
+def cancelled(status):
+    raise RuntimeError(f"cancelled wait returned {status}")
+"#,
+        );
+        let cancel_participant = service.register_participant(8).unwrap();
+        let cancel_endpoint = ScriptEndpoint::simulation(cancel_participant.clone());
+        let (cancel_tx, _cancel_rx) = mpsc::unbounded_channel();
+        stopped_wait.start_with_endpoint(
+            cancel_endpoint,
+            cancel_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        cancel_participant.wait_until_receiving_for_tests();
+        service.stop().unwrap();
+        wait_for_status(&stopped_wait, "cancelled wait returned -1");
+    }
+
+    #[test]
+    fn script_isotp_worker_endpoint_uses_worker_commands_and_reports_queue_errors() {
+        let script = ScriptEntry::new(
+            "worker_isotp.py",
+            None,
+            "send_isotp1(0x7E0, 0x7E8, [0x3E, 0x00])",
+        );
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        script.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&script, "Finished successfully");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let command = loop {
+            match cmd_rx.try_recv() {
+                Ok(command) => break command,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Err(error) => panic!("expected SendCustomFrame: {error}"),
+            }
+        };
+        match command {
+            WorkerCommand::SendCustomFrame {
+                channel,
+                id,
+                is_extended,
+                is_fd,
+                brs,
+                data,
+            } => {
+                assert_eq!(channel, 1);
+                assert_eq!(id, 0x7E0);
+                assert!(!is_extended);
+                assert!(!is_fd);
+                assert!(brs);
+                assert_eq!(data, vec![0x02, 0x3E, 0x00, 0, 0, 0, 0, 0]);
+            }
+            _ => panic!("expected SendCustomFrame"),
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        drop(cmd_rx);
+        let failed = ScriptEntry::new(
+            "worker_isotp_closed.py",
+            None,
+            "send_isotp1(0x7E0, 0x7E8, [0x3E, 0x00])",
+        );
+        failed.start(
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&failed, "Failed to queue CAN frame");
+    }
+
+    #[test]
+    fn simulation_endpoint_isotp_send_and_request_round_trip() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let script_participant = service.register_participant(8).unwrap();
+        let ecu = service.register_participant(16).unwrap();
+        let endpoint = ScriptEndpoint::simulation(script_participant);
+
+        let script = ScriptEntry::new(
+            "sim_isotp_request.py",
+            None,
+            r#"
+response = request_isotp1(0x7E0, 0x7E8, [0x22, 0xF1, 0x90], 1000)
+assert list(response) == [0x62, 0xF1, 0x90], response
+send_isotp_fd2(0x18FF0001, 0x18FF0002, [0xAA] * 20)
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let request = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.frame.channel, 1);
+        assert_eq!(request.frame.id, 0x7E0);
+        assert!(!request.frame.is_fd);
+        assert_eq!(request.frame.data, vec![0x03, 0x22, 0xF1, 0x90, 0, 0, 0, 0]);
+
+        ecu.send(crate::sim::bus::SimFrame::classic(
+            1,
+            0x7E8,
+            vec![0x03, 0x62, 0xF1, 0x90, 0, 0, 0, 0],
+        ))
+        .unwrap();
+        wait_for_status(&script, "Finished successfully");
+
+        let fd = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fd.frame.channel, 2);
+        assert_eq!(fd.frame.id, 0x18FF_0001);
+        assert!(fd.frame.is_extended);
+        assert!(fd.frame.is_fd);
+        assert!(fd.frame.brs);
+        assert_eq!(&fd.frame.data[..2], &[0x00, 0x14]);
+        assert_eq!(fd.frame.data.len(), 24);
+    }
+
+    #[test]
+    fn simulation_endpoint_isotp_multiframe_flow_control_round_trip() {
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let script_participant = service.register_participant(8).unwrap();
+        let ecu = service.register_participant(16).unwrap();
+        let endpoint = ScriptEndpoint::simulation(script_participant);
+
+        let script = ScriptEntry::new(
+            "sim_isotp_multiframe.py",
+            None,
+            r#"
+request = [0x2E, 0xF1, 0x90] + [0x11] * 15
+response = request_isotp1(0x7E0, 0x7E8, request, 1000)
+assert list(response) == [0x62, 0xF1, 0x90] + [0x22] * 17, response
+"#,
+        );
+        let stats = Arc::new(SharedStats::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        script.start_with_endpoint(
+            endpoint,
+            cmd_tx,
+            Arc::clone(&stats),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+
+        let first = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.frame.id, 0x7E0);
+        assert_eq!(
+            &first.frame.data[..8],
+            &[0x10, 0x12, 0x2E, 0xF1, 0x90, 0x11, 0x11, 0x11]
+        );
+
+        ecu.send(crate::sim::bus::SimFrame::classic(
+            1,
+            0x7E8,
+            vec![0x30, 0x00, 0x00, 0, 0, 0, 0, 0],
+        ))
+        .unwrap();
+        let cf1 = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &cf1.frame.data[..8],
+            &[0x21, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]
+        );
+        let cf2 = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &cf2.frame.data[..8],
+            &[0x22, 0x11, 0x11, 0x11, 0x11, 0x11, 0, 0]
+        );
+
+        ecu.send(crate::sim::bus::SimFrame::classic(
+            1,
+            0x7E8,
+            vec![0x10, 0x14, 0x62, 0xF1, 0x90, 0x22, 0x22, 0x22],
+        ))
+        .unwrap();
+        let fc = ecu
+            .receive_timeout(Some(Duration::from_secs(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fc.frame.id, 0x7E0);
+        assert_eq!(fc.frame.data, vec![0x30, 0x00, 0x00, 0, 0, 0, 0, 0]);
+
+        ecu.send(crate::sim::bus::SimFrame::classic(
+            1,
+            0x7E8,
+            vec![0x21, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22],
+        ))
+        .unwrap();
+        ecu.send(crate::sim::bus::SimFrame::classic(
+            1,
+            0x7E8,
+            vec![0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22],
+        ))
+        .unwrap();
+        wait_for_status(&script, "Finished successfully");
+    }
+
+    #[test]
+    fn simulation_endpoint_isotp_errors_and_cancellation_reach_python() {
+        let disabled_service = crate::sim::service::SimulationService::new();
+        disabled_service.start(false, true).unwrap();
+        let disabled_endpoint =
+            ScriptEndpoint::simulation(disabled_service.register_participant(8).unwrap());
+        let disabled_script = ScriptEntry::new(
+            "sim_isotp_disabled.py",
+            None,
+            "send_isotp1(0x7E0, 0x7E8, [0x3E, 0x00])",
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        disabled_script.start_with_endpoint(
+            disabled_endpoint,
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&disabled_script, "simulation channel 1 is disabled");
+
+        let service = crate::sim::service::SimulationService::new();
+        service.start(true, true).unwrap();
+        let timeout_endpoint = ScriptEndpoint::simulation(service.register_participant(8).unwrap());
+        let timeout_script = ScriptEntry::new(
+            "sim_isotp_timeout.py",
+            None,
+            "request_isotp1(0x7E0, 0x7E8, [0x3E, 0x00], 30)",
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        timeout_script.start_with_endpoint(
+            timeout_endpoint,
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        wait_for_status(&timeout_script, "ISO-TP response timeout");
+        assert!(matches!(
+            timeout_script.status(),
+            ScriptStatus::Failed(error) if error.message.contains("ISO-TP response timeout")
+        ));
+
+        let cancel_participant = service.register_participant(8).unwrap();
+        let cancel_endpoint = ScriptEndpoint::simulation(cancel_participant.clone());
+        let cancel_script = ScriptEntry::new(
+            "sim_isotp_cancel.py",
+            None,
+            "request_isotp1(0x7E0, 0x7E8, [0x3E, 0x00], 30000)",
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        cancel_script.start_with_endpoint(
+            cancel_endpoint,
+            cmd_tx,
+            Arc::new(SharedStats::default()),
+            Arc::new(std::sync::Mutex::new(ScriptController::default())),
+        );
+        cancel_participant.wait_until_receiving_for_tests();
+        cancel_script.stop();
+        wait_for_status(&cancel_script, "Script stopped by user");
     }
 
     #[test]

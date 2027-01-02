@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rustpython_vm as vm;
 use vm::{function::OptionalArg, PyObjectRef, VirtualMachine};
 
+use super::endpoint::{ReceiveOutcome, ScriptEndpoint};
 use super::{extract_byte_list, ErrorSink};
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
 
@@ -56,7 +57,7 @@ pub(super) fn register_bus_module(
     callbacks: &Rc<RefCell<Vec<(MessageFilter, PyObjectRef)>>>,
     env_var_callbacks: &Rc<RefCell<Vec<(String, PyObjectRef)>>>,
     cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
-    stats: &Arc<SharedStats>,
+    endpoint: &ScriptEndpoint,
     stop_flag: &Arc<AtomicBool>,
 ) -> vm::PyResult<PyObjectRef> {
     let callback_registry = Rc::clone(callbacks);
@@ -117,7 +118,7 @@ pub(super) fn register_bus_module(
     );
     bus_module.set_attr("on_env_var", on_env_var, vm)?;
 
-    let wait_stats = Arc::clone(stats);
+    let wait_endpoint = endpoint.clone();
     let wait_cancel = Arc::clone(stop_flag);
     let wait_for_message = vm.new_function(
         "wait_for_message",
@@ -132,7 +133,7 @@ pub(super) fn register_bus_module(
             let parsed_id = parse_wait_message_id(message_id, vm);
             let parsed_timeout = parse_wait_timeout_ms(timeout_ms, vm);
             let parsed_channel = parse_channel_arg(channel, vm)?;
-            let stats = Arc::clone(&wait_stats);
+            let endpoint = wait_endpoint.clone();
             let cancel = Arc::clone(&wait_cancel);
 
             let decorator = vm.new_function(
@@ -146,7 +147,7 @@ pub(super) fn register_bus_module(
 
                     let result = match (parsed_id, parsed_timeout) {
                         (Some(id), Some(ms)) => {
-                            wait_for_can_message(&stats, &cancel, id, ms, parsed_channel)
+                            wait_for_can_message(&endpoint, &cancel, id, ms, parsed_channel)
                         }
                         _ => -1,
                     };
@@ -230,6 +231,7 @@ pub(super) fn run_message_listener_loop(
     cyclic_tasks: &Rc<RefCell<Vec<CyclicTxTask>>>,
     message_class: &PyObjectRef,
     main_loop: Option<&PyObjectRef>,
+    endpoint: &ScriptEndpoint,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     stop_flag: &AtomicBool,
@@ -242,18 +244,6 @@ pub(super) fn run_message_listener_loop(
     if handler_count == 0 && env_var_handler_count == 0 && cyclic_count == 0 {
         return "Finished successfully".to_string();
     }
-
-    let subscription = if handler_count > 0 {
-        let (message_tx, message_rx) = std_mpsc::sync_channel(1024);
-        match stats.subscribe_script_messages(message_tx) {
-            Ok((subscription_id, dropped_frames)) => {
-                Some((message_rx, subscription_id, dropped_frames))
-            }
-            Err(error) => return format!("Message subscription failed: {error}"),
-        }
-    } else {
-        None
-    };
 
     let env_var_subscription = if env_var_handler_count > 0 {
         let (env_var_tx, env_var_rx) = std_mpsc::channel();
@@ -281,10 +271,10 @@ pub(super) fn run_message_listener_loop(
     while !stop_flag.load(Ordering::Relaxed) {
         let tick_timeout = next_cyclic_wait(&cyclic_tasks.borrow()).min(Duration::from_millis(50));
 
-        if let Some((message_rx, _, dropped_frames)) = &subscription {
-            match message_rx.recv_timeout(tick_timeout) {
-                Ok(message) => {
-                    let dropped = dropped_frames.swap(0, Ordering::Relaxed);
+        if handler_count > 0 {
+            match endpoint.receive_timeout(tick_timeout) {
+                ReceiveOutcome::Frame(message) => {
+                    let dropped = endpoint.take_dropped_frames();
                     if dropped > 0 {
                         errors.set_status(format!(
                             "Listening for CAN messages ({dropped} queued frame(s) dropped)"
@@ -318,8 +308,8 @@ pub(super) fn run_message_listener_loop(
                         }
                     }
                 }
-                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                ReceiveOutcome::Timeout => {}
+                ReceiveOutcome::Closed(_) => {
                     listener_status = "CAN message subscription closed".to_string();
                     break;
                 }
@@ -380,14 +370,9 @@ pub(super) fn run_message_listener_loop(
         }
     }
 
-    if let Some((_, subscription_id, _)) = subscription {
-        if let Err(error) = stats.unsubscribe_script_messages(subscription_id) {
-            return format!("Message subscription cleanup failed: {error}");
-        }
-        if let Some((_, subscription_id)) = env_var_subscription {
-            if let Err(error) = stats.unsubscribe_script_env_vars(subscription_id) {
-                return format!("Env Var subscription cleanup failed: {error}");
-            }
+    if let Some((_, subscription_id)) = env_var_subscription {
+        if let Err(error) = stats.unsubscribe_script_env_vars(subscription_id) {
+            return format!("Env Var subscription cleanup failed: {error}");
         }
     }
     listener_status
@@ -447,17 +432,12 @@ fn parse_wait_message_id(message_id: PyObjectRef, vm: &VirtualMachine) -> Option
 }
 
 fn wait_for_can_message(
-    stats: &SharedStats,
+    endpoint: &ScriptEndpoint,
     stop_flag: &AtomicBool,
     message_id: u32,
     timeout_ms: f64,
     channel: Option<u8>,
 ) -> i32 {
-    let (wait_tx, wait_rx) = std_mpsc::sync_channel(256);
-    let Ok((sub_id, _)) = stats.subscribe_script_messages(wait_tx) else {
-        return -1;
-    };
-
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_ms / 1000.0);
     let mut result = -1;
 
@@ -470,22 +450,19 @@ fn wait_for_can_message(
             .saturating_duration_since(now)
             .min(Duration::from_millis(20));
 
-        match wait_rx.recv_timeout(slice) {
-            Ok(msg)
-                if msg.id == message_id
-                    && channel.map_or(true, |expected_ch| msg.channel == expected_ch) =>
+        match endpoint.receive_timeout(slice) {
+            ReceiveOutcome::Frame(message)
+                if message.id == message_id
+                    && channel.is_none_or(|expected_ch| message.channel == expected_ch) =>
             {
                 result = 1;
                 break;
             }
-            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            ReceiveOutcome::Frame(_) | ReceiveOutcome::Timeout => {}
+            ReceiveOutcome::Closed(_) => break,
         }
     }
 
-    if stats.unsubscribe_script_messages(sub_id).is_err() {
-        return -1;
-    }
     result
 }
 

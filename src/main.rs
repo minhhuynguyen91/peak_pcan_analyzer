@@ -29,6 +29,7 @@ mod lin;
 mod panel;
 mod replay;
 mod session;
+mod sim;
 mod state;
 mod uds_dtc;
 

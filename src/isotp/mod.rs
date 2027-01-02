@@ -5,12 +5,35 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::state::{CanMessage, SharedStats, WorkerCommand};
 use crate::cdd::CddTransportConfig;
+use crate::state::{CanMessage, SharedStats, WorkerCommand};
 
 const ISOTP_PAD_BYTE: u8 = 0x00;
 const ISOTP_FC_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// Result of waiting for one ISO-TP transport frame.
+pub(crate) enum IsoTpReceive {
+    Frame(CanMessage),
+    Timeout,
+    Closed(String),
+}
+
+/// Transport boundary used by the ISO-TP protocol logic.
+///
+/// The legacy worker command path and the script endpoint implement this so
+/// segmentation, flow control, reassembly, and timeout behavior stay identical
+/// across hardware and simulation.
+pub(crate) trait IsoTpTransport {
+    fn send_frame(
+        &self,
+        channel: u8,
+        id: u32,
+        is_fd: bool,
+        brs: bool,
+        data: Vec<u8>,
+    ) -> Result<(), String>;
+    fn receive_frame(&self, timeout: Duration) -> IsoTpReceive;
+}
 
 #[derive(Default)]
 pub struct IsoTpReassembler {
@@ -164,8 +187,8 @@ pub fn decode_uds_response_summary(pdu: &[u8]) -> (bool, String) {
             _ => "NegativeResponse",
         };
         return (
-        false,
-        format!("NRC 0x{nrc:02X} ({nrc_text}) for SID 0x{req_sid:02X}"),
+            false,
+            format!("NRC 0x{nrc:02X} ({nrc_text}) for SID 0x{req_sid:02X}"),
         );
     }
 
@@ -231,87 +254,151 @@ pub fn send_uds_payload_with_transport(
     transport: &CddTransportConfig,
     existing_rx: Option<&std_mpsc::Receiver<CanMessage>>,
 ) -> Result<(), String> {
+    let frames = prepare_isotp_frames(payload, transport)?;
+    let receiver = if frames.len() == 1 {
+        LegacyReceiver::None
+    } else if let Some(rx) = existing_rx {
+        LegacyReceiver::Borrowed(rx)
+    } else {
+        let (msg_tx, msg_rx) = std_mpsc::sync_channel(256);
+        let (subscription_id, _) = stats.subscribe_script_messages(msg_tx)?;
+        LegacyReceiver::Owned {
+            stats,
+            subscription_id,
+            receiver: msg_rx,
+        }
+    };
+    let worker = WorkerIsoTpTransport { tx, receiver };
+    send_isotp_frames_via(&worker, cancel, channel, tx_id, rx_id, &frames, transport)
+}
+
+fn prepare_isotp_frames(
+    payload: &[u8],
+    transport: &CddTransportConfig,
+) -> Result<Vec<Vec<u8>>, String> {
     if payload.is_empty() {
         return Err("ISO-TP payload cannot be empty".to_string());
     }
     if payload.len() > 4095 {
         return Err("ISO-TP payload exceeds 4095-byte limit".to_string());
     }
+    Ok(build_isotp_tx_frames(payload, transport))
+}
 
-    let frames = build_isotp_tx_frames(payload, transport);
+#[allow(clippy::too_many_arguments)]
+fn send_isotp_frames_via<T: IsoTpTransport + ?Sized>(
+    transport: &T,
+    cancel: &AtomicBool,
+    channel: u8,
+    tx_id: u32,
+    rx_id: u32,
+    frames: &[Vec<u8>],
+    config: &CddTransportConfig,
+) -> Result<(), String> {
     if frames.len() == 1 {
         return send_raw_uds_frame(
-            tx,
+            transport,
             cancel,
             channel,
-            transport.use_can_fd,
+            config.use_can_fd,
             tx_id,
             &frames[0],
-            transport.brs,
+            config.brs,
         );
     }
 
-    let mut owned_sub: Option<(u64, std_mpsc::Receiver<CanMessage>)> = None;
-    let fc_rx: &std_mpsc::Receiver<CanMessage> = if let Some(rx) = existing_rx {
-        rx
-    } else {
-        let (fc_tx, rx) = std_mpsc::sync_channel(256);
-        let (sub_id, _) = stats.subscribe_script_messages(fc_tx)?;
-        owned_sub = Some((sub_id, rx));
-        &owned_sub.as_ref().unwrap().1
-    };
+    send_raw_uds_frame(
+        transport,
+        cancel,
+        channel,
+        config.use_can_fd,
+        tx_id,
+        &frames[0],
+        config.brs,
+    )?;
 
-    let transfer_result = (|| -> Result<(), String> {
-        send_raw_uds_frame(
-            tx,
-            cancel,
-            channel,
-            transport.use_can_fd,
-            tx_id,
-            &frames[0],
-            transport.brs,
-        )?;
+    let (mut block_size, mut st_min) = wait_for_flow_control(transport, cancel, channel, rx_id)?;
+    let mut offset = 1usize;
 
-        let (mut block_size, mut st_min) = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
-        let mut offset = 1usize;
-        let mut frames_in_block: u8 = 0;
-
-        while offset < frames.len() {
-            if !st_min.is_zero() {
-                sleep_interruptible(st_min, cancel)?;
-            }
-
-            let mut count: u8 = 0;
-            while offset < frames.len() && (block_size == 0 || count < block_size) {
-                send_raw_uds_frame(
-                    tx,
-                    cancel,
-                    channel,
-                    transport.use_can_fd,
-                    tx_id,
-                    &frames[offset],
-                    transport.brs,
-                )?;
-                offset += 1;
-                count = count.wrapping_add(1);
-                frames_in_block = frames_in_block.wrapping_add(1);
-            }
-
-            if offset < frames.len() && block_size > 0 {
-                let next_fc = wait_for_flow_control(fc_rx, cancel, channel, rx_id)?;
-                block_size = next_fc.0;
-                st_min = next_fc.1;
-                frames_in_block = 0;
-            }
+    while offset < frames.len() {
+        if !st_min.is_zero() {
+            sleep_interruptible(st_min, cancel)?;
         }
 
-        Ok(())
-    })();
+        let mut count: u8 = 0;
+        while offset < frames.len() && (block_size == 0 || count < block_size) {
+            send_raw_uds_frame(
+                transport,
+                cancel,
+                channel,
+                config.use_can_fd,
+                tx_id,
+                &frames[offset],
+                config.brs,
+            )?;
+            offset += 1;
+            count = count.wrapping_add(1);
+        }
 
-    if let Some((sub_id, _)) = owned_sub {
-        let _ = stats.unsubscribe_script_messages(sub_id);
+        if offset < frames.len() && block_size > 0 {
+            let next_fc = wait_for_flow_control(transport, cancel, channel, rx_id)?;
+            block_size = next_fc.0;
+            st_min = next_fc.1;
+        }
     }
-    transfer_result
+
+    Ok(())
+}
+
+/// Send a complete UDS PDU through an endpoint-backed transport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_isotp_payload_via<T: IsoTpTransport + ?Sized>(
+    transport: &T,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    payload: &[u8],
+) -> Result<(), String> {
+    let config = CddTransportConfig {
+        use_can_fd: is_fd,
+        ..Default::default()
+    };
+    let frames = prepare_isotp_frames(payload, &config)?;
+    send_isotp_frames_via(transport, cancel, channel, tx_id, rx_id, &frames, &config)
+}
+
+/// Receive and reassemble a UDS PDU through an endpoint-backed transport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn receive_isotp_payload_via<T: IsoTpTransport + ?Sized>(
+    transport: &T,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    receive_uds_payload_via_impl(
+        transport, cancel, channel, is_fd, tx_id, rx_id, timeout, false,
+    )
+}
+
+/// Send a UDS request and receive its response through one transport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_isotp_payload_via<T: IsoTpTransport + ?Sized>(
+    transport: &T,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    rx_id: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    send_isotp_payload_via(transport, cancel, channel, is_fd, tx_id, rx_id, payload)?;
+    receive_isotp_payload_via(transport, cancel, channel, is_fd, tx_id, rx_id, timeout)
 }
 
 /// Wait for a complete UDS response PDU over ISO-TP. NRC 0x78 (Response
@@ -321,7 +408,7 @@ pub fn send_uds_payload_with_transport(
 #[allow(clippy::too_many_arguments)]
 pub fn receive_uds_payload(
     tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
-    stats: &SharedStats,
+    _stats: &SharedStats,
     cancel: &AtomicBool,
     channel: u8,
     is_fd: bool,
@@ -330,17 +417,12 @@ pub fn receive_uds_payload(
     msg_rx: &std_mpsc::Receiver<CanMessage>,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    receive_uds_payload_impl(
+    let worker = WorkerIsoTpTransport {
         tx,
-        stats,
-        cancel,
-        channel,
-        is_fd,
-        tx_id,
-        rx_id,
-        msg_rx,
-        timeout,
-        false,
+        receiver: LegacyReceiver::Borrowed(msg_rx),
+    };
+    receive_uds_payload_via_impl(
+        &worker, cancel, channel, is_fd, tx_id, rx_id, timeout, false,
     )
 }
 
@@ -349,7 +431,7 @@ pub fn receive_uds_payload(
 #[allow(clippy::too_many_arguments)]
 pub fn receive_uds_payload_pending(
     tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
-    stats: &SharedStats,
+    _stats: &SharedStats,
     cancel: &AtomicBool,
     channel: u8,
     is_fd: bool,
@@ -360,29 +442,21 @@ pub fn receive_uds_payload_pending(
     p2_star: Duration,
 ) -> Result<Vec<u8>, String> {
     let budget = if p2_star > p2 { p2_star } else { p2 };
-    receive_uds_payload_impl(
+    let worker = WorkerIsoTpTransport {
         tx,
-        stats,
-        cancel,
-        channel,
-        is_fd,
-        tx_id,
-        rx_id,
-        msg_rx,
-        budget,
-        true,
-    )
+        receiver: LegacyReceiver::Borrowed(msg_rx),
+    };
+    receive_uds_payload_via_impl(&worker, cancel, channel, is_fd, tx_id, rx_id, budget, true)
 }
 
-fn receive_uds_payload_impl(
-    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
-    _stats: &SharedStats,
+#[allow(clippy::too_many_arguments)]
+fn receive_uds_payload_via_impl<T: IsoTpTransport + ?Sized>(
+    transport: &T,
     cancel: &AtomicBool,
     channel: u8,
     is_fd: bool,
     tx_id: u32,
     rx_id: u32,
-    msg_rx: &std_mpsc::Receiver<CanMessage>,
     timeout: Duration,
     pending_mode: bool,
 ) -> Result<Vec<u8>, String> {
@@ -407,21 +481,19 @@ fn receive_uds_payload_impl(
             .saturating_duration_since(now)
             .min(Duration::from_millis(20));
 
-        let msg = match msg_rx.recv_timeout(slice) {
-            Ok(msg)
+        let msg = match transport.receive_frame(slice) {
+            IsoTpReceive::Frame(msg)
                 if msg.channel == channel && msg.id == rx_id && !msg.data.is_empty() =>
             {
                 msg
             }
-            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("CAN message subscription closed".to_string());
-            }
+            IsoTpReceive::Frame(_) | IsoTpReceive::Timeout => continue,
+            IsoTpReceive::Closed(error) => return Err(error),
         };
 
         // The ECU started a multi-frame response: acknowledge it with FC.
         if msg.data[0] >> 4 == 0x1 {
-            let _ = send_flow_control(tx, cancel, channel, is_fd, tx_id, 0x00, 0x00);
+            let _ = send_flow_control_via(transport, cancel, channel, is_fd, tx_id, 0x00, 0x00);
         }
 
         if let Some(pdu) = reassembler.on_rx_frame(&msg.data) {
@@ -451,13 +523,30 @@ pub fn send_flow_control(
     block_size: u8,
     st_min: u8,
 ) -> Result<(), String> {
-    let mut fc = vec![0x30, block_size, st_min];
-    pad_uds_frame(&mut fc, is_fd);
-    send_raw_uds_frame(tx, cancel, channel, is_fd, tx_id, &fc, true)
+    let worker = WorkerIsoTpTransport {
+        tx,
+        receiver: LegacyReceiver::None,
+    };
+    send_flow_control_via(&worker, cancel, channel, is_fd, tx_id, block_size, st_min)
 }
 
-fn send_raw_uds_frame(
-    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+#[allow(clippy::too_many_arguments)]
+fn send_flow_control_via<T: IsoTpTransport + ?Sized>(
+    transport: &T,
+    cancel: &AtomicBool,
+    channel: u8,
+    is_fd: bool,
+    tx_id: u32,
+    block_size: u8,
+    st_min: u8,
+) -> Result<(), String> {
+    let mut fc = vec![0x30, block_size, st_min];
+    pad_uds_frame(&mut fc, is_fd);
+    send_raw_uds_frame(transport, cancel, channel, is_fd, tx_id, &fc, true)
+}
+
+fn send_raw_uds_frame<T: IsoTpTransport + ?Sized>(
+    transport: &T,
     cancel: &AtomicBool,
     channel: u8,
     is_fd: bool,
@@ -470,15 +559,80 @@ fn send_raw_uds_frame(
     }
     let mut data = data.to_vec();
     pad_uds_frame(&mut data, is_fd);
-    tx.send(WorkerCommand::SendCustomFrame {
-        channel,
-        id: tx_id,
-        is_extended: tx_id > 0x7FF,
-        is_fd,
-        brs,
-        data,
-    })
-    .map_err(|_| "Failed to queue CAN frame".to_string())
+    transport.send_frame(channel, tx_id, is_fd, brs, data)
+}
+
+enum LegacyReceiver<'a> {
+    Borrowed(&'a std_mpsc::Receiver<CanMessage>),
+    Owned {
+        stats: &'a SharedStats,
+        subscription_id: u64,
+        receiver: std_mpsc::Receiver<CanMessage>,
+    },
+    None,
+}
+
+impl LegacyReceiver<'_> {
+    fn as_receiver(&self) -> Option<&std_mpsc::Receiver<CanMessage>> {
+        match self {
+            Self::Borrowed(receiver) => Some(receiver),
+            Self::Owned { receiver, .. } => Some(receiver),
+            Self::None => None,
+        }
+    }
+}
+
+impl Drop for LegacyReceiver<'_> {
+    fn drop(&mut self) {
+        if let Self::Owned {
+            stats,
+            subscription_id,
+            ..
+        } = self
+        {
+            let _ = stats.unsubscribe_script_messages(*subscription_id);
+        }
+    }
+}
+
+struct WorkerIsoTpTransport<'a> {
+    tx: &'a tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    receiver: LegacyReceiver<'a>,
+}
+
+impl IsoTpTransport for WorkerIsoTpTransport<'_> {
+    fn send_frame(
+        &self,
+        channel: u8,
+        id: u32,
+        is_fd: bool,
+        brs: bool,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        self.tx
+            .send(WorkerCommand::SendCustomFrame {
+                channel,
+                id,
+                is_extended: id > 0x7FF,
+                is_fd,
+                brs,
+                data,
+            })
+            .map_err(|_| "Failed to queue CAN frame".to_string())
+    }
+
+    fn receive_frame(&self, timeout: Duration) -> IsoTpReceive {
+        let Some(receiver) = self.receiver.as_receiver() else {
+            return IsoTpReceive::Closed("CAN message subscription closed".to_string());
+        };
+        match receiver.recv_timeout(timeout) {
+            Ok(message) => IsoTpReceive::Frame(message),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => IsoTpReceive::Timeout,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                IsoTpReceive::Closed("CAN message subscription closed".to_string())
+            }
+        }
+    }
 }
 
 fn pad_uds_frame(buf: &mut Vec<u8>, is_fd: bool) {
@@ -518,8 +672,8 @@ fn sleep_interruptible(duration: Duration, cancel: &AtomicBool) -> Result<(), St
     Ok(())
 }
 
-fn wait_for_flow_control(
-    rx: &std_mpsc::Receiver<CanMessage>,
+fn wait_for_flow_control<T: IsoTpTransport + ?Sized>(
+    transport: &T,
     cancel: &AtomicBool,
     channel: u8,
     rx_id: u32,
@@ -529,15 +683,19 @@ fn wait_for_flow_control(
     while !cancel.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= deadline {
-            return Err(format!("ISO-TP Flow Control timeout waiting for 0x{rx_id:X}"));
+            return Err(format!(
+                "ISO-TP Flow Control timeout waiting for 0x{rx_id:X}"
+            ));
         }
 
         let slice = deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(20));
 
-        match rx.recv_timeout(slice) {
-            Ok(msg) if msg.channel == channel && msg.id == rx_id && msg.data.len() >= 3 => {
+        match transport.receive_frame(slice) {
+            IsoTpReceive::Frame(msg)
+                if msg.channel == channel && msg.id == rx_id && msg.data.len() >= 3 =>
+            {
                 let pci_type = msg.data[0] >> 4;
                 if pci_type != 0x3 {
                     continue;
@@ -560,10 +718,8 @@ fn wait_for_flow_control(
                     }
                 }
             }
-            Ok(_) | Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("CAN message subscription closed".to_string());
-            }
+            IsoTpReceive::Frame(_) | IsoTpReceive::Timeout => {}
+            IsoTpReceive::Closed(error) => return Err(error),
         }
     }
 
@@ -608,7 +764,10 @@ mod tests {
     fn classic_single_frame_pads_and_uses_low_nibble_length() {
         let frames = build_isotp_tx_frames(&[0x22, 0xF1, 0x90], &classic_config(true, 0xCC));
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0], vec![0x03, 0x22, 0xF1, 0x90, 0xCC, 0xCC, 0xCC, 0xCC]);
+        assert_eq!(
+            frames[0],
+            vec![0x03, 0x22, 0xF1, 0x90, 0xCC, 0xCC, 0xCC, 0xCC]
+        );
     }
 
     #[test]
@@ -637,7 +796,10 @@ mod tests {
         let frames = build_isotp_tx_frames(&pdu, &cfg);
         // 6 bytes in FF, then ceil(194/7) = 28 consecutive frames.
         assert_eq!(frames.len(), 29);
-        assert_eq!(frames[15][0], 0x2F, "fifteenth CF carries sequence number 0xF");
+        assert_eq!(
+            frames[15][0], 0x2F,
+            "fifteenth CF carries sequence number 0xF"
+        );
         assert_eq!(frames[16][0], 0x20, "sequence number wraps back to 0x0");
     }
 
@@ -669,7 +831,10 @@ mod tests {
     fn reassembler_ignores_empty_and_unknown_pci_frames() {
         let mut r = IsoTpReassembler::default();
         assert_eq!(r.on_rx_frame(&[]), None);
-        assert_eq!(r.on_rx_frame(&[0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(
+            r.on_rx_frame(&[0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
         assert_eq!(r.on_rx_frame(&[0x50, 0x01]), None);
     }
 
@@ -677,7 +842,9 @@ mod tests {
     fn fd_single_frame_clears_stale_multi_frame_state() {
         let mut r = IsoTpReassembler::default();
         assert_eq!(r.on_rx_frame(&[0x10, 0x20, 1, 2, 3, 4, 5, 6]), None);
-        let pdu = vec![0x22, 0xF1, 0x90, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+        let pdu = vec![
+            0x22, 0xF1, 0x90, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        ];
         let mut sf = vec![0x00, pdu.len() as u8];
         sf.extend_from_slice(&pdu);
         assert_eq!(r.on_rx_frame(&sf), Some(pdu));
@@ -687,7 +854,10 @@ mod tests {
 
     #[test]
     fn decode_uds_response_summary_classifies_positive_and_negative() {
-        assert_eq!(decode_uds_response_summary(&[]), (false, "Empty PDU".to_string()));
+        assert_eq!(
+            decode_uds_response_summary(&[]),
+            (false, "Empty PDU".to_string())
+        );
         assert_eq!(
             decode_uds_response_summary(&[0x62, 0xF1, 0x90]),
             (true, "Positive Response (SID 0x62)".to_string())
