@@ -3,7 +3,9 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::dbc::DbcDatabase;
 use crate::state::WorkerCommand;
+use crate::tx_generator::fault::OutboundCanFrame;
 use crate::tx_generator::TxMessageEntry;
+use crate::ui::simulation::SimulationGeneratorHandle;
 use crate::ui::theme::AppColors;
 
 #[allow(clippy::too_many_arguments)]
@@ -12,6 +14,7 @@ pub(super) fn render_channel_tx_table(
     title: &str,
     can_transmit: bool,
     is_simulation: bool,
+    sim_gen: Option<&SimulationGeneratorHandle>,
     entries: &mut Vec<TxMessageEntry>,
     dbc: &DbcDatabase,
     selected: &mut Option<(u8, usize)>,
@@ -243,7 +246,7 @@ pub(super) fn render_channel_tx_table(
                         // 7. Cyclic Active
                         row.col(|ui| {
                             let disabled_tip = if is_simulation {
-                                "Interactive TX Generator is not available in simulation yet"
+                                "Enable CAN protocol & start simulation to transmit"
                             } else {
                                 "Enable CAN protocol & start hardware to transmit"
                             };
@@ -261,7 +264,7 @@ pub(super) fn render_channel_tx_table(
                         // 8. Event Send (sends zero-padded/clamped payload matching selected DLC)
                         row.col(|ui| {
                             let disabled_tip = if is_simulation {
-                                "Interactive TX Generator is not available in simulation yet"
+                                "Enable CAN protocol & start simulation to transmit"
                             } else {
                                 "Enable CAN protocol & start hardware to transmit"
                             };
@@ -270,14 +273,27 @@ pub(super) fn render_channel_tx_table(
                                 .on_disabled_hover_text(disabled_tip);
                             if send_btn.clicked() && can_transmit {
                                 *selected = Some((channel, idx));
-                                let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
-                                    channel,
-                                    id: entry.id,
-                                    is_extended: entry.is_extended,
-                                    is_fd: entry.is_fd,
-                                    brs: true,
-                                    data: entry.payload_for_tx(),
-                                });
+                                if is_simulation {
+                                    if let Some(sim) = sim_gen {
+                                        let frame = OutboundCanFrame::new(
+                                            channel,
+                                            entry.id,
+                                            entry.is_extended,
+                                            entry.is_fd,
+                                            entry.payload_for_tx(),
+                                        );
+                                        let _ = sim.send_frame(frame);
+                                    }
+                                } else {
+                                    let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
+                                        channel,
+                                        id: entry.id,
+                                        is_extended: entry.is_extended,
+                                        is_fd: entry.is_fd,
+                                        brs: true,
+                                        data: entry.payload_for_tx(),
+                                    });
+                                }
                             }
                         });
 

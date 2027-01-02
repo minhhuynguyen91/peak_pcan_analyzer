@@ -18,6 +18,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::mpsc;
 
+use super::simulation::SimulationGeneratorHandle;
 use super::theme::{self, AppColors};
 use super::{PcanProFdApp, TraceUiState};
 use crate::dbc::{pack_signal_bits, DbcDatabase, DbcMessage, DbcMessageSignal};
@@ -972,8 +973,9 @@ pub(super) fn trigger_rule_now(
     stats: &SharedStats,
     store: &mut FaultStore,
     is_simulation: bool,
+    sim_gen: Option<&SimulationGeneratorHandle>,
 ) {
-    if is_simulation {
+    if is_simulation && sim_gen.is_none() {
         return;
     }
     let Some(rule) = store.find(rule_id).cloned() else {
@@ -1025,14 +1027,20 @@ pub(super) fn trigger_rule_now(
         }
     }
     for tx in &frames {
-        let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
-            channel: tx.channel,
-            id: tx.can_id,
-            is_extended: tx.is_extended,
-            is_fd: tx.is_fd,
-            brs: tx.brs,
-            data: tx.data.clone(),
-        });
+        if is_simulation {
+            if let Some(sim) = sim_gen {
+                let _ = sim.send_raw(tx);
+            }
+        } else {
+            let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
+                channel: tx.channel,
+                id: tx.can_id,
+                is_extended: tx.is_extended,
+                is_fd: tx.is_fd,
+                brs: tx.brs,
+                data: tx.data.clone(),
+            });
+        }
     }
     if injected {
         if let Some(stored) = store.find_mut(rule_id) {
@@ -1064,6 +1072,7 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     let trace_ui = Arc::clone(&app.trace_ui);
     let cmd_tx = app.cmd_tx.clone();
     let is_simulation = app.is_simulation_mode();
+    let sim_gen = app.sim_session.as_ref().map(|s| s.generator_handle());
     let dark_mode = app.dark_mode;
     let is_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let viewport_is_open = Arc::clone(&is_open);
@@ -1107,8 +1116,9 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                 return;
             };
 
+            let controls_locked = is_simulation && !stats.is_running.load(Ordering::Relaxed);
             egui::TopBottomPanel::top("fault_master_bar").show(popup_ctx, |ui| {
-                render_master_bar(ui, &mut store, &stats, is_simulation, dark_mode);
+                render_master_bar(ui, &mut store, &stats, controls_locked, dark_mode);
             });
 
             let preview = current_preview(&ui_state, &targets, &store);
@@ -1138,6 +1148,8 @@ pub fn render_fault_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
                                 &cmd_tx,
                                 &stats,
                                 is_simulation,
+                                controls_locked,
+                                sim_gen.as_ref(),
                                 dark_mode,
                             );
                         });
@@ -1156,7 +1168,7 @@ fn render_master_bar(
     ui: &mut egui::Ui,
     store: &mut FaultStore,
     stats: &SharedStats,
-    is_simulation: bool,
+    controls_locked: bool,
     dark_mode: bool,
 ) {
     ui.add_space(6.0);
@@ -1171,13 +1183,13 @@ fn render_master_bar(
         };
         if ui
             .add_enabled(
-                !is_simulation,
+                !controls_locked,
                 egui::Button::new(master_label).selected(master),
             )
             .on_hover_text("Bypass every fault rule without disarming them")
-            .on_disabled_hover_text("Fault injection is not available in simulation yet")
+            .on_disabled_hover_text("Start simulation measurement to arm or bypass faults")
             .clicked()
-            && !is_simulation
+            && !controls_locked
         {
             master = !master;
             store.master_enabled = master;
@@ -1210,15 +1222,15 @@ fn render_master_bar(
             .fill(AppColors::stop_red(dark_mode))
             .corner_radius(egui::CornerRadius::same(5));
             if ui
-                .add_enabled(!is_simulation && active > 0, stop_btn)
+                .add_enabled(!controls_locked && active > 0, stop_btn)
                 .on_hover_text("Disarm every fault rule immediately")
-                .on_disabled_hover_text(if is_simulation {
-                    "Fault injection is not available in simulation yet"
+                .on_disabled_hover_text(if controls_locked {
+                    "Start simulation measurement to manage faults"
                 } else {
                     "No active fault rules to disarm"
                 })
                 .clicked()
-                && !is_simulation
+                && !controls_locked
             {
                 let disarmed = store.stop_all();
                 stats.push_console_log(ConsoleLogEntry {

@@ -7,11 +7,102 @@ use crate::filter::TraceFrame;
 use crate::sim::bus::{AcceptedFrame, ParticipantId, SimFrame};
 use crate::sim::service::{MonitorHandle, ParticipantHandle, SimServiceError, SimulationService};
 use crate::state::{ChannelProtocol, SharedStats};
+use crate::tx_generator::fault::OutboundCanFrame;
 
 use super::toolbar::{parse_can_arb_bitrate, parse_can_data_bitrate};
 
 const GUI_ENDPOINT_CAPACITY: usize = 4096;
 const MONITOR_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const PERIODIC_TX_TICK: Duration = Duration::from_millis(5);
+
+/// Cloneable handle for GUI TX Generator and Fault Trigger Now to publish
+/// frames through the active simulation's generator participant.
+#[derive(Clone)]
+pub struct SimulationGeneratorHandle {
+    stats: Arc<SharedStats>,
+    generator: ParticipantHandle,
+    open_channels: [bool; 2],
+}
+
+impl SimulationGeneratorHandle {
+    pub fn generator_id(&self) -> ParticipantId {
+        self.generator.id()
+    }
+
+    /// Runs the shared pre-acceptance fault pipeline once and sends resulting
+    /// frames through the generator participant.
+    pub fn send_frame(&self, frame: OutboundCanFrame) -> Result<(), String> {
+        if !channel_is_open(self.open_channels, frame.channel) {
+            return Err(format!(
+                "TX failed: Channel {} is disabled or not configured for CAN.",
+                frame.channel
+            ));
+        }
+        submit_with_faults(&self.stats, &self.generator, self.open_channels, frame)
+    }
+
+    /// Sends an already-fault-processed frame (e.g. from `trigger_rule_now`)
+    /// through the generator participant.
+    pub fn send_raw(&self, frame: &OutboundCanFrame) -> Result<(), String> {
+        if !channel_is_open(self.open_channels, frame.channel) {
+            return Err(format!(
+                "TX failed: Channel {} is disabled or not configured for CAN.",
+                frame.channel
+            ));
+        }
+        self.generator
+            .send(SimFrame::new(
+                frame.channel,
+                frame.can_id,
+                frame.is_extended,
+                frame.is_fd,
+                frame.brs,
+                frame.data.clone(),
+            ))
+            .map_err(|err| format!("Simulation TX failed on Channel {}: {err}", frame.channel))
+    }
+}
+
+fn channel_is_open(open_channels: [bool; 2], channel: u8) -> bool {
+    match channel {
+        1 => open_channels[0],
+        2 => open_channels[1],
+        _ => false,
+    }
+}
+
+fn clear_tx_last_sent(stats: &SharedStats) {
+    if let Ok(mut tx_list) = stats.tx_list.lock() {
+        for entry in &mut tx_list.can1_entries {
+            entry.last_sent = None;
+        }
+        for entry in &mut tx_list.can2_entries {
+            entry.last_sent = None;
+        }
+    }
+}
+
+fn submit_with_faults(
+    stats: &SharedStats,
+    participant: &ParticipantHandle,
+    open_channels: [bool; 2],
+    frame: OutboundCanFrame,
+) -> Result<(), String> {
+    let plan = stats.plan_outbound_tx(frame, open_channels);
+    for tx in plan.frames {
+        participant
+            .send(SimFrame::new(
+                tx.channel,
+                tx.can_id,
+                tx.is_extended,
+                tx.is_fd,
+                tx.brs,
+                tx.data,
+            ))
+            .map_err(|err| format!("Simulation TX failed on Channel {}: {err}", tx.channel))?;
+    }
+    Ok(())
+}
 
 /// Configuration snapshot used to start a [`GuiSimulationSession`].
 #[derive(Clone, Debug)]
@@ -29,9 +120,12 @@ pub struct GuiSimulationConfig<'a> {
 pub struct GuiSimulationSession {
     service: SimulationService,
     tx: ParticipantHandle,
+    generator: ParticipantHandle,
     monitor: MonitorHandle,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
+    tx_stop: Arc<AtomicBool>,
+    tx_thread: Option<JoinHandle<()>>,
     stats: Arc<SharedStats>,
     can1_can_enabled: bool,
     can2_can_enabled: bool,
@@ -58,9 +152,21 @@ impl GuiSimulationSession {
             }
         };
 
+        let generator = match service.register_participant(GUI_ENDPOINT_CAPACITY) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = tx.close();
+                let _ = service.stop();
+                return Err(format!(
+                    "Failed to register simulation generator participant: {err}"
+                ));
+            }
+        };
+
         let monitor = match service.register_monitor(GUI_ENDPOINT_CAPACITY) {
             Ok(handle) => handle,
             Err(err) => {
+                let _ = generator.close();
                 let _ = tx.close();
                 let _ = service.stop();
                 return Err(format!("Failed to register simulation monitor: {err}"));
@@ -88,6 +194,7 @@ impl GuiSimulationSession {
                 }
             }
         }
+        clear_tx_last_sent(&stats);
         stats.reset_env_vars_on_restart();
         stats.set_error(None);
         stats.is_running.store(true, Ordering::Relaxed);
@@ -97,28 +204,70 @@ impl GuiSimulationSession {
         let pump_stats = Arc::clone(&stats);
         let pump_stop_flag = Arc::clone(&pump_stop);
         let tx_participant_id = tx.id();
+        let generator_participant_id = generator.id();
 
         let pump_thread = match thread::Builder::new()
             .name("sim-gui-monitor-pump".to_string())
             .spawn(move || {
-                run_monitor_pump(pump_monitor, pump_stats, pump_stop_flag, tx_participant_id);
+                run_monitor_pump(
+                    pump_monitor,
+                    pump_stats,
+                    pump_stop_flag,
+                    tx_participant_id,
+                    generator_participant_id,
+                );
             }) {
             Ok(handle) => handle,
             Err(err) => {
                 stats.is_running.store(false, Ordering::Relaxed);
                 let _ = monitor.close();
+                let _ = generator.close();
                 let _ = tx.close();
                 let _ = service.stop();
                 return Err(format!("Failed to spawn simulation monitor pump: {err}"));
             }
         };
 
+        let tx_stop = Arc::new(AtomicBool::new(false));
+        let periodic_stats = Arc::clone(&stats);
+        let periodic_generator = generator.clone();
+        let periodic_stop_flag = Arc::clone(&tx_stop);
+        let open_channels = [can1_can_enabled, can2_can_enabled];
+
+        let tx_thread = match thread::Builder::new()
+            .name("sim-gui-periodic-tx".to_string())
+            .spawn(move || {
+                run_periodic_tx_loop(
+                    periodic_stats,
+                    periodic_generator,
+                    periodic_stop_flag,
+                    open_channels,
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stats.is_running.store(false, Ordering::Relaxed);
+                pump_stop.store(true, Ordering::Relaxed);
+                let _ = service.stop();
+                let _ = pump_thread.join();
+                let _ = monitor.close();
+                let _ = generator.close();
+                let _ = tx.close();
+                return Err(format!(
+                    "Failed to spawn simulation periodic TX loop: {err}"
+                ));
+            }
+        };
+
         Ok(Self {
             service,
             tx,
+            generator,
             monitor,
             pump_stop,
             pump_thread: Some(pump_thread),
+            tx_stop,
+            tx_thread: Some(tx_thread),
             stats,
             can1_can_enabled,
             can2_can_enabled,
@@ -126,19 +275,36 @@ impl GuiSimulationSession {
         })
     }
 
+    pub fn service(&self) -> &SimulationService {
+        &self.service
+    }
+
+    pub fn register_participant(
+        &self,
+        capacity: usize,
+    ) -> Result<ParticipantHandle, SimServiceError> {
+        self.service.register_participant(capacity)
+    }
+
+    pub fn generator_handle(&self) -> SimulationGeneratorHandle {
+        SimulationGeneratorHandle {
+            stats: Arc::clone(&self.stats),
+            generator: self.generator.clone(),
+            open_channels: [self.can1_can_enabled, self.can2_can_enabled],
+        }
+    }
+
     /// Transmits a Quick TX test frame on the requested CAN channel using the
-    /// same frame format as hardware `SendTestFrame`.
+    /// same frame format as hardware `SendTestFrame`, routed through the shared
+    /// fault-injection pipeline.
     pub fn send_quick_tx(&self, channel: u8) -> Result<(), String> {
-        let can_active = match channel {
-            1 => self.can1_can_enabled,
-            2 => self.can2_can_enabled,
-            other => {
-                return Err(format!(
-                    "Quick TX failed: invalid CAN channel {other} (expected 1 or 2)."
-                ));
-            }
-        };
-        if !can_active {
+        let open_channels = [self.can1_can_enabled, self.can2_can_enabled];
+        if !(1..=2).contains(&channel) {
+            return Err(format!(
+                "Quick TX failed: invalid CAN channel {channel} (expected 1 or 2)."
+            ));
+        }
+        if !channel_is_open(open_channels, channel) {
             return Err(format!(
                 "Quick TX failed: Channel {channel} is disabled or not configured for CAN."
             ));
@@ -146,27 +312,31 @@ impl GuiSimulationSession {
 
         let id = if channel == 1 { 0x101 } else { 0x102 };
         let payload = vec![channel, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
-        let frame = SimFrame::new(channel, id, false, true, true, payload);
-        self.tx
-            .send(frame)
-            .map_err(|err| format!("Simulation Quick TX failed on Channel {channel}: {err}"))
+        let frame = OutboundCanFrame::new(channel, id, false, true, payload).with_brs(true);
+        submit_with_faults(&self.stats, &self.tx, open_channels, frame)
     }
 
-    /// Stops the simulation service, joins the monitor pump thread, and closes
-    /// all GUI handles. Idempotent.
+    /// Stops all periodic TX timers, stops the simulation service, joins
+    /// background threads, and closes all GUI handles. Idempotent.
     pub fn stop(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
         self.stats.is_running.store(false, Ordering::Relaxed);
+        self.tx_stop.store(true, Ordering::Relaxed);
         self.pump_stop.store(true, Ordering::Relaxed);
         let _ = self.service.stop();
+        if let Some(handle) = self.tx_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.pump_thread.take() {
             let _ = handle.join();
         }
         let _ = self.tx.close();
+        let _ = self.generator.close();
         let _ = self.monitor.close();
+        clear_tx_last_sent(&self.stats);
         if let Ok(mut start) = self.stats.measurement_start.lock() {
             *start = None;
         }
@@ -179,16 +349,52 @@ impl Drop for GuiSimulationSession {
     }
 }
 
+fn run_periodic_tx_loop(
+    stats: Arc<SharedStats>,
+    generator: ParticipantHandle,
+    tx_stop: Arc<AtomicBool>,
+    open_channels: [bool; 2],
+) {
+    while !tx_stop.load(Ordering::Relaxed) {
+        let due_frames = stats
+            .tx_list
+            .lock()
+            .map(|mut g| g.collect_due_cyclic(std::time::Instant::now()))
+            .unwrap_or_default();
+
+        for (channel, id, is_extended, is_fd, data) in due_frames {
+            if tx_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !channel_is_open(open_channels, channel) {
+                continue;
+            }
+            let frame = OutboundCanFrame::new(channel, id, is_extended, is_fd, data);
+            if submit_with_faults(&stats, &generator, open_channels, frame).is_err() {
+                return;
+            }
+        }
+
+        thread::sleep(PERIODIC_TX_TICK);
+    }
+}
+
 fn run_monitor_pump(
     monitor: MonitorHandle,
     stats: Arc<SharedStats>,
     pump_stop: Arc<AtomicBool>,
     tx_participant_id: ParticipantId,
+    generator_participant_id: ParticipantId,
 ) {
     while !pump_stop.load(Ordering::Relaxed) {
         match monitor.receive_timeout(Some(MONITOR_POLL_TIMEOUT)) {
             Ok(Some(accepted)) => {
-                record_accepted_frame(&stats, tx_participant_id, accepted);
+                record_accepted_frame(
+                    &stats,
+                    tx_participant_id,
+                    generator_participant_id,
+                    accepted,
+                );
             }
             Ok(None) => continue,
             Err(
@@ -205,10 +411,11 @@ fn run_monitor_pump(
 fn record_accepted_frame(
     stats: &SharedStats,
     tx_participant_id: ParticipantId,
+    generator_participant_id: ParticipantId,
     accepted: AcceptedFrame,
 ) {
     let elapsed_sec = stats.elapsed_sec();
-    let is_rx = accepted.sender != tx_participant_id;
+    let is_rx = accepted.sender != tx_participant_id && accepted.sender != generator_participant_id;
     let channel = accepted.frame.channel;
     let id = accepted.frame.id;
     let is_extended = accepted.frame.is_extended;
@@ -461,7 +668,15 @@ mod tests {
             FaultKind::DropFrame,
             InjectionDuration::Continuous,
         ));
-        trigger_rule_now(1, &[target], &app.cmd_tx, &app.stats, &mut store, true);
+        trigger_rule_now(
+            1,
+            &[target],
+            &app.cmd_tx,
+            &app.stats,
+            &mut store,
+            true,
+            None,
+        );
 
         // LIN scheduler tick guard
         app.lin_scheduler.running = true;
@@ -472,5 +687,167 @@ mod tests {
             cmd_rx.try_recv().is_err(),
             "gated actions in simulation must not emit WorkerCommands"
         );
+    }
+
+    #[test]
+    fn periodic_tx_list_and_fault_rules_reproduce_in_trace_and_stop_clears_timers() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        {
+            let mut tx_list = app.stats.tx_list.lock().unwrap();
+            let entry = &mut tx_list.can1_entries[0];
+            entry.id = 0x321;
+            entry.is_extended = false;
+            entry.is_fd = false;
+            entry.dlc = 8;
+            entry.data = vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+            entry.cycle_ms = 20;
+            entry.cyclic_active = true;
+        }
+        {
+            let mut faults = app.stats.faults.lock().unwrap();
+            faults.master_enabled = true;
+            let mut rule = FaultRule::new(
+                1,
+                "CRC invert".to_string(),
+                1,
+                0x321,
+                false,
+                FaultKind::CorruptCrc {
+                    byte_index: 7,
+                    xor_mask: 0xFF,
+                },
+                InjectionDuration::Continuous,
+            );
+            rule.arm();
+            faults.rules.push(rule);
+        }
+
+        app.start_simulation().unwrap();
+        let observer = app
+            .sim_session
+            .as_ref()
+            .unwrap()
+            .register_participant(64)
+            .unwrap();
+        let gen_id = app
+            .sim_session
+            .as_ref()
+            .unwrap()
+            .generator_handle()
+            .generator_id();
+
+        wait_for_trace_count(&app.stats, 2);
+
+        let frames: Vec<TraceFrame> = app
+            .stats
+            .trace_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert!(frames.len() >= 2);
+        for frame in &frames {
+            assert_eq!(frame.channel, 1);
+            assert_eq!(frame.id, 0x321);
+            assert!(!frame.is_rx, "generator frames must be classified as TX");
+            assert_eq!(
+                frame.data,
+                vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 ^ 0xFF]
+            );
+        }
+
+        let delivered = observer
+            .receive_timeout(Some(Duration::from_millis(200)))
+            .unwrap()
+            .expect("observer participant should receive generator frame");
+        assert_eq!(delivered.sender, gen_id);
+        assert_eq!(delivered.frame.data[7], 0x80 ^ 0xFF);
+
+        app.stop_simulation();
+        let count_at_stop = app.stats.trace_frames.lock().unwrap().len();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            app.stats.trace_frames.lock().unwrap().len(),
+            count_at_stop,
+            "no periodic TX frames may fire after stop_simulation()"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn generator_event_send_and_trigger_rule_now_route_without_worker_commands() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        app.start_simulation().unwrap();
+        let sim_gen = app.sim_session.as_ref().unwrap().generator_handle();
+
+        // 1. Event Send via SimulationGeneratorHandle with DropFrame vs CorruptCrc
+        sim_gen
+            .send_frame(OutboundCanFrame::new(
+                1,
+                0x222,
+                false,
+                true,
+                vec![1, 2, 3, 4],
+            ))
+            .unwrap();
+        wait_for_trace_count(&app.stats, 1);
+
+        // 2. Trigger Now via fault_panel::trigger_rule_now
+        let target = FaultTargetOption {
+            source: TargetSource::TxGenerator { tx_index: 0 },
+            channel: 1,
+            can_id: 0x333,
+            is_extended: false,
+            is_fd: false,
+            dlc: 8,
+            message_name: "Msg".to_string(),
+            label: "Ch A · 0x333".to_string(),
+            sample_payload: vec![0x11; 8],
+            detected_crc_byte: Some(7),
+            detected_counter: None,
+            byte_signals: Vec::new(),
+            cycle_time_ms: Some(100),
+        };
+        let mut store = FaultStore::default();
+        store.rules.push(FaultRule::new(
+            1,
+            "CRC".to_string(),
+            1,
+            0x333,
+            false,
+            FaultKind::CorruptCrc {
+                byte_index: 7,
+                xor_mask: 0xFF,
+            },
+            InjectionDuration::shot(1),
+        ));
+        trigger_rule_now(
+            1,
+            &[target],
+            &app.cmd_tx,
+            &app.stats,
+            &mut store,
+            true,
+            Some(&sim_gen),
+        );
+        wait_for_trace_count(&app.stats, 2);
+
+        let frames: Vec<TraceFrame> = app
+            .stats
+            .trace_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(frames[0].id, 0x222);
+        assert!(!frames[0].is_rx);
+        assert_eq!(frames[1].id, 0x333);
+        assert!(!frames[1].is_rx);
+        assert_eq!(frames[1].data[7], 0x11 ^ 0xFF);
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.stop_simulation();
     }
 }
