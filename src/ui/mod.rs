@@ -759,10 +759,23 @@ impl PcanProFdApp {
                 can2_bitrate: &self.can2_bitrate,
             },
             Arc::clone(&self.stats),
+            Arc::clone(&self.script),
         )?;
         self.sim_session = Some(session);
         self.start_time = Some(Instant::now());
         Ok(())
+    }
+
+    /// Starts `script` on the active simulation session. Returns an error
+    /// without auto-starting if no simulation session is currently running.
+    pub fn start_script_in_simulation(
+        &self,
+        script: &crate::script_engine::ScriptEntry,
+    ) -> Result<(), String> {
+        let Some(session) = self.sim_session.as_ref() else {
+            return Err("Start simulation before running scripts".to_string());
+        };
+        session.start_script(script).map(|_| ())
     }
 
     /// Stops any active GUI simulation session cleanly.

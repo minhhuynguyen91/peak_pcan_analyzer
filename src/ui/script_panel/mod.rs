@@ -79,9 +79,18 @@ pub fn render_script_window(app: &mut PcanProFdApp, ctx: &egui::Context) {
     if !open {
         script.show_help_window = false;
     }
-    if trigger_start && !is_simulation {
+    if trigger_start {
         if let Some(active) = script.active_script() {
-            active.start(app.cmd_tx.clone(), app.stats.clone(), app.script.clone());
+            if is_simulation {
+                if let Err(err) = app.start_script_in_simulation(active) {
+                    app.stats.set_error(Some(err.clone()));
+                    if let Ok(mut status) = active.last_status.lock() {
+                        *status = err;
+                    }
+                }
+            } else {
+                active.start(app.cmd_tx.clone(), app.stats.clone(), app.script.clone());
+            }
         }
     }
     if trigger_stop {

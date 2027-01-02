@@ -18,7 +18,11 @@ pub(super) fn render_toolbar(
     egui::TopBottomPanel::top("script_toolbar").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let can_run = !is_simulation && hw_running && !active_running;
+            let can_run = if is_simulation {
+                !active_running
+            } else {
+                hw_running && !active_running
+            };
             let run_btn =
                 egui::Button::new(RichText::new("▶ Run Script").strong().color(if can_run {
                     Color32::WHITE
@@ -33,13 +37,17 @@ pub(super) fn render_toolbar(
                     Color32::from_rgb(208, 211, 217)
                 });
 
-            let disabled_tip = if is_simulation {
-                "Scripts are not available in simulation yet"
+            let hover_tip = if is_simulation && !hw_running {
+                "Start simulation before running scripts"
+            } else if is_simulation {
+                "Run active script in simulation"
             } else {
-                "Start hardware measurement first"
+                "Run active script"
             };
+            let disabled_tip = "Start hardware measurement first";
             if ui
                 .add_enabled(can_run, run_btn)
+                .on_hover_text(hover_tip)
                 .on_disabled_hover_text(disabled_tip)
                 .clicked()
                 && can_run

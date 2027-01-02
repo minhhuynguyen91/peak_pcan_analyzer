@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::control_api::SharedScriptController;
 use crate::filter::TraceFrame;
 use crate::isotp::{IsoTpReceive, IsoTpTransport};
+use crate::script_engine::{ScriptEntry, SimulationScriptRunner};
 use crate::sim::bus::{AcceptedFrame, ParticipantId, SimFrame};
 use crate::sim::service::{MonitorHandle, ParticipantHandle, SimServiceError, SimulationService};
 use crate::state::{CanMessage, ChannelProtocol, SharedStats};
@@ -218,6 +220,8 @@ pub struct GuiSimulationSession {
     generator: ParticipantHandle,
     diagnostics: ParticipantHandle,
     monitor: MonitorHandle,
+    script_ctrl: SharedScriptController,
+    script_runner: SimulationScriptRunner,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
     tx_stop: Arc<AtomicBool>,
@@ -231,7 +235,11 @@ pub struct GuiSimulationSession {
 impl GuiSimulationSession {
     /// Starts a new simulation session, registers the GUI TX participant and
     /// monitor, resets counters/bus_stats, and spawns the monitor pump thread.
-    pub fn start(config: GuiSimulationConfig<'_>, stats: Arc<SharedStats>) -> Result<Self, String> {
+    pub fn start(
+        config: GuiSimulationConfig<'_>,
+        stats: Arc<SharedStats>,
+        script_ctrl: SharedScriptController,
+    ) -> Result<Self, String> {
         let can1_can_enabled = config.can1_enabled && config.can1_protocol == ChannelProtocol::Can;
         let can2_can_enabled = config.can2_enabled && config.can2_protocol == ChannelProtocol::Can;
 
@@ -374,12 +382,20 @@ impl GuiSimulationSession {
             }
         };
 
+        let script_runner = SimulationScriptRunner::new(
+            service.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&script_ctrl),
+        );
+
         Ok(Self {
             service,
             tx,
             generator,
             diagnostics,
             monitor,
+            script_ctrl,
+            script_runner,
             pump_stop,
             pump_thread: Some(pump_thread),
             tx_stop,
@@ -400,6 +416,14 @@ impl GuiSimulationSession {
         capacity: usize,
     ) -> Result<ParticipantHandle, SimServiceError> {
         self.service.register_participant(capacity)
+    }
+
+    /// Attaches a script VM as a distinct participant on the active simulation
+    /// session.
+    pub fn start_script(&self, script: &ScriptEntry) -> Result<ParticipantHandle, String> {
+        self.script_runner
+            .start(script)
+            .map_err(|err| format!("Failed to start simulation script '{}': {err}", script.name))
     }
 
     pub fn generator_handle(&self) -> SimulationGeneratorHandle {
@@ -440,14 +464,26 @@ impl GuiSimulationSession {
         submit_with_faults(&self.stats, &self.tx, open_channels, frame)
     }
 
-    /// Stops all periodic TX timers, stops the simulation service, joins
-    /// background threads, and closes all GUI handles. Idempotent.
+    /// Stops all periodic TX timers, stops attached simulation scripts, stops
+    /// the simulation service, joins background threads, and closes all GUI
+    /// handles. Idempotent.
     pub fn stop(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
         self.stats.is_running.store(false, Ordering::Relaxed);
+        let running_scripts: Vec<Arc<AtomicBool>> = if let Ok(ctrl) = self.script_ctrl.lock() {
+            ctrl.scripts
+                .iter()
+                .map(|script| {
+                    script.stop();
+                    Arc::clone(&script.is_running)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.tx_stop.store(true, Ordering::Relaxed);
         self.pump_stop.store(true, Ordering::Relaxed);
         let _ = self.service.stop();
@@ -456,6 +492,14 @@ impl GuiSimulationSession {
         }
         if let Some(handle) = self.pump_thread.take() {
             let _ = handle.join();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while running_scripts
+            .iter()
+            .any(|flag| flag.load(Ordering::Relaxed))
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
         }
         let _ = self.tx.close();
         let _ = self.generator.close();
@@ -1097,6 +1141,177 @@ mod tests {
         assert_eq!(frames[1].id, 0x333);
         assert!(!frames[1].is_rx);
         assert_eq!(frames[1].data[7], 0x11 ^ 0xFF);
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.stop_simulation();
+    }
+
+    #[test]
+    fn running_script_when_simulation_stopped_returns_message_and_does_not_autostart() {
+        let (app, mut cmd_rx) = make_sim_app();
+        let entry = ScriptEntry::new("test.py", None, "send_message(1, 0x100, [1, 2])");
+
+        let err = app.start_script_in_simulation(&entry).unwrap_err();
+        assert_eq!(err, "Start simulation before running scripts");
+        assert!(app.sim_session.is_none());
+        assert!(!app.stats.is_running.load(Ordering::Relaxed));
+        assert!(!entry.is_running.load(Ordering::Relaxed));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn two_gui_scripts_exchange_can_and_isotp_frames_in_simulation_trace() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        {
+            let mut env = app.stats.env_vars.lock().unwrap();
+            env.insert(
+                "tester_result".to_string(),
+                crate::panel::EnvVar::new(crate::panel::EnvVarType::String(String::new())),
+            );
+        }
+
+        let responder = ScriptEntry::new(
+            "ecu.py",
+            None,
+            r#"
+import bus
+
+send_can1(0x111, [0xDE, 0xAD])
+@bus.wait_for_message(0x7E0, 2000, channel=1)
+def on_req(status):
+    if status == 1:
+        send_isotp1(0x7E8, 0x7E0, [0x62, 0xF1, 0x90, 0xAA])
+"#,
+        );
+        let tester = ScriptEntry::new(
+            "tester.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x111, 2000, channel=1)
+def on_ping(status):
+    assert status == 1
+    resp = request_isotp1(0x7E0, 0x7E8, [0x22, 0xF1, 0x90], 2000)
+    assert list(resp) == [0x62, 0xF1, 0x90, 0xAA], f"unexpected resp: {resp}"
+    set_env("tester_result", "ok")
+"#,
+        );
+        {
+            let mut ctrl = app.script.lock().unwrap();
+            ctrl.scripts = vec![responder, tester];
+        }
+
+        app.start_simulation().unwrap();
+        let (r_running, t_running) = {
+            let ctrl = app.script.lock().unwrap();
+            app.start_script_in_simulation(&ctrl.scripts[0]).unwrap();
+            app.start_script_in_simulation(&ctrl.scripts[1]).unwrap();
+            (
+                Arc::clone(&ctrl.scripts[0].is_running),
+                Arc::clone(&ctrl.scripts[1].is_running),
+            )
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (r_running.load(Ordering::Relaxed) || t_running.load(Ordering::Relaxed))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!r_running.load(Ordering::Relaxed));
+        assert!(!t_running.load(Ordering::Relaxed));
+        assert_eq!(
+            app.stats.env_vars.lock().unwrap()["tester_result"].value,
+            crate::panel::EnvVarType::String("ok".to_string())
+        );
+
+        wait_for_trace_count(&app.stats, 3);
+        let frames: Vec<TraceFrame> = app
+            .stats
+            .trace_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(frames.iter().filter(|f| f.id == 0x111).count(), 1);
+        assert_eq!(frames.iter().filter(|f| f.id == 0x7E0).count(), 1);
+        assert_eq!(frames.iter().filter(|f| f.id == 0x7E8).count(), 1);
+        assert!(frames.iter().all(|f| f.is_rx));
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.stop_simulation();
+    }
+
+    #[test]
+    fn stop_simulation_cancels_blocked_script_and_restart_runs_fresh_vms() {
+        let (mut app, mut cmd_rx) = make_sim_app();
+        let blocked_script = ScriptEntry::new(
+            "blocked.py",
+            None,
+            r#"
+import bus
+
+@bus.wait_for_message(0x555, 10000, channel=1)
+def on_msg(status):
+    pass
+"#,
+        );
+        {
+            let mut ctrl = app.script.lock().unwrap();
+            ctrl.scripts = vec![blocked_script];
+        }
+        app.start_simulation().unwrap();
+        let (s_running, s_state) = {
+            let ctrl = app.script.lock().unwrap();
+            app.start_script_in_simulation(&ctrl.scripts[0]).unwrap();
+            (
+                Arc::clone(&ctrl.scripts[0].is_running),
+                Arc::clone(&ctrl.scripts[0].state),
+            )
+        };
+        thread::sleep(Duration::from_millis(40));
+        assert!(s_running.load(Ordering::Relaxed));
+
+        app.stop_simulation();
+        assert!(!s_running.load(Ordering::Relaxed));
+        assert!(matches!(
+            *s_state.lock().unwrap(),
+            crate::script_engine::ScriptStatus::Stopped
+        ));
+
+        // Restart with a fresh script on the new generation.
+        let fresh_script = ScriptEntry::new(
+            "fresh.py",
+            None,
+            r#"
+send_can1(0x222, [0x01, 0x02])
+"#,
+        );
+        {
+            let mut ctrl = app.script.lock().unwrap();
+            ctrl.scripts = vec![fresh_script];
+        }
+
+        app.start_simulation().unwrap();
+        assert!(app.stats.trace_frames.lock().unwrap().is_empty());
+        {
+            let ctrl = app.script.lock().unwrap();
+            app.start_script_in_simulation(&ctrl.scripts[0]).unwrap();
+        }
+
+        wait_for_trace_count(&app.stats, 1);
+        let frames: Vec<TraceFrame> = app
+            .stats
+            .trace_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id, 0x222);
         assert!(cmd_rx.try_recv().is_err());
 
         app.stop_simulation();
