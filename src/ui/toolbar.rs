@@ -266,10 +266,16 @@ pub(super) fn render_panels_selector(app: &mut PcanProFdApp, ui: &mut egui::Ui) 
     }
 }
 
-/// Second deck row: execution controls and one card per hardware channel.
 fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is_running: bool) {
     let dark_mode = app.dark_mode;
-    ui.horizontal_wrapped(|ui| {
+
+    // 1. Center MEASUREMENT row horizontally
+    let meas_id = ui.make_persistent_id("measurement_row_width");
+    let last_meas_w: f32 = ui.data(|d| d.get_temp(meas_id)).unwrap_or(0.0);
+    let meas_pad = ((ui.available_width() - last_meas_w) * 0.5).max(0.0);
+
+    let meas_resp = ui.horizontal(|ui| {
+        ui.add_space(meas_pad);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
         // Measurement execution & quick TX
@@ -409,7 +415,21 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
                 );
             }
         });
+    });
 
+    let actual_meas_w = meas_resp.response.rect.width() - meas_pad;
+    if actual_meas_w > 0.0 {
+        ui.data_mut(|d| d.insert_temp(meas_id, actual_meas_w));
+    }
+
+    // 2. Center CHANNEL A / CHANNEL B row horizontally
+    let chan_id = ui.make_persistent_id("channel_row_width");
+    let last_chan_w: f32 = ui.data(|d| d.get_temp(chan_id)).unwrap_or(0.0);
+    let chan_pad = ((ui.available_width() - last_chan_w) * 0.5).max(0.0);
+
+    let chan_resp = ui.horizontal(|ui| {
+        ui.add_space(chan_pad);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         ui.add_enabled_ui(!is_running && !app.offline_mode, |ui| {
             render_channel_card(
                 ui,
@@ -439,7 +459,13 @@ fn render_control_and_channel_deck(app: &mut PcanProFdApp, ui: &mut egui::Ui, is
             );
         });
     });
+
+    let actual_chan_w = chan_resp.response.rect.width() - chan_pad;
+    if actual_chan_w > 0.0 {
+        ui.data_mut(|d| d.insert_temp(chan_id, actual_chan_w));
+    }
 }
+
 
 #[allow(clippy::too_many_arguments)]
 fn render_channel_card(
