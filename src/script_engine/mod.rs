@@ -35,10 +35,15 @@ use vm::{
 };
 
 use bus::{parse_wait_timeout_ms, register_bus_module, run_message_listener_loop, MessageFilter};
-use endpoint::ScriptEndpoint;
+pub(crate) use endpoint::ScriptEndpoint;
 pub(crate) use isotp::{
     receive_isotp_payload, receive_uds_payload, request_isotp_payload, send_isotp_payload,
     send_uds_payload,
+};
+pub(crate) use isotp::{
+    receive_isotp_payload_endpoint,
+    request_isotp_payload_endpoint as request_isotp_payload_on_endpoint,
+    send_isotp_payload_endpoint as send_isotp_payload_on_endpoint,
 };
 use isotp::{
     request_isotp_payload_endpoint, send_isotp_payload_endpoint, ISOTP_DEFAULT_RX_TIMEOUT_MS,

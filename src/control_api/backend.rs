@@ -8,6 +8,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use super::validate_frame;
+use crate::script_engine::ScriptEndpoint;
 use crate::sim::bus::{AcceptedFrame, SimFrame};
 use crate::sim::service::{MonitorHandle, ParticipantHandle, SimulationService};
 use crate::state::{CanMessage, SharedStats, WorkerCommand};
@@ -55,7 +56,11 @@ pub trait SimulationBackend: Send + Sync {
         channel: Option<u8>,
     ) -> Result<MessageQuery, String>;
     fn clear_messages(&self) -> Result<usize, String>;
+    fn register_script_endpoint(&self) -> Result<ScriptEndpoint, String>;
     fn script_command_sender(&self) -> mpsc::UnboundedSender<WorkerCommand>;
+    fn simulation_service(&self) -> Option<SimulationService> {
+        None
+    }
     fn stats(&self) -> Arc<SharedStats>;
 }
 
@@ -90,6 +95,7 @@ impl Drop for GuiBusBinding {
 pub struct ApiBusContext {
     mode: ApiBusMode,
     headless: Option<Arc<VirtualCanBackend>>,
+    headless_service: Option<SimulationService>,
     gui: Mutex<Option<GuiBusBinding>>,
     stats: Arc<SharedStats>,
 }
@@ -97,9 +103,11 @@ pub struct ApiBusContext {
 impl ApiBusContext {
     pub fn headless(stats: Arc<SharedStats>) -> Arc<Self> {
         let headless = VirtualCanBackend::new(Arc::clone(&stats));
+        let headless_service = SimulationService::new();
         Arc::new(Self {
             mode: ApiBusMode::Headless,
             headless: Some(headless),
+            headless_service: Some(headless_service),
             gui: Mutex::new(None),
             stats,
         })
@@ -109,6 +117,7 @@ impl ApiBusContext {
         Arc::new(Self {
             mode: ApiBusMode::Gui,
             headless: None,
+            headless_service: None,
             gui: Mutex::new(None),
             stats,
         })
@@ -216,6 +225,16 @@ fn channel_is_open(open_channels: [bool; 2], channel: u8) -> bool {
 }
 
 impl SimulationBackend for ApiBusContext {
+    fn simulation_service(&self) -> Option<SimulationService> {
+        if self.mode == ApiBusMode::Gui {
+            self.gui
+                .lock()
+                .ok()
+                .and_then(|gui| gui.as_ref().map(|binding| binding.service.clone()))
+        } else {
+            self.headless_service.clone()
+        }
+    }
     fn api_mode(&self) -> ApiBusMode {
         self.mode
     }
@@ -224,15 +243,27 @@ impl SimulationBackend for ApiBusContext {
         if self.mode == ApiBusMode::Gui {
             return Err("a GUI simulation or hardware measurement is already active".to_string());
         }
-        self.headless
+        let result = self
+            .headless
             .as_ref()
             .expect("headless API context has a virtual backend")
-            .start()
+            .start();
+        if result.is_ok() {
+            if let Some(service) = self.headless_service.as_ref() {
+                service
+                    .start(true, true)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        result
     }
 
     fn stop(&self) -> Result<(), String> {
         if self.mode == ApiBusMode::Gui {
             return Err("GUI measurements must be stopped from the GUI".to_string());
+        }
+        if let Some(service) = self.headless_service.as_ref() {
+            let _ = service.stop();
         }
         self.headless
             .as_ref()
@@ -368,6 +399,26 @@ impl SimulationBackend for ApiBusContext {
             return Ok(cleared);
         }
         self.headless.as_ref().unwrap().clear_messages()
+    }
+
+    fn register_script_endpoint(&self) -> Result<ScriptEndpoint, String> {
+        let service = if self.mode == ApiBusMode::Gui {
+            let gui = self
+                .gui
+                .lock()
+                .map_err(|_| "GUI bus state lock is poisoned")?;
+            gui.as_ref()
+                .map(|binding| binding.service.clone())
+                .ok_or_else(|| "GUI measurement is not running".to_string())?
+        } else {
+            self.headless_service
+                .clone()
+                .ok_or_else(|| "headless simulation service is unavailable".to_string())?
+        };
+        let participant = service
+            .register_participant(1024)
+            .map_err(|error| error.to_string())?;
+        Ok(ScriptEndpoint::simulation(participant))
     }
 
     fn script_command_sender(&self) -> mpsc::UnboundedSender<WorkerCommand> {
@@ -524,6 +575,13 @@ impl SimulationBackend for VirtualCanBackend {
         let cleared = state.messages.len();
         state.messages.clear();
         Ok(cleared)
+    }
+
+    fn register_script_endpoint(&self) -> Result<ScriptEndpoint, String> {
+        Ok(ScriptEndpoint::worker_command(
+            self.command_tx.clone(),
+            Arc::clone(&self.stats),
+        ))
     }
 
     fn script_command_sender(&self) -> mpsc::UnboundedSender<WorkerCommand> {
@@ -686,6 +744,53 @@ fn publish_virtual_outbound(
 #[cfg(test)]
 mod stress_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn gui_api_endpoint_exchanges_isotp_with_external_participant() {
+        let stats = Arc::new(SharedStats::default());
+        let context = ApiBusContext::gui(Arc::clone(&stats));
+        let service = SimulationService::new();
+        service.start(true, true).unwrap();
+        context.attach_gui_session(&service, [true, true]).unwrap();
+
+        let ecu = service.register_participant(64).unwrap();
+        let ecu_thread = std::thread::spawn(move || {
+            let request = ecu
+                .receive_timeout(Some(Duration::from_secs(1)))
+                .unwrap()
+                .expect("ecu receives API ISO-TP request");
+            assert_eq!(request.frame.id, 0x7E0);
+            ecu.send(SimFrame::new(
+                1,
+                0x7E8,
+                false,
+                false,
+                false,
+                vec![5, 0x62, 0xF1, 0x90, 0x00, 0x00],
+            ))
+            .unwrap();
+        });
+
+        let endpoint = context.register_script_endpoint().unwrap();
+        let cancel = AtomicBool::new(false);
+        let response = crate::script_engine::request_isotp_payload_on_endpoint(
+            &endpoint,
+            &cancel,
+            1,
+            false,
+            0x7E0,
+            0x7E8,
+            &[0x22, 0xF1, 0x90],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        ecu_thread.join().unwrap();
+        assert_eq!(response, vec![0x62, 0xF1, 0x90, 0x00, 0x00]);
+        context.detach_gui_session();
+        service.stop().unwrap();
+    }
 
     fn current_rss_kb() -> Option<u64> {
         let pid = std::process::id().to_string();

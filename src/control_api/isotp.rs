@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::{
-    ensure_gui_route_unavailable, ensure_sim_running, parse_can_id_value, validate_isotp_params,
-    ApiError, ControlApiState,
+    ensure_sim_running, parse_can_id_value, validate_isotp_params, ApiError, ControlApiState,
 };
 use crate::script_engine::{receive_isotp_payload, request_isotp_payload, send_isotp_payload};
+use crate::script_engine::{
+    receive_isotp_payload_endpoint, request_isotp_payload_on_endpoint,
+    send_isotp_payload_on_endpoint,
+};
 use crate::state::{SharedStats, WorkerCommand};
 
 #[derive(Deserialize)]
@@ -34,7 +37,6 @@ pub(super) async fn send_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpSendRequest>,
 ) -> Result<Json<IsoTpSendResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &request.data, true)
@@ -42,21 +44,21 @@ pub(super) async fn send_isotp(
     ensure_sim_running(&state)?;
 
     let bytes_sent = request.data.len();
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
     let data = request.data;
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     tokio::task::spawn_blocking(move || {
         let cancel = AtomicBool::new(false);
-        send_isotp_payload(
-            &tx,
-            &stats,
+        send_isotp_payload_on_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,
             tx_id,
             rx_id,
             &data,
-            None,
         )
     })
     .await
@@ -89,7 +91,6 @@ pub(super) async fn receive_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpReceiveRequest>,
 ) -> Result<Json<IsoTpReceiveResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &[], false)
@@ -97,25 +98,21 @@ pub(super) async fn receive_isotp(
     ensure_sim_running(&state)?;
 
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(1_000));
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     let result = tokio::task::spawn_blocking(move || {
-        let (msg_tx, msg_rx) = std_mpsc::sync_channel(512);
-        let (sub_id, _) = stats.subscribe_script_messages(msg_tx)?;
         let cancel = AtomicBool::new(false);
-        let rx_res = receive_isotp_payload(
-            &tx,
-            &stats,
-            &msg_rx,
+        receive_isotp_payload_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,
             tx_id,
             rx_id,
             timeout,
-        );
-        let _ = stats.unsubscribe_script_messages(sub_id);
-        rx_res
+        )
     })
     .await
     .map_err(|e| ApiError::internal(format!("ISO-TP receive task failed: {e}")))?;
@@ -154,7 +151,6 @@ pub(super) async fn request_isotp(
     State(state): State<ControlApiState>,
     Json(request): Json<IsoTpRequestPayload>,
 ) -> Result<Json<IsoTpResponsePayload>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let tx_id = parse_can_id_value(&request.tx_id).map_err(ApiError::bad_request)?;
     let rx_id = parse_can_id_value(&request.rx_id).map_err(ApiError::bad_request)?;
     validate_isotp_params(request.channel, tx_id, rx_id, &request.data, true)
@@ -162,14 +158,15 @@ pub(super) async fn request_isotp(
     ensure_sim_running(&state)?;
 
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(1_000));
-    let tx = state.backend.script_command_sender();
-    let stats = state.backend.stats();
     let data = request.data;
+    let endpoint = state
+        .backend
+        .register_script_endpoint()
+        .map_err(ApiError::internal)?;
     let resp = tokio::task::spawn_blocking(move || {
         let cancel = AtomicBool::new(false);
-        request_isotp_payload(
-            &tx,
-            &stats,
+        request_isotp_payload_on_endpoint(
+            &endpoint,
             &cancel,
             request.channel,
             request.is_fd,

@@ -2,8 +2,8 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{ensure_gui_route_unavailable, ApiError, ControlApiState};
-use crate::script_engine::ScriptError;
+use super::{ApiError, ControlApiState};
+use crate::script_engine::{ScriptError, SimulationScriptRunner};
 
 #[derive(Deserialize)]
 pub(super) struct RunScriptRequest {
@@ -29,7 +29,6 @@ pub(super) async fn run_script(
     State(state): State<ControlApiState>,
     Json(request): Json<RunScriptRequest>,
 ) -> Result<Json<RunScriptResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     if request.name.trim().is_empty() {
         return Err(ApiError::bad_request("name must not be empty"));
     }
@@ -73,11 +72,20 @@ pub(super) async fn run_script(
         .get_mut(script_index)
         .ok_or_else(|| ApiError::internal("script controller returned an invalid index"))?;
     script.name = request.name;
-    script.start(
-        state.backend.script_command_sender(),
-        state.backend.stats(),
-        state.scripts.clone(),
-    );
+    if let Some(service) = state.backend.simulation_service() {
+        let runner =
+            SimulationScriptRunner::new(service, state.backend.stats(), state.scripts.clone());
+        if let Err(error) = runner.start(script) {
+            script.stop();
+            return Err(ApiError::conflict(error.to_string()));
+        }
+    } else {
+        script.start(
+            state.backend.script_command_sender(),
+            state.backend.stats(),
+            state.scripts.clone(),
+        );
+    }
     let script_state = script.status();
     let response = RunScriptResponse {
         script_id: script_id_for(script_index),
@@ -117,7 +125,6 @@ pub(super) async fn stop_script(
     State(state): State<ControlApiState>,
     Json(request): Json<StopScriptRequest>,
 ) -> Result<Json<StopScriptResponse>, ApiError> {
-    ensure_gui_route_unavailable(&state)?;
     let scripts = state
         .scripts
         .lock()
