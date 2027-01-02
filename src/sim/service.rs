@@ -262,6 +262,10 @@ impl ParticipantHandle {
         self.participant
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.signal.is_closed()
+    }
+
     pub fn send(&self, frame: SimFrame) -> Result<(), SimServiceError> {
         self.service.request(|reply| ServiceCommand::Send {
             generation: self.generation,
@@ -447,6 +451,10 @@ impl EndpointSignal {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (state.version, state.closed)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.snapshot().1
     }
 
     /// Returns `true` when the version changed (including close), or `false`

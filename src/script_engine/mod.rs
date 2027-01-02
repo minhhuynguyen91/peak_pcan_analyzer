@@ -3,6 +3,9 @@ mod can_utils;
 mod endpoint;
 mod error;
 mod isotp;
+mod simulation;
+
+pub(crate) use simulation::{ScriptSimulationError, SimulationScriptRunner};
 
 pub(crate) use can_utils::can_utils::make_module;
 pub use error::{
@@ -146,9 +149,9 @@ impl ScriptEntry {
         cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
         stats: Arc<SharedStats>,
         script_ctrl: Arc<Mutex<ScriptController>>,
-    ) {
+    ) -> bool {
         if self.is_running.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
 
         self.stop_flag.store(false, Ordering::Relaxed);
@@ -165,7 +168,7 @@ impl ScriptEntry {
             );
             sink.report_script_error(err);
             self.is_running.store(false, Ordering::Relaxed);
-            return;
+            return false;
         }
 
         let script = self.code.clone();
@@ -236,6 +239,7 @@ impl ScriptEntry {
             sink.set_state(next_state);
             is_running.store(false, Ordering::Relaxed);
         });
+        true
     }
 
     pub fn stop(&self) {
@@ -290,7 +294,7 @@ fn execute_script_in_vm(
         Err(exc) => return Err(sink.report_python_error(vm, &exc)),
     };
 
-    register_sleep_global(vm, &scope, stop_flag);
+    register_sleep_global(vm, &scope, stop_flag, endpoint);
 
     if let Err(exc) = vm.run_code_string(scope.clone(), script, script_name.to_string()) {
         return Err(sink.report_python_error(vm, &exc));
@@ -313,7 +317,6 @@ fn execute_script_in_vm(
         &message_class,
         main_loop.as_ref(),
         endpoint,
-        cmd_tx,
         stats,
         stop_flag,
         callback_active,
@@ -1038,13 +1041,18 @@ fn register_sleep_global(
     vm: &VirtualMachine,
     scope: &vm::scope::Scope,
     stop_flag: &Arc<AtomicBool>,
+    endpoint: &ScriptEndpoint,
 ) {
     let sleep_cancel = Arc::clone(stop_flag);
+    let sleep_endpoint = endpoint.clone();
     let sleep_fn = move |ms: u64, vm: &VirtualMachine| -> vm::PyResult<()> {
         let mut remaining = ms;
         while remaining > 0 {
             if sleep_cancel.load(Ordering::Relaxed) {
                 return Err(vm.new_runtime_error("Script stopped by user".to_string()));
+            }
+            if sleep_endpoint.is_closed() {
+                return Err(vm.new_runtime_error("Script endpoint is closed".to_string()));
             }
             let step = remaining.min(10);
             thread::sleep(Duration::from_millis(step));

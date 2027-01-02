@@ -11,7 +11,7 @@ use vm::{function::OptionalArg, PyObjectRef, VirtualMachine};
 
 use super::endpoint::{ReceiveOutcome, ScriptEndpoint};
 use super::{extract_byte_list, ErrorSink};
-use crate::state::{CanMessage, SharedStats, WorkerCommand};
+use crate::state::{CanMessage, SharedStats};
 
 const DEFAULT_CYCLIC_INTERVAL_MS: f64 = 100.0;
 
@@ -232,7 +232,6 @@ pub(super) fn run_message_listener_loop(
     message_class: &PyObjectRef,
     main_loop: Option<&PyObjectRef>,
     endpoint: &ScriptEndpoint,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     stats: &SharedStats,
     stop_flag: &AtomicBool,
     callback_active: &AtomicBool,
@@ -268,7 +267,7 @@ pub(super) fn run_message_listener_loop(
     });
 
     let mut listener_status = "Stopped by user".to_string();
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Relaxed) && !endpoint.is_closed() {
         let tick_timeout = next_cyclic_wait(&cyclic_tasks.borrow()).min(Duration::from_millis(50));
 
         if handler_count > 0 {
@@ -361,7 +360,7 @@ pub(super) fn run_message_listener_loop(
             }
         }
 
-        run_due_cyclic_tasks(vm, &mut cyclic_tasks.borrow_mut(), cmd_tx, errors);
+        run_due_cyclic_tasks(vm, &mut cyclic_tasks.borrow_mut(), endpoint, errors);
 
         if let Some(main_loop) = main_loop {
             if let Err(exc) = main_loop.call((), vm) {
@@ -648,7 +647,7 @@ fn next_cyclic_wait(tasks: &[CyclicTxTask]) -> Duration {
 fn run_due_cyclic_tasks(
     vm: &VirtualMachine,
     tasks: &mut [CyclicTxTask],
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    endpoint: &ScriptEndpoint,
     errors: &ErrorSink,
 ) {
     let now = Instant::now();
@@ -709,13 +708,6 @@ fn run_due_cyclic_tasks(
             }
         }
 
-        let _ = cmd_tx.send(WorkerCommand::SendCustomFrame {
-            channel: task.channel,
-            id: task.id,
-            is_extended: task.id > 0x7FF,
-            is_fd: task.is_fd,
-            brs: task.is_fd,
-            data: task.data.clone(),
-        });
+        let _ = endpoint.send_can(task.channel, task.id, task.is_fd, task.data.clone());
     }
 }

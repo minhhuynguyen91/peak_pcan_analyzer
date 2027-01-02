@@ -190,6 +190,20 @@ impl ScriptEndpoint {
         }
     }
 
+    /// Whether the endpoint can no longer send or receive.
+    ///
+    /// A simulation endpoint is also considered closed once its participant's
+    /// session stops or the participant itself is closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.transport.as_ref() {
+            EndpointTransport::WorkerCommand { .. } => false,
+            EndpointTransport::Simulation { participant } => participant.is_closed(),
+        }
+    }
+
     /// Frames discarded by the bounded worker-path subscription since the
     /// previous call. The simulation participant's drops are tracked by the
     /// simulation service.
